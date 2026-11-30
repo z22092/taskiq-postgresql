@@ -361,7 +361,6 @@ async def test_an_unreadable_string_raises_one_fixed_error(
 
 
 async def test_a_connection_that_fails_raises_without_the_string_or_the_password(
-    postgresql_dsn: str,
     connection_failure_dsn: str,
     make_port: Callable[[], Any],
     caplog: pytest.LogCaptureFixture,
@@ -380,7 +379,6 @@ async def test_a_connection_that_fails_raises_without_the_string_or_the_password
     secrets = {
         connection_failure_dsn,
         *passwords(connection_failure_dsn),
-        *passwords(postgresql_dsn),
     }
     assert_nothing_leaked(error, caplog, secrets)
 
@@ -796,6 +794,85 @@ async def test_stopping_a_healthy_listener_returns_at_once(
         await handle.release(timeout=ACQUIRE_WAIT)
 
     assert elapsed < SLACK
+
+
+async def test_a_listener_that_cannot_connect_raises_without_the_string_or_the_password(
+    connection_failure_dsn: str,
+    make_port: Callable[[], Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    port = make_port()
+    handle = await open_handle(port, connection_failure_dsn)
+    listener = handle.listener(Identifier.parse(word(), what="channel name"))
+    error: Optional[Exception] = None
+
+    try:
+        try:
+            await listener.start()
+        except Exception as raised:
+            error = raised
+    finally:
+        await handle.release(timeout=ACQUIRE_WAIT)
+
+    # The error is raised at all: without that, nothing below proves anything.
+    assert isinstance(error, DatabaseConnectionError)
+    secrets = {connection_failure_dsn, *passwords(connection_failure_dsn)}
+    assert_nothing_leaked(error, caplog, secrets)
+
+
+async def test_a_listener_of_a_handle_that_is_not_open_cannot_start(
+    postgresql_dsn: str,
+    make_port: Callable[[], Any],
+) -> None:
+    port = make_port()
+    handle = port.acquire(postgresql_dsn)
+    listener = handle.listener(Identifier.parse(word(), what="channel name"))
+
+    try:
+        with pytest.raises(DatabaseConnectionError) as raised:
+            await listener.start()
+    finally:
+        await handle.release(timeout=ACQUIRE_WAIT)
+
+    assert str(raised.value) == NOT_OPEN
+
+
+async def test_a_listener_that_was_not_started_refuses_to_ping_and_to_receive(
+    postgresql_dsn: str,
+    make_port: Callable[[], Any],
+) -> None:
+    port = make_port()
+    handle = await open_handle(port, postgresql_dsn)
+    listener = handle.listener(Identifier.parse(word(), what="channel name"))
+
+    try:
+        with pytest.raises(DatabaseConnectionError):
+            await listener.ping(timeout=ACQUIRE_WAIT)
+        with pytest.raises(DatabaseConnectionError):
+            await next_payload(listener.receive(idle=IDLE), ACQUIRE_WAIT)
+    finally:
+        await handle.release(timeout=ACQUIRE_WAIT)
+
+
+async def test_starting_a_listener_twice_listens_once(
+    postgresql_dsn: str,
+    make_port: Callable[[], Any],
+) -> None:
+    port = make_port()
+    channel = word()
+    handle = await open_handle(port, postgresql_dsn)
+    listener = handle.listener(Identifier.parse(channel, what="channel name"))
+
+    try:
+        await listener.start()
+        await listener.start()
+        backends = await listen_backends(postgresql_dsn, channel)
+    finally:
+        await stopped(listener)
+        await handle.release(timeout=ACQUIRE_WAIT)
+
+    assert len(backends) == 1
 
 
 # 7. No skip is keyed on a driver's name.
