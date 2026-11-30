@@ -1,0 +1,321 @@
+"""
+A stand-in for the driver port, for the unit tests of the stores.
+
+``FakeConnection`` records what a store sends it and can be told to answer, to
+fail or to hang until ``abort`` wakes it; ``FakeHandle`` lends it and records the
+wait each lend was given; ``FakePort`` encodes and decodes as the asyncpg and
+psycopg adapters do. ``FakeFacade`` is a query driver marked as a facade whose
+data methods only record, so a test can tell that a store went through the port
+and not through the driver's own methods.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager
+from typing import Any, Optional, Union, cast
+
+from typing_extensions import override
+
+from taskiq_postgresql.abc.driver import QueryDriver
+from taskiq_postgresql.core.port.facade import port_facade, port_of
+from taskiq_postgresql.core.port.protocol import Capabilities, Row
+from taskiq_postgresql.core.sql import ParamType, Script, Statement
+from taskiq_postgresql.core.stores.startup import Session, start_driver, start_port
+from taskiq_postgresql.drivers._params import decode_value, encode_value
+from taskiq_postgresql.migrations import ColumnSchema, ComponentKind, TableSchema
+from tests.helpers import build_component
+
+Call = tuple[str, tuple[object, ...]]
+Answer = Callable[[Statement, tuple[object, ...]], list[Row]]
+
+QUERY_TIMEOUT = 2.5
+# Not the query timeout, so a test can tell which of the two a call used.
+LEASE_TIMEOUT = 4.5
+
+# What format_type() reports for each type a table description names.
+_CATALOG_TYPES = {
+    "serial": "integer",
+    "uuid": "uuid",
+    "varchar": "character varying",
+    "text": "text",
+    "bytea": "bytea",
+    "jsonb": "jsonb",
+    "timestamptz": "timestamp with time zone",
+}
+
+
+def _catalog_type(column: ColumnSchema) -> str:
+    spelling = _CATALOG_TYPES[column.type_name]
+    return spelling if column.length is None else f"{spelling}({column.length})"
+
+
+def catalog_text(schema: TableSchema, steps: int) -> str:
+    """
+    Return what the catalog query answers once ``steps`` steps of ``schema`` ran.
+
+    Args:
+        schema: The table's description.
+        steps: How many of its steps ran; ``0`` is a table that is missing.
+
+    Returns:
+        The JSON text of the query's one column, as ``CatalogState.from_json``
+        reads it.
+    """
+    done = schema.steps[:steps]
+    created = {name for step in done for name in step.objects.columns}
+    return json.dumps(
+        {
+            "tables": [
+                {
+                    "name": schema.name,
+                    "relkind": "r" if done else None,
+                    "columns": {
+                        column.name: _catalog_type(column)
+                        for column in schema.columns
+                        if column.name in created
+                    }
+                    if done
+                    else None,
+                    "not_null": None,
+                    "indexes": [
+                        {
+                            "name": index.name,
+                            "relkind": "i",
+                            "on_table": True,
+                            "valid": True,
+                            "method": index.method,
+                            "columns": list(index.columns),
+                            "unique": False,
+                            "partial": False,
+                        }
+                        for step in done
+                        for index in step.objects.indexes
+                    ],
+                },
+            ],
+        },
+    )
+
+
+class FakeConnection:
+    """One connection that records every call and answers as it is told."""
+
+    def __init__(self) -> None:
+        self.calls: list[Call] = []
+        self.kinds: list[str] = []
+        self.transactions = 0
+        self.aborts = 0
+        self.rows: list[Row] = []
+        self.answer: Optional[Answer] = None
+        self.error: Optional[BaseException] = None
+        self.delay = 0.0
+        self.hang = False
+        self._woken: Optional[asyncio.Event] = None
+
+    def _record(self, kind: str, text: str, binds: Sequence[object]) -> None:
+        self.kinds.append(kind)
+        self.calls.append((text, tuple(binds)))
+
+    async def fetch(self, statement: Statement, params: Sequence[object]) -> list[Row]:
+        """Record the call, then hang, fail or answer as told."""
+        self._record("fetch", statement.text, params)
+        if self.hang:
+            self._woken = asyncio.Event()
+            await self._woken.wait()
+            msg = "aborted"
+            raise ConnectionError(msg)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error is not None:
+            raise self.error
+        if self.answer is not None:
+            return self.answer(statement, tuple(params))
+        return [dict(row) for row in self.rows]
+
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
+        """Record the call; fail when told."""
+        self._record("execute", statement.text, params)
+        if self.error is not None:
+            raise self.error
+
+    async def run_script(self, script: Script) -> None:
+        """Record the call; fail when told."""
+        self._record("script", script.text, ())
+        if self.error is not None:
+            raise self.error
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[FakeConnection, None]:
+        """Count the transaction and lend this connection inside it."""
+        self.transactions += 1
+        yield self
+
+    async def abort(self) -> None:
+        """Count the abort and wake a fetch that hangs."""
+        self.aborts += 1
+        if self._woken is not None:
+            self._woken.set()
+
+
+class FakeHandle:
+    """What lends the connection; it records the wait of each lend."""
+
+    def __init__(self, connection: FakeConnection) -> None:
+        self.lent = connection
+        self.timeouts: list[Optional[float]] = []
+        self.enter_error: Optional[BaseException] = None
+        self.exit_error: Optional[BaseException] = None
+
+    @asynccontextmanager
+    async def connection(
+        self,
+        *,
+        timeout: Optional[float],
+    ) -> AsyncGenerator[FakeConnection, None]:
+        """Record the wait, lend the connection and fail on the way in or out."""
+        self.timeouts.append(timeout)
+        if self.enter_error is not None:
+            raise self.enter_error
+        yield self.lent
+        if self.exit_error is not None:
+            raise self.exit_error
+
+
+class FakePort:
+    """The codec of the asyncpg and psycopg adapters, with a settable ``abort``."""
+
+    name = "fake"
+
+    def __init__(self, *, abort: bool = True) -> None:
+        self.capabilities = Capabilities(abort=abort)
+
+    def encode(self, value: object, type_: ParamType) -> object:
+        """Encode as the asyncpg and psycopg adapters do."""
+        return encode_value(value, type_)
+
+    def decode(self, value: object, type_: ParamType) -> object:
+        """Decode as the asyncpg and psycopg adapters do."""
+        return decode_value(value, type_)
+
+    def acquire(self, dsn_source: Union[str, Callable[[], str]]) -> Any:
+        """Never used: the facade hands out its handle itself."""
+        raise NotImplementedError
+
+
+@port_facade
+class FakeFacade(QueryDriver):
+    """A query driver on the port whose own data methods only record."""
+
+    def __init__(
+        self,
+        kind: str = "result_backend",
+        table_name: str = "jobs",
+        *,
+        run_migrations: bool = False,
+        with_kind: bool = True,
+        abort: bool = True,
+        query_timeout: Optional[float] = QUERY_TIMEOUT,
+        lease_timeout: Optional[float] = LEASE_TIMEOUT,
+    ) -> None:
+        # The declaration a component of this kind hands its driver.
+        real = build_component(kind, table_name=table_name).driver
+        super().__init__(
+            real.connection_string,
+            real.table,
+            real.columns,
+            real.primary_key,
+            real.created_at,
+            real.index_columns,
+            run_migrations,
+        )
+        self.steps = real.steps
+        self.component_kind = cast("ComponentKind", kind) if with_kind else None
+        self.query_timeout = query_timeout
+        self.port_lease_timeout = lease_timeout
+        self.port = FakePort(abort=abort)
+        self.connection_: FakeConnection = FakeConnection()
+        self.handle = FakeHandle(self.connection_)
+        self.handle_calls = 0
+        self.data_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.session_calls: list[Call] = []
+        self.row: Optional[dict[str, Any]] = None
+
+    @property
+    def pool(self) -> None:
+        """Nothing is ever opened."""
+
+    async def port_handle(self) -> tuple[Any, Any]:
+        """Count the call and return the handle and the codec."""
+        self.handle_calls += 1
+        return self.handle, self.port
+
+    def _data(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        self.data_calls.append((name, args, kwargs))
+
+    @override
+    async def __aenter__(self) -> Any:
+        return self
+
+    @override
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+    @override
+    async def insert(self, *args: Any, **kwargs: Any) -> Any:
+        self._data("insert", args, kwargs)
+
+    @override
+    async def insert_or_update(self, *args: Any, **kwargs: Any) -> Any:
+        self._data("insert_or_update", args, kwargs)
+
+    @override
+    async def delete(self, *args: Any, **kwargs: Any) -> Any:
+        self._data("delete", args, kwargs)
+
+    @override
+    async def fetch_row(self, query: str, *values: Any) -> Optional[dict[str, Any]]:
+        self._data("fetch_row", (query, *values), {})
+        return self.row
+
+    @override
+    async def delete_by_date(self, *args: Any, **kwargs: Any) -> Any:
+        self._data("delete_by_date", args, kwargs)
+
+    @override
+    async def select(self, *args: Any, **kwargs: Any) -> Any:
+        self._data("select", args, kwargs)
+        return []
+
+    @override
+    async def exists(self, *args: Any, **kwargs: Any) -> Any:
+        self._data("exists", args, kwargs)
+        return False
+
+    @override
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        self._data("execute", args, kwargs)
+
+    @override
+    async def on_startup(self) -> None:
+        # What the three real facades do.
+        if port_of(self) is self:
+            await start_port(self)
+        else:
+            await start_driver(self, self._session)
+
+    @asynccontextmanager
+    async def _session(self) -> AsyncGenerator[Session, None]:
+        async def fetch_value(query: str, *values: Any) -> Any:
+            self.session_calls.append((query, values))
+
+        async def execute(query: str, *values: Any) -> Any:
+            self.session_calls.append((query, values))
+
+        yield Session(fetch_value=fetch_value, execute=execute)
+
+    @override
+    async def on_shutdown(self) -> None:
+        return None
