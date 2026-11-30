@@ -808,12 +808,15 @@ async def test_a_listener_that_cannot_connect_raises_without_the_string_or_the_p
 ) -> None:
     caplog.set_level(logging.DEBUG)
     port = make_port()
-    handle = await open_handle(port, connection_failure_dsn)
-    listener = handle.listener(Identifier.parse(word(), what="channel name"))
+    handle = port.acquire(connection_failure_dsn)
     error: Optional[Exception] = None
 
     try:
         try:
+            # A driver that parses the string itself (psycopg) refuses one it
+            # cannot read when the handle opens, before any listener exists.
+            await handle.open()
+            listener = handle.listener(Identifier.parse(word(), what="channel name"))
             await listener.start()
         except Exception as raised:
             error = raised
