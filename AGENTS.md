@@ -193,9 +193,16 @@ suite. Raise `fail_under` when coverage rises; never lower it to pass.
 - `CD / build` and `CD / smoke`: the wheel is built, installed from hashed
   locked requirements and imported.
 - `Supply chain / dependency-review` and `Supply chain / pip-audit`.
+- `PR title / conventional-title`: the title is a Conventional Commit under
+  72 characters, because the squash commit takes it and, from 0.5.1 on, it is
+  the CHANGELOG entry. A Dependabot title is checked for the format only.
 
 `make lint`, `make test`, `make test-lowest`, `make build` and `make audit`
 reproduce these locally.
+
+A published release also passes `CD / changelog` before `publish-pypi`:
+`CHANGELOG.md` has the version's section and compare link
+(`scripts/release.py check`).
 
 ## Releases
 
