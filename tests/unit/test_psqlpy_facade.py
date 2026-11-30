@@ -414,3 +414,52 @@ async def test_when_it_is_quiet__then_the_listener_is_probed_on_its_own_connecti
     assert len(set(probes)) == 1
     assert stand.connections.made[0].is_closed()
     await driver.on_shutdown()
+
+
+# The first LISTEN of the listen facade.
+
+
+async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time(
+    stand: Stand,
+) -> None:
+    password = word()
+    dsn = f"postgresql://u:{password}@localhost/d"
+    driver = stand.listen(dsn)
+    driver.query_timeout = 0.05
+    never = asyncio.Event()
+
+    async def execute(self: FakePsqlpyListener, text: str) -> None:
+        await never.wait()
+
+    stand.monkeypatch.setattr(FakePsqlpyListener, "execute", execute)
+
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(DatabaseConnectionError) as raised:
+        # The outer bound only keeps a facade without a deadline from hanging
+        # the test; it is not the deadline under test.
+        await asyncio.wait_for(driver.on_startup(), SOON * 10)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < SOON
+    # What it was before: an error type the broker already handles, no text.
+    assert str(raised.value) == ""
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    (pool,) = stand.connections.made
+    assert pool.is_closed()
+    assert driver.connection is None
+    assert driver._hold._handle is None
+    await driver.on_shutdown()
+
+
+async def test_when_there_is_no_query_timeout__then_the_first_listen_waits(
+    stand: Stand,
+) -> None:
+    stand.connections.hold_listen = asyncio.Event()
+    driver = stand.listen()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(driver.on_startup(), 0.1)
+
+    assert stand.connections.made[0].is_closed()
+    assert driver.connection is None
