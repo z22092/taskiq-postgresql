@@ -12,7 +12,7 @@ import json
 import logging
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import TracebackType
 from typing import Any, Optional
@@ -633,7 +633,7 @@ async def test_results_when_a_result_is_set__then_it_is_upserted_by_task_id() ->
                 [columns.primary_key, columns.result],
                 ["task-1", backend.serializer.dumpb(result)],
                 [columns.primary_key],
-                [columns.result],
+                [columns.result, columns.updated_at],
             ),
             {},
         ),
@@ -800,7 +800,7 @@ async def test_progress_when_it_is_set__then_only_its_column_is_upserted() -> No
                 [columns.primary_key, columns.progress],
                 ["task-1", STARTED_JSON],
                 [columns.primary_key],
-                [columns.progress],
+                [columns.progress, columns.updated_at],
             ),
             {},
         ),
@@ -1082,3 +1082,330 @@ async def test_schedules_when_it_shuts_down__then_the_driver_is_closed() -> None
     await source.shutdown()
 
     assert driver.calls == [("on_shutdown", (), {})]
+
+
+"""The calls that delete old results: ``cleanup()`` and its timer."""
+
+CLEANED = {"taken": True, "deleted": 0}
+RESULTS_LOGGER = "taskiq_postgresql.result_backend"
+
+
+class FakeClock:
+    """
+    A stand-in for the ``sleep`` the timer awaits.
+
+    It records each delay and returns at once, for the first ``runs`` sleeps;
+    the next one parks until it is cancelled, so a test reads a steady state.
+    """
+
+    def __init__(self, runs: int) -> None:
+        self.runs = runs
+        self.delays: list[float] = []
+
+    async def sleep(self, delay: float) -> None:
+        """Record ``delay`` and return, or park once the runs are used up."""
+        self.delays.append(delay)
+        if len(self.delays) > self.runs:
+            await asyncio.Event().wait()
+        await asyncio.sleep(0)
+
+    @property
+    def parked(self) -> bool:
+        """Tell whether the timer is waiting on the sleep that never returns."""
+        return len(self.delays) > self.runs
+
+
+async def until(check: Callable[[], bool]) -> None:
+    """Yield to the loop until ``check`` holds; a bounded number of turns."""
+    for _ in range(500):
+        if check():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("the condition never held")
+
+
+def fetches(driver: RecordingDriver) -> int:
+    """Count the cleanup statements the driver was asked to run."""
+    return [name for name, _, _ in driver.calls].count("fetch_row")
+
+
+def with_clock(monkeypatch: pytest.MonkeyPatch, runs: int) -> FakeClock:
+    """Replace the timer's sleep, and its jitter with half the interval."""
+    clock = FakeClock(runs)
+    monkeypatch.setattr("taskiq_postgresql.result_backend.sleep", clock.sleep)
+    monkeypatch.setattr("random.uniform", lambda low, high: (low + high) / 2)
+    return clock
+
+
+def timer_backend(
+    **options: Any,
+) -> tuple[PostgresqlResultBackend[Any], RecordingDriver]:
+    """A backend with a ttl and an interval, over a driver that answers."""
+    options = {"result_ttl": 60, "cleanup_interval": 10, **options}
+    backend, driver = make_result_backend(**options)
+    driver.fetch_row_returns = dict(CLEANED)
+    return backend, driver
+
+
+@pytest.mark.anyio
+async def test_cleanup_when_it_is_called__then_the_store_statement_runs() -> None:
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CLEANUP_LOCK_NAMESPACE,
+        CleanupQuery,
+    )
+
+    backend, driver = make_result_backend(
+        result_ttl=timedelta(hours=1),
+        cleanup_interval=None,
+        cleanup_batch_size=10,
+    )
+    driver.fetch_row_returns = {"taken": True, "deleted": 4}
+    columns = backend.columns
+    text = CleanupQuery(driver.table).make_query(
+        columns.primary_key,
+        columns.updated_at,
+    )
+
+    assert await backend.cleanup() == 4  # noqa: PLR2004
+
+    assert driver.calls == [
+        ("fetch_row", (text, CLEANUP_LOCK_NAMESPACE, "taskiq_results", 3600.0, 10), {}),
+    ]
+
+
+@pytest.mark.anyio
+async def test_cleanup_when_the_batch_is_full__then_it_asks_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, driver = make_result_backend(result_ttl=60, cleanup_batch_size=2)
+    answers = [
+        {"taken": True, "deleted": 2},
+        {"taken": True, "deleted": 2},
+        {"taken": True, "deleted": 1},
+    ]
+
+    async def fetch_row(query: str, *values: Any) -> dict[str, Any]:
+        driver.calls.append(("fetch_row", (query, *values), {}))
+        return answers.pop(0)
+
+    monkeypatch.setattr(driver, "fetch_row", fetch_row)
+
+    assert await backend.cleanup() == 5  # noqa: PLR2004
+    assert fetches(driver) == 3  # noqa: PLR2004
+
+
+@pytest.mark.anyio
+async def test_cleanup_without_a_ttl__then_it_raises_and_calls_nothing() -> None:
+    backend, driver = make_result_backend()
+
+    with pytest.raises(ValueError, match="result_ttl"):
+        await backend.cleanup()
+
+    assert driver.calls == []
+
+
+@pytest.mark.anyio
+async def test_cleanup_when_it_deleted_rows__then_it_logs_the_count_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    backend, driver = make_result_backend(result_ttl=90, cleanup_interval=None)
+    driver.fetch_row_returns = {"taken": True, "deleted": 3}
+
+    with caplog.at_level(logging.INFO, logger=RESULTS_LOGGER):
+        await backend.cleanup()
+
+    records = [r for r in caplog.records if r.name == RESULTS_LOGGER]
+    assert [(r.levelno, r.getMessage()) for r in records] == [
+        (
+            logging.INFO,
+            "Deleted 3 results older than 90.0 seconds from taskiq_results",
+        ),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "answer", [{"taken": True, "deleted": 0}, {"taken": False, "deleted": 0}]
+)
+async def test_cleanup_when_it_deleted_nothing__then_it_logs_nothing(
+    caplog: pytest.LogCaptureFixture,
+    answer: dict[str, Any],
+) -> None:
+    backend, driver = make_result_backend(result_ttl=90, cleanup_interval=None)
+    driver.fetch_row_returns = answer
+
+    with caplog.at_level(logging.DEBUG, logger=RESULTS_LOGGER):
+        assert await backend.cleanup() == 0
+
+    assert [r for r in caplog.records if r.name == RESULTS_LOGGER] == []
+
+
+@pytest.mark.anyio
+async def test_the_timer_when_it_starts__then_it_waits_a_jitter_then_the_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = with_clock(monkeypatch, runs=3)
+    backend, driver = timer_backend()
+
+    await backend.startup()
+    await until(lambda: clock.parked)
+
+    # The first wait is the jitter, within the interval; then the interval.
+    assert clock.delays == [5.0, 10.0, 10.0, 10.0]
+    assert fetches(driver) == 3  # noqa: PLR2004
+    await backend.shutdown()
+
+
+@pytest.mark.anyio
+async def test_the_timer_draws_its_jitter_between_zero_and_the_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = with_clock(monkeypatch, runs=0)
+    drawn: list[tuple[float, float]] = []
+
+    def uniform(low: float, high: float) -> float:
+        drawn.append((low, high))
+        return high
+
+    monkeypatch.setattr("random.uniform", uniform)
+    backend, _ = timer_backend(cleanup_interval=timedelta(minutes=2))
+
+    await backend.startup()
+    await until(lambda: clock.parked)
+
+    assert drawn == [(0, 120.0)]
+    assert clock.delays == [120.0]
+    await backend.shutdown()
+
+
+@pytest.mark.anyio
+async def test_the_timer_when_a_run_fails__then_it_logs_the_type_and_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = with_clock(monkeypatch, runs=2)
+    backend, driver = timer_backend()
+    driver.fetch_row_raises = RuntimeError("postgresql://user:hunter2@host/db")
+
+    with caplog.at_level(logging.INFO, logger=RESULTS_LOGGER):
+        await backend.startup()
+        await until(lambda: fetches(driver) == 1)
+        driver.fetch_row_raises = None
+        await until(lambda: clock.parked)
+        await backend.shutdown()
+
+    assert fetches(driver) == 2  # noqa: PLR2004
+    failures = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(failures) == 1
+    assert "RuntimeError" in failures[0].getMessage()
+    # Neither the message of the error nor a traceback reaches the log.
+    assert "hunter2" not in caplog.text
+    assert failures[0].exc_info is None
+    assert failures[0].exc_text is None
+
+
+@pytest.mark.anyio
+async def test_the_timer_when_it_is_cancelled__then_the_cancel_is_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = with_clock(monkeypatch, runs=0)
+    backend, _ = timer_backend()
+
+    await backend.startup()
+    await until(lambda: clock.parked)
+    task = backend._cleanup_task
+    assert task is not None
+
+    await backend.shutdown()
+
+    assert task.cancelled()
+
+
+@pytest.mark.anyio
+async def test_the_timer_when_the_backend_shuts_down__then_it_stops_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = with_clock(monkeypatch, runs=1)
+    backend, driver = timer_backend()
+    await backend.startup()
+    await until(lambda: clock.parked)
+    task = backend._cleanup_task
+    assert task is not None
+    stopped_when_closed: list[bool] = []
+    original = driver.on_shutdown
+
+    async def on_shutdown() -> None:
+        stopped_when_closed.append(task.done())
+        await original()
+
+    monkeypatch.setattr(driver, "on_shutdown", on_shutdown)
+    before = fetches(driver)
+
+    await backend.shutdown()
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert stopped_when_closed == [True]
+    assert fetches(driver) == before
+    assert backend._cleanup_task is None
+    assert driver.calls[-1] == ("on_shutdown", (), {})
+
+
+@pytest.mark.anyio
+async def test_the_timer_when_the_backend_starts_twice__then_there_is_one_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = with_clock(monkeypatch, runs=0)
+    backend, _ = timer_backend()
+
+    await backend.startup()
+    first = backend._cleanup_task
+    await backend.startup()
+    await until(lambda: clock.parked)
+
+    assert first is not None
+    assert backend._cleanup_task is first
+    assert clock.delays == [5.0]
+    await backend.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"result_ttl": None, "cleanup_interval": 10},
+        {"result_ttl": 60, "cleanup_interval": None},
+        {},
+    ],
+)
+async def test_the_timer_without_a_ttl_or_an_interval__then_there_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+) -> None:
+    clock = with_clock(monkeypatch, runs=5)
+    backend, driver = make_result_backend(**options)
+    tasks_before = asyncio.all_tasks()
+
+    await backend.startup()
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert asyncio.all_tasks() == tasks_before
+    assert clock.delays == []
+    assert driver.calls == [("on_startup", (), {})]
+    await backend.shutdown()
+
+
+@pytest.mark.anyio
+async def test_the_timer_when_the_backend_shuts_down__then_no_task_is_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = with_clock(monkeypatch, runs=0)
+    tasks_before = asyncio.all_tasks()
+    backend, _ = timer_backend()
+
+    await backend.startup()
+    await until(lambda: clock.parked)
+    await backend.shutdown()
+
+    assert asyncio.all_tasks() == tasks_before

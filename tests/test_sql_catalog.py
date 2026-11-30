@@ -168,6 +168,16 @@ def _broker_cases() -> Cases:
     }
 
 
+def _cleanup_statement(component: Component) -> Statement:
+    # Imported when called, so a missing builder fails this case alone.
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
+
+    return CleanupQuery(component.table_name).statement(
+        component.columns.primary_key,
+        component.columns.updated_at,
+    )
+
+
 def _result_backend_cases() -> Cases:
     return {
         "insert_or_update": lambda c: c.driver.insert_or_update_query.statement(
@@ -175,7 +185,7 @@ def _result_backend_cases() -> Cases:
             None,
             [c.columns.primary_key],
             "UPDATE",
-            [c.columns.result],
+            [c.columns.result, c.columns.updated_at],
         ),
         "insert_or_update_returning": lambda c: (
             c.driver.insert_or_update_query.statement(
@@ -183,7 +193,7 @@ def _result_backend_cases() -> Cases:
                 [c.columns.result],
                 [c.columns.primary_key],
                 "UPDATE",
-                [c.columns.result],
+                [c.columns.result, c.columns.updated_at],
             )
         ),
         "select_where": lambda c: c.driver.select_query.statement(
@@ -205,7 +215,7 @@ def _result_backend_cases() -> Cases:
                 None,
                 [c.columns.primary_key],
                 "UPDATE",
-                [c.columns.progress],
+                [c.columns.progress, c.columns.updated_at],
             )
         ),
         "progress_select": lambda c: c.driver.select_query.statement(
@@ -216,6 +226,7 @@ def _result_backend_cases() -> Cases:
         "delete_by_date": lambda c: c.driver.delete_by_date_query.statement(
             c.driver.created_at,
         ),
+        "cleanup": _cleanup_statement,
     }
 
 
@@ -450,7 +461,7 @@ class Family:
 
 FAMILIES = [
     Family("broker", broker_of, 61, (62, 63)),
-    Family("result_backend", result_backend_of, 62, (63,)),
+    Family("result_backend", result_backend_of, 61, (62, 63)),
     Family("scheduler_source", scheduler_source_of, 61, (62, 63)),
 ]
 

@@ -308,14 +308,26 @@ def test_broker_refuses_62_bytes_and_more(length: int) -> None:
         check("b" * length, BROKER)
 
 
-@pytest.mark.parametrize("length", [51, 52, 62])
-def test_result_backend_accepts_up_to_62_bytes(length: int) -> None:
+@pytest.mark.parametrize("length", [48, 49, 61])
+def test_result_backend_accepts_up_to_61_bytes(length: int) -> None:
+    # Step 3 adds "<t>_updated_at_idx": the 63 byte cut leaves it apart from
+    # "<t>_task_id_idx" and "<t>_pkey" up to 61 bytes, as for the other kinds.
     check("r" * length, RESULT_BACKEND)
 
 
-def test_result_backend_refuses_63_bytes() -> None:
+@pytest.mark.parametrize("length", [62, 63])
+def test_result_backend_refuses_62_bytes_and_more(length: int) -> None:
     with pytest.raises(IdentifierError, match="too long"):
-        check("r" * 63, RESULT_BACKEND)
+        check("r" * length, RESULT_BACKEND)
+
+
+def test_a_62_byte_result_backend_name_collides_on_its_three_cut_names() -> None:
+    name = "r" * 62
+    with pytest.raises(IdentifierError) as caught:
+        check(name, RESULT_BACKEND)
+    # The hash index, the primary key and the index step 3 adds all become
+    # "<t>_"; the first pair is named in excerpt form.
+    assert excerpt(name + "_") in str(caught.value)
 
 
 @pytest.mark.parametrize("length", [49, 50, 61])

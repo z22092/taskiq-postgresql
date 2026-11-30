@@ -160,28 +160,35 @@ def test_the_steps_are_the_sql_run_migrations_executes(
         runtime.create_index_query.make_query(runtime.index_columns)
     )
     # The broker's table got columns after its first release, and the results
-    # table one more column and a relaxed NOT NULL; each later step is one
-    # script, which run_migrations=True runs as it is.
+    # table one more column and a relaxed NOT NULL (step 2), then a column and
+    # its index (step 3); each later step is one script, which
+    # run_migrations=True runs as it is.
     if kind == "scheduler_source":
         assert later_steps == []
         assert (runtime.added_columns, runtime.added_indexes) == ((), ())
-    else:
+    elif kind == "broker":
         (upgrade,) = later_steps
         assert upgrade.number == 2  # noqa: PLR2004
         script = "\n".join(f"{statement};" for statement in upgrade.statements)
-        columns_and_indexes = runtime.add_columns_query.make_query(
+        assert script == runtime.add_columns_query.make_query(
             runtime.added_columns,
             runtime.added_indexes,
         )
-        if kind == "broker":
-            assert script == columns_and_indexes
-            assert upgrade.objects.nullable_columns == ()
-        else:
-            assert script == (
-                f"{columns_and_indexes}\n"
-                f"{DropNotNullQuery(runtime.table).make_query('result')}"
-            )
-            assert upgrade.objects.nullable_columns == ("result",)
+        assert upgrade.objects.nullable_columns == ()
+    else:
+        relax, stamp = later_steps
+        assert (relax.number, stamp.number) == (2, 3)
+        declared_relax, declared_stamp = runtime.steps
+        add = runtime.add_columns_query
+        assert "\n".join(f"{statement};" for statement in relax.statements) == (
+            f"{add.make_query(declared_relax.added_columns)}\n"
+            f"{DropNotNullQuery(runtime.table).make_query('result')}"
+        )
+        assert relax.objects.nullable_columns == ("result",)
+        assert "\n".join(f"{statement};" for statement in stamp.statements) == (
+            add.make_query(declared_stamp.added_columns, declared_stamp.added_indexes)
+        )
+        assert stamp.objects.nullable_columns == ()
     # A driver no component owns cannot compare, and probes instead: exactly
     # the relations the steps create.
     assert [schema.name, *(index.name for index in schema.indexes)] == (
@@ -276,7 +283,13 @@ def test_columns_and_indexes_are_described_without_sql_text() -> None:
         (("id",), "hash"),
         (("task_name",), "hash"),
     ]
-    assert table_schema("result_backend").primary_key.name == "task_id"
+    results = table_schema("result_backend")
+    assert results.primary_key.name == "task_id"
+    assert [step.number for step in results.steps] == [1, 2, 3]
+    assert [index.name for index in results.indexes] == [
+        "taskiq_results_task_id_idx",
+        "taskiq_results_updated_at_idx",
+    ]
 
 
 def test_the_types_a_later_step_needs_are_described() -> None:

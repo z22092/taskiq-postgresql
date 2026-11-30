@@ -35,9 +35,9 @@ SWEEP_OUT_OF_THE_WAY = 60.0
 FAST_SWEEP = 0.2
 
 # The first table name length whose derived names collide, per component: the
-# sequence and index names of the broker and the scheduler source are cut at
-# 62, the result backend's at 63.
-FIRST_TOO_LONG = [("broker", 62), ("result_backend", 63), ("scheduler_source", 62)]
+# sequence and index names of every component are cut at 62: the result
+# backend's step 3 adds "<t>_updated_at_idx" beside "<t>_task_id_idx".
+FIRST_TOO_LONG = [("broker", 62), ("result_backend", 62), ("scheduler_source", 62)]
 
 REFUSED_NAMES = [
     pytest.param("", id="empty"),

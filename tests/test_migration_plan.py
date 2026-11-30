@@ -461,6 +461,7 @@ def test_through_stops_after_that_step() -> None:
 
 @pytest.mark.parametrize("through", [0, 3])
 def test_through_must_name_a_step_every_table_has(through: int) -> None:
+    # The broker's table has two steps, the results table three.
     schemas = [table_schema("broker"), table_schema("result_backend")]
 
     with pytest.raises(ValueError, match=f"not step {through}"):
@@ -468,12 +469,27 @@ def test_through_must_name_a_step_every_table_has(through: int) -> None:
 
 
 def test_through_2_names_a_step_the_broker_and_the_results_tables_both_have() -> None:
-    schemas = [table_schema("broker"), table_schema("result_backend")]
+    broker = table_schema("broker")
+    results = table_schema("result_backend")
 
-    statements = migration_statements(schemas, through=2)
+    statements = migration_statements([broker, results], through=2)
 
-    assert statements == migration_statements(schemas)
+    assert statements == migration_statements(
+        [broker, dataclasses.replace(results, steps=results.steps[:2])],
+    )
+    assert statements != migration_statements([broker, results])
     assert any("ALTER COLUMN result DROP NOT NULL" in text for text in statements)
+    assert not any("updated_at" in text for text in statements)
+
+
+def test_through_3_takes_the_results_table_to_its_last_step() -> None:
+    results = table_schema("result_backend")
+
+    statements = migration_statements([results], through=3)
+
+    assert statements == migration_statements([results])
+    assert any("ADD COLUMN IF NOT EXISTS updated_at" in text for text in statements)
+    assert any("taskiq_results_updated_at_idx" in text for text in statements)
 
 
 def test_through_2_is_refused_while_the_scheduler_table_has_one_step() -> None:

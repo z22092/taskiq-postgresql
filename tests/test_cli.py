@@ -129,6 +129,11 @@ GOLDEN_RESULTS = (
     "ALTER TABLE jobs_results\n"
     "  ADD COLUMN IF NOT EXISTS progress BYTEA;\n"
     "ALTER TABLE jobs_results ALTER COLUMN result DROP NOT NULL;\n"
+    "ALTER TABLE jobs_results\n"
+    "  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL "
+    "DEFAULT NOW();\n"
+    "CREATE INDEX IF NOT EXISTS jobs_results_updated_at_idx\n"
+    "  ON jobs_results (updated_at);\n"
 )
 
 

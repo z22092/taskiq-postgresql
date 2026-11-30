@@ -133,6 +133,29 @@ def test_delete_by_date_binds_the_date_column_type_twice() -> None:
     assert statement.columns == ()
 
 
+def test_cleanup_statement_types_its_binds_and_its_two_result_columns() -> None:
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
+
+    pk = PrimaryKeyColumn(name="task_id", type_="Uuid")
+    updated_at = UpdatedAtColumn()
+    query = CleanupQuery("results")
+
+    statement = query.statement(pk, updated_at)
+
+    assert statement.text == query.make_query(pk, updated_at)
+    # Both lock keys, the age in seconds and the batch size, in $n order.
+    assert statement.params == (
+        TEXT,
+        TEXT,
+        ParamType.FLOAT8,
+        ParamType.INT8,
+    )
+    assert statement.columns == (
+        ("taken", ParamType.BOOL),
+        ("deleted", ParamType.INT8),
+    )
+
+
 def test_scheduler_statements() -> None:
     pk = PrimaryKeyColumn(name="id", type_="UUID")
     name = Column(name="task_name", type_="VARCHAR(100)")
