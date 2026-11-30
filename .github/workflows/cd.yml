@@ -74,6 +74,25 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # A release publishes only when CHANGELOG.md has its section and compare
+  # link, the ones `make release` writes. The script validates the version.
+  changelog:
+    name: changelog
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the CHANGELOG section of the release
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: python3 scripts/release.py check --version "$VERSION"
+
   attest:
     name: attest
     needs: build
@@ -177,7 +196,7 @@ jobs:
 
   publish-pypi:
     name: publish-pypi
-    needs: [build, attest, smoke]
+    needs: [build, attest, smoke, changelog]
     if: github.event_name == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

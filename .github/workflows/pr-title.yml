@@ -1,0 +1,44 @@
+name: PR title
+
+# The squash commit takes the pull request's title, and from 0.5.1 on that
+# title is the CHANGELOG entry (cliff.toml), so it must be a Conventional
+# Commit under 72 characters, like every commit subject (AGENTS.md).
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  conventional-title:
+    name: conventional-title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      # The title is read from the environment, never pasted into the script.
+      - name: Check that the title is a Conventional Commit
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          pattern='^(feat|fix|docs|test|refactor|style|build|ci|chore)(\([a-z0-9._-]+\))?!?: [^ ]'
+          if ! printf '%s\n' "$TITLE" | grep -Eq "$pattern"; then
+            echo "::error::The title must be a Conventional Commit, such as 'fix(psycopg): ...'; see AGENTS.md."
+            exit 1
+          fi
+          # Dependabot's group titles often run past 72 characters, and
+          # cliff.toml skips its build(deps) and ci(deps) commits, so they never
+          # become a CHANGELOG entry: only their format is checked.
+          if [ "$AUTHOR" = "dependabot[bot]" ]; then
+            exit 0
+          fi
+          if [ "${#TITLE}" -ge 72 ]; then
+            echo "::error::The title has ${#TITLE} characters; keep it under 72."
+            exit 1
+          fi
