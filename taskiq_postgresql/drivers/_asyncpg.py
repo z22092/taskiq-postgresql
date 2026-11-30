@@ -1,27 +1,45 @@
+"""
+The asyncpg facades: a query driver and a listen driver on the port handle.
+
+Both are thin: the pool, the dedicated ``LISTEN`` connection and every error
+that names the connection string come from the adapter in
+``taskiq_postgresql.drivers._asyncpg_port``, through the handle of the port
+(``taskiq_postgresql.core.port.handle``). What stays here is the surface the
+components and the tests use: ``async with driver``, ``driver.pool``,
+``driver.connection()`` over the native connection, the query methods and the
+listen driver's iterator.
+"""
+
 import logging
-from asyncio import Queue as AsyncQueue
-from asyncio import TimeoutError as AsyncTimeoutError
-from asyncio import wait_for
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from functools import partial
+from math import inf
 from types import TracebackType
-from typing import Any, AsyncGenerator, Optional, Sequence, Union
+from typing import Any, Optional, Sequence, Union
 
 from asyncpg import Connection, Pool, connect, create_pool
 from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
-from taskiq_postgresql.core.port.health import check_listen
+from taskiq_postgresql.core.port.facade import port_facade
+from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
+from taskiq_postgresql.core.port.health import notifications
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     Column,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.startup import Session, start_driver
+from taskiq_postgresql.drivers import _asyncpg_port
+from taskiq_postgresql.drivers._facade import LISTEN_NOT_OPEN, HandleHold, ListenHold
 from taskiq_postgresql.drivers._params import encode_params
 from taskiq_postgresql.exceptions import DatabaseConnectionError
-from taskiq_postgresql.utils.dsn import UNREADABLE_DSN, is_ambiguous_uri
+
+# connect and create_pool are listed because the adapter looks them up on this
+# module when it makes a connection or a pool, so a test that replaces them
+# here replaces them for it.
+__all__ = ["AsyncpgDriver", "AsyncpgListenDriver", "connect", "create_pool"]
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +47,9 @@ logger = logging.getLogger(__name__)
 _NOT_FETCHED: Any = object()
 
 
+@port_facade
 class AsyncpgDriver(QueryDriver):
     """Asyncpg backend."""
-
-    pool: Optional[Pool] = None
 
     def __init__(
         self,
@@ -60,6 +77,32 @@ class AsyncpgDriver(QueryDriver):
             added_indexes,
             **connection_kwargs,
         )
+        # Kept once: a bound method is a new object at every read, and a
+        # handle tells two sources apart by identity.
+        self._dsn_source = self._read_connection_string
+        self._hold = HandleHold(self._new_port, self._dsn_source)
+
+    def _read_connection_string(self) -> str:
+        """Return the connection string; the handle reads it when it opens."""
+        return self.connection_string
+
+    def _new_port(self) -> _asyncpg_port.AsyncpgPortDriver:
+        # The options as they are now, not as they were when the driver was built.
+        return _asyncpg_port.AsyncpgPortDriver(**self.connection_kwargs)
+
+    @property
+    def pool(self) -> Optional[Pool]:
+        """The asyncpg pool, or ``None`` while the driver holds none."""
+        return self._hold.current_pool()
+
+    @pool.setter
+    def pool(self, value: Optional[Pool]) -> None:
+        # Only to let go of the pool without closing it, as the tests do after
+        # they replaced the pool's factory with a stand-in.
+        if value is not None:
+            msg = "pool can only be set to None, which forgets it"
+            raise TypeError(msg)
+        self._hold.forget()
 
     @asynccontextmanager
     async def connection(self) -> AsyncGenerator[Connection, None]:
@@ -78,43 +121,20 @@ class AsyncpgDriver(QueryDriver):
             asyncio.TimeoutError: if no connection is free within
                 ``query_timeout``.
         """
-        if self.pool is None:
-            raise DatabaseConnectionError(
-                "The pool is not open: enter `async with driver` first.",
-            )
+        handle = self._hold.handle
+        if handle is None:
+            raise DatabaseConnectionError(NOT_OPEN)
         # The acquire timeout is also the budget asyncpg gives a cancelled
         # query to finish before it terminates the connection; without one, a
         # connection that never answers keeps the release, and its caller,
         # waiting for good.
-        async with self.pool.acquire(timeout=self.query_timeout) as connection:
+        async with handle.borrow(timeout=self.query_timeout) as connection:
             yield connection
 
     async def __aenter__(self) -> Self:
-        """Enter the context manager."""
-        # Raised here, where only `self` is a local: a frame that held the
-        # string would hand it to an error tracker that captures locals.
-        if self.pool is None and not await self._open_pool():
-            raise DatabaseConnectionError(UNREADABLE_DSN)
+        """Enter the context manager; the first entry opens the pool."""
+        await self._hold.enter(self.query_timeout)
         return self
-
-    async def _open_pool(self) -> bool:
-        """
-        Create the pool; ``False`` for a URI asyncpg would misread.
-
-        asyncpg's own ``ValueError`` for a bad port quotes part of the string,
-        and a host name made of the rest of a password reaches the resolver's
-        error, so the shared check runs first and refuses both.
-        """
-        if is_ambiguous_uri(self.connection_string):
-            return False
-        try:
-            self.pool = await create_pool(
-                self.connection_string,
-                **self.connection_kwargs,
-            )
-        except Exception as error:
-            raise DatabaseConnectionError(str(error)) from error
-        return True
 
     async def __aexit__(
         self,
@@ -123,6 +143,15 @@ class AsyncpgDriver(QueryDriver):
         traceback: Optional[TracebackType],
     ) -> None:
         """Exit the context manager."""
+
+    async def port_handle(self) -> tuple[HandleBase[Any, Any], DriverBase]:
+        """
+        Open the handle as entering the driver does, and return it.
+
+        Returns:
+            The handle and the adapter that made it, which a store drives.
+        """
+        return await self._hold.enter(self.query_timeout)
 
     async def insert(
         self,
@@ -246,27 +275,12 @@ class AsyncpgDriver(QueryDriver):
         Nothing to close when no query created the pool yet, or after a
         previous shutdown.
         """
-        pool = self.pool
-        if pool is None:
-            return
-        try:
-            await wait_for(pool.close(), self.query_timeout)
-        except AsyncTimeoutError:
-            # close() waits on every connection; one that never answers would
-            # hold the shutdown for good.
-            pool.terminate()
-        finally:
-            self.pool = None
+        await self._hold.release(self.query_timeout)
 
     async def execute(self, query: str, *values: Any) -> list[Any]:
         """Execute a query."""
         async with self, self.connection() as connection:
             return await connection.fetch(query, *values)
-
-
-async def _terminate(connection: Connection) -> None:
-    """Abort ``connection`` without waiting on a server that stopped answering."""
-    connection.terminate()
 
 
 class AsyncpgListenDriver(ListenDriver):
@@ -279,40 +293,31 @@ class AsyncpgListenDriver(ListenDriver):
         **connection_kwargs: Any,
     ) -> None:
         """Initialize the listen driver."""
-        # The base class folds the name: add_listener() quotes what it is
-        # given, so only the folded one receives the NOTIFY.
+        # The base class folds the name: LISTEN is sent with the folded one, so
+        # only that one receives the NOTIFY.
         super().__init__(connection_string, channel_name, **connection_kwargs)
-        self.connection: Optional[Connection] = None
-        # None: a connection closed, see _termination_handler.
-        self._queue: AsyncQueue[Optional[str]] = AsyncQueue()
+        # Kept once, see AsyncpgDriver.
+        self._dsn_source = self._read_connection_string
+        self._hold = ListenHold(self._new_port, self._dsn_source)
+
+    def _read_connection_string(self) -> str:
+        """Return the connection string; the handle reads it when it opens."""
+        return self.connection_string
+
+    def _new_port(self) -> _asyncpg_port.AsyncpgPortDriver:
+        # The options as they are now, not as they were when the driver was built.
+        return _asyncpg_port.AsyncpgPortDriver(
+            listen_options=dict(self.connection_kwargs),
+        )
+
+    @property
+    def connection(self) -> Optional[Connection]:
+        """The asyncpg connection that listens, or ``None`` while it is not open."""
+        return self._hold.native_connection()
 
     async def on_startup(self) -> None:
-        """On startup."""
-        connection = await self._connect()
-        if connection is None:
-            # Raised here, not in _connect: see AsyncpgDriver.__aenter__.
-            raise DatabaseConnectionError(UNREADABLE_DSN)
-        try:
-            await connection.add_listener(
-                self.channel_name,
-                self._notification_handler,
-            )
-            connection.add_termination_listener(self._termination_handler)
-        except Exception as error:
-            raise DatabaseConnectionError(str(error)) from error
-
-    async def _connect(self) -> Optional[Connection]:
-        """Connect; ``None`` for a URI asyncpg would misread."""
-        if is_ambiguous_uri(self.connection_string):
-            return None
-        try:
-            connection = self.connection = await connect(
-                self.connection_string,
-                **self.connection_kwargs,
-            )
-        except Exception as error:
-            raise DatabaseConnectionError(str(error)) from error
-        return connection
+        """Connect and ``LISTEN``; see ``ListenDriver.on_startup``."""
+        await self._hold.start(self.channel, self.query_timeout)
 
     async def on_shutdown(self) -> None:
         """
@@ -321,78 +326,25 @@ class AsyncpgListenDriver(ListenDriver):
         Nothing to do when it never opened or is already closed. Closing ends
         the LISTEN on the server, so there is no UNLISTEN round trip first.
         """
-        connection = self.connection
-        if connection is None:
-            return
-        try:
-            if not connection.is_closed():
-                # The outer bound covers asyncpg before 0.32, whose close()
-                # waits without a limit for a cancelled query's cancel request;
-                # close() aborts the socket itself when cancelled or timed out.
-                await wait_for(
-                    connection.close(timeout=self.query_timeout),
-                    self.query_timeout,
-                )
-        except Exception:
-            connection.terminate()
-        finally:
-            self.connection = None
-
-    def _notification_handler(
-        self,
-        con_ref: object,
-        pid: int,
-        channel: str,
-        payload: str,
-        /,
-    ) -> None:
-        """
-        Handle NOTIFY messages.
-
-        From asyncpg.connection.add_listener docstring:
-            A callable or a coroutine function receiving the following arguments:
-            **con_ref**: a Connection the callback is registered with;
-            **pid**: PID of the Postgres server that sent the notification;
-            **channel**: name of the channel the notification was sent to;
-            **payload**: the payload.
-        """
-        if self._queue is not None:
-            # Unparsed, see ListenDriver.__aiter__.
-            self._queue.put_nowait(payload)
-
-    def _termination_handler(self, connection: object, /) -> None:
-        """Wake ``__aiter__`` up when the connection closes, so that it ends."""
-        # Otherwise a connection the server ended leaves __aiter__ waiting on
-        # the queue for good, and nobody learns that LISTEN stopped.
-        self._queue.put_nowait(None)
+        await self._hold.stop(self.query_timeout)
 
     async def __aiter__(self) -> AsyncGenerator[str, None]:
         """
         Yield each payload until the connection closes or fails a health check.
 
         Raises:
-            DatabaseConnectionError: if the connection is not open, or does not
-                answer the health check, run after ``health_check_interval``
-                seconds without a NOTIFY.
+            DatabaseConnectionError: if the connection is not open, was closed,
+                or does not answer the health check, run after
+                ``health_check_interval`` seconds without a NOTIFY.
         """
-        connection = self.connection
-        if connection is None:
-            raise DatabaseConnectionError("the LISTEN connection is not open")
-        while not connection.is_closed():
-            try:
-                payload = await wait_for(
-                    self._queue.get(),
-                    self.health_check_interval,
-                )
-            except AsyncTimeoutError:
-                await check_listen(
-                    connection.execute(
-                        self.listen_text,
-                        timeout=self.query_timeout,
-                    ),
-                    partial(_terminate, connection),
-                )
-                continue
-            # A None left by an earlier connection is stale: keep reading.
-            if payload is not None:
-                yield payload
+        listener = self._hold.listener
+        if listener is None:
+            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
+        # None never checks; an interval that never ends says so to the listener.
+        interval = self.health_check_interval
+        async for payload in notifications(
+            listener,
+            interval=inf if interval is None else interval,
+            timeout=self.query_timeout,
+        ):
+            yield payload

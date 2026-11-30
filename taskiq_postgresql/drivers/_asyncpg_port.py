@@ -235,6 +235,13 @@ class AsyncpgPortListener:
         """Show the class only."""
         return f"{type(self).__name__}()"
 
+    @property
+    def native_connection(self) -> Optional[AsyncpgConnection]:
+        """The asyncpg connection that listens, or ``None`` while stopped."""
+        # Outside the Listener protocol: the facade shows it as its
+        # ``connection``, and tests read it to tell a closed listener.
+        return self._connection
+
     async def start(self) -> None:
         """
         Connect and ``LISTEN``; return once the channel is active.
@@ -246,7 +253,12 @@ class AsyncpgPortListener:
         if self._connection is not None:
             return
         connection = await self._handle.connect_listener()
-        failure = await self._listen(connection)
+        try:
+            failure = await self._listen(connection)
+        except BaseException:
+            # A cancelled start: nothing else holds the connection yet.
+            self._give_up(connection)
+            raise
         if failure is not None:
             self._give_up(connection)
             raise failure
