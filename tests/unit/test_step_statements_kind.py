@@ -58,6 +58,14 @@ def test_the_result_backend_kind_runs_step_2_of_the_results_tables_only() -> Non
     assert not any("channel" in statement for statement in statements)
 
 
+def test_the_result_backend_kind_runs_step_3_and_no_other_table_has_it() -> None:
+    statements = run([BROKER, RESULTS, SCHEDULER], step=3)
+
+    assert statements == [lock_of(RESULTS), *RESULTS.steps[2].statements]
+    assert any("updated_at" in statement for statement in statements)
+    assert run([BROKER, RESULTS], step=3, kind="broker") == []
+
+
 def test_a_kind_with_no_table_among_the_schemas_runs_nothing() -> None:
     assert run([BROKER, SCHEDULER], step=2, kind="result_backend") == []
 

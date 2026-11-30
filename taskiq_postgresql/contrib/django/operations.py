@@ -5,9 +5,9 @@ Migration ``0001`` runs step 1 of every configured table. A later step has a
 number of its own for each kind of table (the broker's step 2 and the result
 backend's step 2 are different steps), so each later migration runs one step
 of one kind: ``0002`` the broker's step 2, ``0003`` the result backend's step
-2. A release that adds a step adds the migration that runs it. The operation
-reads the settings when ``migrate`` applies it, so the migrations are the
-same for every project.
+2, ``0004`` the result backend's step 3. A release that adds a step adds the
+migration that runs it. The operation reads the settings when ``migrate``
+applies it, so the migrations are the same for every project.
 """
 
 from __future__ import annotations

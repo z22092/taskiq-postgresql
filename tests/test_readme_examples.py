@@ -535,7 +535,8 @@ def test_when_the_schema_blocks_are_read__then_they_match_the_generated_sql() ->
             driver.create_index_query.make_query(driver.index_columns),
         ]
         # Each step after the CREATEs, as startup runs it: the broker's columns
-        # and index, the results table's progress column and relaxed NOT NULL.
+        # and index, the results table's progress column and relaxed NOT NULL,
+        # then its updated_at column and the index on it.
         statements.extend(
             declared_step_script(driver.table, step) for step in driver.steps
         )
@@ -543,6 +544,8 @@ def test_when_the_schema_blocks_are_read__then_they_match_the_generated_sql() ->
     assert "ALTER TABLE taskiq_messages" in expected["taskiq_messages"]
     assert "ADD COLUMN IF NOT EXISTS progress BYTEA" in expected["taskiq_results"]
     assert "ALTER COLUMN result DROP NOT NULL" in expected["taskiq_results"]
+    assert "ADD COLUMN IF NOT EXISTS updated_at" in expected["taskiq_results"]
+    assert "taskiq_results_updated_at_idx" in expected["taskiq_results"]
     generated = {}
     for kind in migrations.COMPONENT_KINDS:
         schema = table_schema(kind)
@@ -957,7 +960,9 @@ def test_when_the_format_example_is_installed__then_generate_prints_it(
         "- `result`: bytea, null\n"
         "- `created_at`: timestamptz, not null\n"
         "- `progress`: bytea, null\n"
+        "- `updated_at`: timestamptz, not null\n"
         "- index `taskiq_results_task_id_idx`: hash on task_id\n"
+        "- index `taskiq_results_updated_at_idx`: btree on updated_at\n"
     )
     assert PostgresqlCMD().exec([*command, "--option", "color=red"]) == 2  # noqa: PLR2004
     assert "unknown options: color" in capsys.readouterr().err

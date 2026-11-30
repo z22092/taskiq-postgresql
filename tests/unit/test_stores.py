@@ -282,7 +282,7 @@ async def test_a_result_is_upserted_by_task_id() -> None:
                 [columns.primary_key, columns.result],
                 ["task-1", b"data"],
                 [columns.primary_key],
-                [columns.result],
+                [columns.result, columns.updated_at],
             ),
         ),
     ]
@@ -342,7 +342,7 @@ async def test_progress_is_upserted_by_task_id_in_its_own_column() -> None:
                 [columns.primary_key, columns.progress],
                 ["task-1", b'{"state":"STARTED"}'],
                 [columns.primary_key],
-                [columns.progress],
+                [columns.progress, columns.updated_at],
             ),
         ),
     ]
@@ -409,6 +409,120 @@ async def test_results_are_deleted_by_date_with_both_bounds_as_given(
     await store.delete_by_date(from_date, to_date)
 
     assert driver.calls == [("delete_by_date", (from_date, to_date))]
+
+
+def _cleanup_answers(
+    driver: RecordingDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[Optional[dict[str, Any]]],
+) -> None:
+    """Make the driver's ``fetch_row`` answer from ``answers``, one per call."""
+    remaining = list(answers)
+
+    async def fetch_row(query: str, *values: Any) -> Optional[dict[str, Any]]:
+        driver.calls.append(("fetch_row", (query, *values)))
+        return remaining.pop(0)
+
+    monkeypatch.setattr(driver, "fetch_row", fetch_row)
+
+
+def test_a_result_store_builds_the_cleanup_statement_over_its_columns() -> None:
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
+
+    store, driver, columns = _result_store()
+
+    expected = CleanupQuery(driver.table).statement(
+        columns.primary_key,
+        columns.updated_at,
+    )
+
+    assert store.cleanup_statement == expected
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_runs_the_statement_with_the_lock_and_the_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CLEANUP_LOCK_NAMESPACE,
+    )
+
+    store, driver, _ = _result_store()
+    _cleanup_answers(driver, monkeypatch, [{"taken": True, "deleted": 2}])
+
+    deleted = await store.cleanup(90, 5)
+
+    assert deleted == 2  # noqa: PLR2004
+    # The seconds travel as a float, the table name folded, as the lock's key.
+    assert driver.calls == [
+        (
+            "fetch_row",
+            (
+                store.cleanup_statement.text,
+                CLEANUP_LOCK_NAMESPACE,
+                "taskiq_results",
+                90.0,
+                5,
+            ),
+        ),
+    ]
+    assert type(driver.calls[0][1][3]) is float
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_goes_on_while_each_batch_is_full_and_sums_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, driver, _ = _result_store()
+    _cleanup_answers(
+        driver,
+        monkeypatch,
+        [
+            {"taken": True, "deleted": 3},
+            {"taken": True, "deleted": 3},
+            {"taken": True, "deleted": 1},
+        ],
+    )
+
+    assert await store.cleanup(60.0, 3) == 7  # noqa: PLR2004
+    assert [name for name, _ in driver.calls] == ["fetch_row"] * 3
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_stops_after_a_short_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, driver, _ = _result_store()
+    _cleanup_answers(driver, monkeypatch, [{"taken": True, "deleted": 2}])
+
+    assert await store.cleanup(60.0, 3) == 2  # noqa: PLR2004
+    assert len(driver.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_whose_lock_is_held_deletes_nothing_and_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, driver, _ = _result_store()
+    _cleanup_answers(driver, monkeypatch, [{"taken": False, "deleted": 0}])
+
+    assert await store.cleanup(60.0, 3) == 0
+    assert len(driver.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_keeps_what_it_deleted_when_the_lock_is_lost_midway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, driver, _ = _result_store()
+    _cleanup_answers(
+        driver,
+        monkeypatch,
+        [{"taken": True, "deleted": 3}, {"taken": False, "deleted": 0}],
+    )
+
+    assert await store.cleanup(60.0, 3) == 3  # noqa: PLR2004
+    assert len(driver.calls) == 2  # noqa: PLR2004
 
 
 @pytest.mark.anyio

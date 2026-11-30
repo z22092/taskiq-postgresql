@@ -69,6 +69,15 @@ ALTER TABLE taskiq_results
   ADD COLUMN IF NOT EXISTS progress BYTEA;
 ALTER TABLE taskiq_results ALTER COLUMN result DROP NOT NULL;
 
+-- result_backend VarChar: step 3
+-- creates table: no
+-- columns: updated_at
+-- indexes: taskiq_results_updated_at_idx btree (updated_at)
+ALTER TABLE taskiq_results
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();
+CREATE INDEX IF NOT EXISTS taskiq_results_updated_at_idx
+  ON taskiq_results (updated_at);
+
 -- result_backend Text: step 1
 -- creates table: yes
 -- columns: task_id, result, created_at
@@ -85,6 +94,15 @@ ALTER TABLE taskiq_results
   ADD COLUMN IF NOT EXISTS progress BYTEA;
 ALTER TABLE taskiq_results ALTER COLUMN result DROP NOT NULL;
 
+-- result_backend Text: step 3
+-- creates table: no
+-- columns: updated_at
+-- indexes: taskiq_results_updated_at_idx btree (updated_at)
+ALTER TABLE taskiq_results
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();
+CREATE INDEX IF NOT EXISTS taskiq_results_updated_at_idx
+  ON taskiq_results (updated_at);
+
 -- result_backend Uuid: step 1
 -- creates table: yes
 -- columns: task_id, result, created_at
@@ -100,6 +118,15 @@ CREATE INDEX IF NOT EXISTS taskiq_results_task_id_idx ON taskiq_results USING HA
 ALTER TABLE taskiq_results
   ADD COLUMN IF NOT EXISTS progress BYTEA;
 ALTER TABLE taskiq_results ALTER COLUMN result DROP NOT NULL;
+
+-- result_backend Uuid: step 3
+-- creates table: no
+-- columns: updated_at
+-- indexes: taskiq_results_updated_at_idx btree (updated_at)
+ALTER TABLE taskiq_results
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();
+CREATE INDEX IF NOT EXISTS taskiq_results_updated_at_idx
+  ON taskiq_results (updated_at);
 
 -- scheduler_source: step 1
 -- creates table: yes

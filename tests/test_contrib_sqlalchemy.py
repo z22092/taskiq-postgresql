@@ -323,17 +323,20 @@ def test_the_table_is_the_description() -> None:
     } == {"hash"}
 
 
-def test_the_results_table_has_a_nullable_result_and_a_progress_column() -> None:
+def test_the_results_table_has_a_nullable_result_a_progress_and_an_updated_at() -> None:
     metadata = taskiq_metadata(table_schema("result_backend"))
 
     table = metadata.tables["taskiq_results"]
-    # Step 2 made result nullable and added progress, which come last.
+    # Step 2 made result nullable and added progress, and step 3 added
+    # updated_at; both come last.
     assert [(column.name, column.nullable) for column in table.columns] == [
         ("task_id", False),
         ("result", True),
         ("created_at", False),
         ("progress", True),
+        ("updated_at", False),
     ]
+    assert str(table.c.updated_at.server_default.arg) == "NOW()"  # type: ignore[union-attr]
     assert str(table.c.progress.type.compile(dialect=postgresql.dialect())) == "BYTEA"
     assert table.c.progress.server_default is None
 
@@ -369,9 +372,9 @@ def test_long_names_are_shortened_as_postgresql_shortens_them() -> None:
     folded = LONG_NAME.lower()
     assert table.name == folded
     assert table.primary_key.name == f"{folded[:58]}_pkey"
-    assert [index.name for index in table.indexes] == [
-        f"{folded}_task_id_idx"[:63],
-    ]
+    assert sorted(index.name for index in table.indexes) == sorted(
+        [f"{folded}_task_id_idx"[:63], f"{folded}_updated_at_idx"[:63]]
+    )
 
 
 @pytest.mark.parametrize(

@@ -2217,8 +2217,8 @@ def _result_backend_parts(
     task_id_type: str,
 ) -> TableDeclaration:
     from taskiq_postgresql.result_backend import (  # noqa: PLC0415
-        RESULTS_STEPS,
         Table,
+        results_steps,
     )
 
     columns = Table(primary_key=PrimaryKeyColumn(name="task_id", type_=task_id_type))
@@ -2229,7 +2229,7 @@ def _result_backend_parts(
         # The result backend leaves created_at to the driver's default.
         created_at=CreatedAtColumn(),
         index_columns=[columns.primary_key],
-        steps=RESULTS_STEPS,
+        steps=results_steps(table.configured, columns),
     )
 
 

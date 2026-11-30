@@ -194,13 +194,29 @@ RESULTS_STEP_2 = (
     "ALTER TABLE taskiq_results\n  ADD COLUMN IF NOT EXISTS progress BYTEA",
     "ALTER TABLE taskiq_results ALTER COLUMN result DROP NOT NULL",
 )
+RESULTS_STEP_3 = (
+    (
+        "ALTER TABLE taskiq_results\n"
+        "  ADD COLUMN IF NOT EXISTS updated_at "
+        "TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS taskiq_results_updated_at_idx\n"
+        "  ON taskiq_results (updated_at)"
+    ),
+)
+UPDATED_AT_INDEX = migrations.IndexSchema(
+    "taskiq_results_updated_at_idx",
+    ("updated_at",),
+    "btree",
+)
 
 
 @pytest.mark.parametrize("field", ["VarChar", "Text", "Uuid"])
 def test_the_results_table_has_a_second_step_that_adds_progress(field: str) -> None:
     schema = table_schema("result_backend", field_for_task_id=field)
 
-    step_1, step_2 = schema.steps
+    step_1, step_2, _ = schema.steps
     assert (step_1.number, step_2.number) == (1, 2)
     assert step_2.statements == RESULTS_STEP_2
     assert step_2.objects == migrations.StepObjects(
@@ -214,7 +230,24 @@ def test_the_results_table_has_a_second_step_that_adds_progress(field: str) -> N
     assert "result BYTEA NOT NULL" in step_1.statements[0]
 
 
-def test_the_results_final_description_has_result_nullable_and_progress_last() -> None:
+@pytest.mark.parametrize("field", ["VarChar", "Text", "Uuid"])
+def test_the_results_table_has_a_third_step_that_adds_updated_at(field: str) -> None:
+    schema = table_schema("result_backend", field_for_task_id=field)
+
+    assert [step.number for step in schema.steps] == [1, 2, 3]
+    step_3 = schema.steps[2]
+    assert step_3.statements == RESULTS_STEP_3
+    assert step_3.objects == migrations.StepObjects(
+        creates_table=False,
+        columns=("updated_at",),
+        indexes=(UPDATED_AT_INDEX,),
+        nullable_columns=(),
+    )
+
+
+def test_the_results_final_description_has_result_nullable_and_the_clocks_last() -> (
+    None
+):
     schema = table_schema("result_backend")
 
     assert [column.name for column in schema.columns] == [
@@ -222,6 +255,7 @@ def test_the_results_final_description_has_result_nullable_and_progress_last() -
         "result",
         "created_at",
         "progress",
+        "updated_at",
     ]
     by_name = {column.name: column for column in schema.columns}
     assert by_name["result"].nullable
@@ -230,9 +264,48 @@ def test_the_results_final_description_has_result_nullable_and_progress_last() -
     assert (progress.sql_type, progress.type_name) == ("BYTEA", "bytea")
     assert progress.nullable
     assert progress.default is None
+    updated_at = by_name["updated_at"]
+    assert updated_at.type_name == by_name["created_at"].type_name
+    assert not updated_at.nullable
+    assert updated_at.default == by_name["created_at"].default
+    assert updated_at.default is not None
     assert not by_name["task_id"].nullable
     assert not by_name["created_at"].nullable
-    assert schema.indexes == schema.steps[0].objects.indexes
+    assert schema.indexes == (*schema.steps[0].objects.indexes, UPDATED_AT_INDEX)
+
+
+def test_the_results_steps_are_the_two_a_backend_declares_after_create_table() -> None:
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        DeclaredStep,
+        UpdatedAtColumn,
+    )
+    from taskiq_postgresql.result_backend import Table, results_steps  # noqa: PLC0415
+
+    columns = Table(primary_key=PrimaryKeyColumn())
+
+    steps = results_steps("jobs", columns)
+
+    assert len(steps) == 2  # noqa: PLR2004
+    # Step 2 is released and stays as it was.
+    assert steps[0] == DeclaredStep(
+        added_columns=[columns.progress],
+        nullable_columns=(columns.result.name,),
+    )
+    assert steps[1] == DeclaredStep(
+        added_columns=[columns.updated_at],
+        added_indexes=[
+            AddedIndex(name="jobs_updated_at_idx", columns=[columns.updated_at]),
+        ],
+    )
+    assert isinstance(columns.updated_at, UpdatedAtColumn)
+
+
+def test_the_results_steps_name_the_index_after_the_configured_table() -> None:
+    from taskiq_postgresql.result_backend import Table, results_steps  # noqa: PLC0415
+
+    (_, step_3) = results_steps("Results", Table(primary_key=PrimaryKeyColumn()))
+
+    assert [index.name for index in step_3.added_indexes] == ["Results_updated_at_idx"]
 
 
 def test_the_broker_and_the_scheduler_keep_the_steps_they_had() -> None:
@@ -380,7 +453,7 @@ def test_the_statements_of_a_step_are_the_script_run_migrations_executes() -> No
     )
 
     driver = build_component("result_backend", table_name="jobs").driver
-    (step,) = driver.steps
+    step, step_3 = driver.steps
     # The third-party drivers that import the builders from abc.query keep them.
     assert Reexported is DeclaredStep
 
@@ -391,6 +464,9 @@ def test_the_statements_of_a_step_are_the_script_run_migrations_executes() -> No
     )
     assert declared_step_script("jobs", step) == "\n".join(
         f"{statement};" for statement in statements
+    )
+    assert declared_step_statements("jobs", step_3) == tuple(
+        statement.replace("taskiq_results", "jobs") for statement in RESULTS_STEP_3
     )
     # A step that declares nothing has no statement.
     assert declared_step_script("jobs", DeclaredStep()) == ""
