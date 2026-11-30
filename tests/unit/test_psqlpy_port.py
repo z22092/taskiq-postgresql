@@ -9,10 +9,12 @@ from taskiq_postgresql.drivers._psqlpy_port import (
 )
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import UNREADABLE_DSN
+from tests.helpers import word
 
 pytestmark = pytest.mark.anyio
 
-SECRET = "s3cr3t-not-a-real-password"  # noqa: S105
+# Made up at run time: no secret-looking literal sits in the repository.
+SECRET = word()
 # A string psqlpy cannot parse; the password in it must never be shown.
 UNPARSEABLE = f"postgresql://user:{SECRET}@localhost:not-a-port/db"
 # A string it reads; nothing ever connects to it in these tests.
