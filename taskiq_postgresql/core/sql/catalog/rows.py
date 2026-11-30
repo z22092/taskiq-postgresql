@@ -197,6 +197,49 @@ class ClaimByIdQuery(QueryBase):
         )
 
 
+class CleanupQuery(QueryBase):
+    """
+    Query deleting a batch of the rows whose clock is older than a limit.
+
+    ``$1`` and ``$2`` are the two keys of an advisory try-lock (the namespace
+    and the table name), ``$3`` the age in seconds and ``$4`` the batch size.
+    Only one session at a time takes the lock; the others delete nothing and
+    see ``taken`` false. The lock is held to the end of the statement's
+    transaction, and a row another transaction has locked is skipped.
+    """
+
+    def make_query(self, primary_key: Column, updated_at: Column) -> str:
+        """
+        Return the query as a string.
+
+        Returns:
+            One row: ``taken`` (whether this session got the lock) and
+            ``deleted`` (how many rows it deleted, oldest first).
+        """
+        key = primary_key.name
+        clock = updated_at.name
+        return (
+            "WITH gate AS (SELECT pg_try_advisory_xact_lock("  # noqa: S608
+            "hashtext($1::text), hashtext($2::text)) AS taken), "
+            f"doomed AS (SELECT {key} FROM {self.table_name} "
+            "WHERE (SELECT taken FROM gate) "
+            f"AND {clock} < NOW() - make_interval(secs => $3::double precision) "
+            f"ORDER BY {clock} LIMIT $4::bigint FOR UPDATE SKIP LOCKED), "
+            f"deleted AS (DELETE FROM {self.table_name} "
+            f"WHERE {key} IN (SELECT {key} FROM doomed) RETURNING 1) "
+            "SELECT (SELECT taken FROM gate) AS taken, "
+            "(SELECT count(*) FROM deleted) AS deleted"
+        )
+
+    def statement(self, primary_key: Column, updated_at: Column) -> Statement:
+        """Return the query typed: text, text, seconds, batch size."""
+        return Statement(
+            self.make_query(primary_key, updated_at),
+            (ParamType.TEXT, ParamType.TEXT, ParamType.FLOAT8, ParamType.INT8),
+            (("taken", ParamType.BOOL), ("deleted", ParamType.INT8)),
+        )
+
+
 class DeleteByDateQuery(QueryBase):
     """
     Query deleting the rows whose ``column`` is ``$1`` or later.

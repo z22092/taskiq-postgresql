@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional, Union
 
+from taskiq_postgresql.core.sql.catalog import CLEANUP_LOCK_NAMESPACE, CleanupQuery
 from taskiq_postgresql.core.stores.schema import TableStore
 from taskiq_postgresql.exceptions import ResultIsMissingError
 
@@ -15,7 +16,12 @@ if TYPE_CHECKING:
 
 
 class ResultStore(TableStore):
-    """The serialized results of one result backend."""
+    """
+    The serialized results of one result backend.
+
+    Attributes:
+        cleanup_statement: The deletion of one batch of the oldest rows.
+    """
 
     def __init__(self, schema: SchemaStore, table: Table) -> None:
         """
@@ -27,10 +33,18 @@ class ResultStore(TableStore):
         """
         super().__init__(schema)
         self._table = table
+        self._identifier = schema.declaration.table
+        self.cleanup_statement = CleanupQuery(self._identifier).statement(
+            table.primary_key,
+            table.updated_at,
+        )
 
     async def set(self, task_id: Any, data: bytes) -> None:
         """
         Store the serialized result of a task, replacing an earlier one.
+
+        The write renews the row's ``updated_at``, the clock ``cleanup``
+        measures.
 
         Args:
             task_id: The id of the task.
@@ -43,7 +57,7 @@ class ResultStore(TableStore):
             [columns.primary_key, columns.result],
             [task_id, data],
             [columns.primary_key],
-            [columns.result],
+            [columns.result, columns.updated_at],
         )
 
     async def exists(self, task_id: Any) -> bool:
@@ -92,7 +106,8 @@ class ResultStore(TableStore):
 
         Only the ``progress`` column is written, so the result of the same
         task, if one is stored, stays as it is; ``set`` leaves the progress
-        alone the same way.
+        alone the same way. The write renews the row's ``updated_at``, as
+        ``set`` does.
 
         Args:
             task_id: The id of the task.
@@ -104,7 +119,7 @@ class ResultStore(TableStore):
             [columns.primary_key, columns.progress],
             [task_id, data],
             [columns.primary_key],
-            [columns.progress],
+            [columns.progress, columns.updated_at],
         )
 
     async def get_progress(self, task_id: Any) -> Optional[bytes]:
@@ -153,3 +168,36 @@ class ResultStore(TableStore):
                 sets no upper bound.
         """
         await self.driver.delete_by_date(from_date, to_date)
+
+    async def cleanup(self, seconds: float, batch_size: int) -> int:
+        """
+        Delete the rows not written for ``seconds``, a batch at a time.
+
+        Each batch is one statement that takes a try-lock first, so only one
+        session cleans the table at once; a session that does not get it
+        deletes nothing. Rows another transaction holds locked are left for
+        the next run. A batch short of ``batch_size`` ends the loop.
+
+        Args:
+            seconds: The age, in seconds since the last write, from which a
+                row is deleted.
+            batch_size: The most rows one statement deletes.
+
+        Returns:
+            How many rows were deleted.
+        """
+        total = 0
+        while True:
+            row = await self.driver.fetch_row(
+                self.cleanup_statement.text,
+                CLEANUP_LOCK_NAMESPACE,
+                self._identifier.name,
+                float(seconds),
+                batch_size,
+            )
+            if row is None or not row["taken"]:
+                return total
+            deleted = int(row["deleted"])
+            total += deleted
+            if deleted < batch_size:
+                return total

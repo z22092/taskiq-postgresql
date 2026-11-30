@@ -1,5 +1,8 @@
+import random
+from asyncio import Task, create_task, sleep, wait
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from logging import getLogger
 from typing import Any, Final, Literal, Optional, TypeVar, Union
 
 from taskiq import AsyncResultBackend, TaskiqResult
@@ -9,10 +12,13 @@ from taskiq.serializers.pickle import PickleSerializer
 
 from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.core.sql.catalog import (
+    AddedIndex,
     Column,
     CreatedAtColumn,
     DeclaredStep,
     PrimaryKeyColumn,
+    UpdatedAtColumn,
+    index_name,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
@@ -21,11 +27,21 @@ from taskiq_postgresql.core.stores.schema import SchemaStore, build_driver
 from taskiq_postgresql.utils import (
     Dsn,
     dsn_before_startup,
+    parse_seconds,
     require_dsn,
     resolve_dsn,
 )
 
 _ReturnType = TypeVar("_ReturnType")
+
+logger = getLogger(__name__)
+
+# 100 years (36525 days): NOW() minus a longer age leaves the range of
+# timestamptz, and the statement would fail on every run.
+_MAX_RESULT_TTL: Final = 36525 * 86400
+# The server reads the batch size as a bigint and LIMIT takes no more; a
+# 32-bit ceiling keeps one statement's work and locks bounded.
+_MAX_BATCH_SIZE: Final = 2**31 - 1
 
 
 @dataclass
@@ -42,17 +58,42 @@ class Table:
         type_="BYTEA",
         nullable=True,
     )
+    # Added by step 3, never by CREATE TABLE. Every write renews it, so it
+    # is the time since the last write that ``result_ttl`` measures.
+    updated_at: Column = UpdatedAtColumn()  # noqa: RUF009
 
 
-# Step 2 of the results table, the one definition: the backend declares it and
-# ``migrations`` describes the same step for a kind. ``result`` stops being
-# NOT NULL so that a row can hold progress before it holds a result.
-RESULTS_STEPS: Final = (
-    DeclaredStep(
-        added_columns=[Table.progress],
-        nullable_columns=(Table.result.name,),
-    ),
-)
+def results_steps(table: str, columns: Table) -> tuple[DeclaredStep, ...]:
+    """
+    Return the steps after ``CREATE TABLE`` of the results table.
+
+    The one definition: the backend declares it, and ``migrations`` describes
+    the same step for a kind. Step 2: ``progress`` is added and ``result``
+    stops being NOT NULL, so that a row can hold progress before it holds a
+    result. Step 3: ``updated_at`` and its index, for ``result_ttl``.
+
+    Args:
+        table: The table name, as configured.
+        columns: The result backend's columns.
+
+    Returns:
+        The steps, in the order they run.
+    """
+    return (
+        DeclaredStep(
+            added_columns=[columns.progress],
+            nullable_columns=(columns.result.name,),
+        ),
+        DeclaredStep(
+            added_columns=[columns.updated_at],
+            added_indexes=[
+                AddedIndex(
+                    name=index_name(table, columns.updated_at),
+                    columns=[columns.updated_at],
+                ),
+            ],
+        ),
+    )
 
 
 class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
@@ -70,6 +111,9 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         driver: Literal["asyncpg", "psqlpy", "psycopg"] = "asyncpg",
         run_migrations: bool = False,
         store_progress: bool = True,
+        result_ttl: Optional[Union[float, timedelta]] = None,
+        cleanup_interval: Optional[float] = 3600.0,
+        cleanup_batch_size: int = 1000,
         **connect_kwargs: Any,
     ) -> None:
         """
@@ -92,15 +136,67 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
                 do not depend on it. Pass ``False`` while a process that reads
                 results still runs a release without progress: it would
                 take a row that holds only progress for a result.
+            result_ttl: delete the results not written for this long, as
+                seconds or a ``timedelta``; ``None`` deletes nothing. It
+                counts from the last write of the row (its result or its
+                progress) and applies to every row of the table, so give the
+                backend its own table. Needs the ``DELETE`` privilege.
+            cleanup_interval: seconds between two cleanups of the timer that
+                startup() starts when ``result_ttl`` is set; ``None`` starts no
+                timer and leaves ``cleanup()`` to the caller. The first run
+                waits a random part of it, so processes started together do
+                not all clean at once.
+            cleanup_batch_size: the most rows one cleanup statement deletes,
+                from 1 to 2147483647; a cleanup repeats it while batches are
+                full.
             connect_kwargs: additional arguments for nats `ConnectionPool` class.
 
         Raises:
             TypeError: if ``dsn`` is ``None``, empty or blank.
+            ValueError: if ``result_ttl`` or ``cleanup_interval`` is not a
+                finite number of seconds above zero, ``result_ttl`` is more
+                than 100 years, or ``cleanup_batch_size`` is not an int from
+                1 to 2147483647.
         """
         # stacklevel 3: the warning points at the line that built the backend.
         table = Identifier.parse(table_name, what="table name", stacklevel=3)
         dsn = require_dsn(dsn, type(self).__name__)
+        ttl_seconds = (
+            None
+            if result_ttl is None
+            else parse_seconds(
+                result_ttl,
+                "result_ttl",
+            )
+        )
+        if ttl_seconds is not None and ttl_seconds > _MAX_RESULT_TTL:
+            msg = f"result_ttl must be at most 100 years, got {result_ttl!r:.50}"
+            raise ValueError(msg)
+        interval_seconds = (
+            None
+            if cleanup_interval is None
+            else parse_seconds(
+                cleanup_interval,
+                "cleanup_interval",
+            )
+        )
+        # bool is an int subclass, so True would silently mean a batch of 1.
+        if (
+            not isinstance(cleanup_batch_size, int)
+            or isinstance(cleanup_batch_size, bool)
+            or not 1 <= cleanup_batch_size <= _MAX_BATCH_SIZE
+        ):
+            msg = (
+                "cleanup_batch_size must be an int from 1 to "
+                f"{_MAX_BATCH_SIZE}, got {cleanup_batch_size!r:.50}"
+            )
+            raise ValueError(msg)
         self._dsn: Final[Dsn] = dsn
+        self.result_ttl: Final = ttl_seconds
+        self.cleanup_interval: Final = interval_seconds
+        self.cleanup_batch_size: Final = cleanup_batch_size
+        self._table_label: Final = table.name
+        self._cleanup_task: Optional[Task[None]] = None
         self.keep_results: Final = keep_results
         self.store_progress: Final = store_progress
         self.table_name: Final = table_name
@@ -123,7 +219,7 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
             ],
             created_at=CreatedAtColumn(),
             index_columns=[self.columns.primary_key],
-            steps=RESULTS_STEPS,
+            steps=results_steps(table.configured, self.columns),
         )
         self.driver = build_driver(
             "result_backend",
@@ -166,16 +262,80 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         # Binds again here, for a driver swapped in after the constructor.
         self._store.bind(self.dsn)
         await self._store.start()
+        if (
+            self.result_ttl is not None
+            and self.cleanup_interval is not None
+            and self._cleanup_task is None
+        ):
+            self._cleanup_task = create_task(
+                self._cleanup_forever(self.cleanup_interval)
+            )
 
     async def shutdown(self) -> None:
         """
-        Close the connection pool.
+        Stop the cleanup timer, then close the connection pool.
 
         startup() opens it to read the catalog, so a backend that never reads
         a result holds one too. Nothing to close before startup(), or after a
         previous shutdown().
         """
+        task, self._cleanup_task = self._cleanup_task, None
+        if task is not None:
+            task.cancel()
+            # Waited for, so no cleanup is running on a pool being closed.
+            # wait() does not raise the task's CancelledError, and needs no
+            # Task.cancelling(), which Python 3.10 lacks.
+            await wait({task})
         await self._store.close()
+
+    async def cleanup(self) -> int:
+        """
+        Delete the results not written for ``result_ttl``.
+
+        Call it after startup(). The timer startup() starts calls it too.
+        Only one process at a time cleans the table: one that finds another
+        cleaning deletes nothing. Rows are deleted in batches of
+        ``cleanup_batch_size``, oldest first, and a row another transaction
+        holds locked is left for the next run.
+
+        Returns:
+            How many results were deleted.
+
+        Raises:
+            ValueError: if ``result_ttl`` is ``None``.
+        """
+        if self.result_ttl is None:
+            msg = "cleanup() needs result_ttl: it says how old a result must be"
+            raise ValueError(msg)
+        deleted = await self._store.cleanup(self.result_ttl, self.cleanup_batch_size)
+        if deleted:
+            logger.info(
+                "Deleted %d results older than %s seconds from %s",
+                deleted,
+                self.result_ttl,
+                self._table_label,
+            )
+        return deleted
+
+    async def _cleanup_forever(self, interval: float) -> None:
+        """
+        Run ``cleanup()`` every ``interval`` seconds until cancelled.
+
+        A failed run is logged by the error's type only (its message can carry
+        a DSN) and the next one is tried.
+        """
+        # Not for security: it only spreads the first runs of processes that
+        # started together.
+        await sleep(random.uniform(0, interval))  # noqa: S311
+        while True:
+            try:
+                await self.cleanup()
+            except Exception as error:
+                logger.warning(
+                    "Cleaning up old results failed: %s",
+                    type(error).__name__,
+                )
+            await sleep(interval)
 
     async def set_result(
         self,

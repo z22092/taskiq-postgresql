@@ -19,6 +19,12 @@ SAVED_LOCK_TIMEOUT: Final = "taskiq_postgresql_step.lock_timeout"
 # still serialize their migrations. Changing the SQL or the namespace breaks it.
 MIGRATION_LOCK_NAMESPACE: Final = "taskiq_postgresql"
 
+# The first key of the cleanup's try-lock (the second is the table name). It
+# is not the migration key and no contract between releases: a cleanup holds it
+# for one statement only, so two releases that disagree only run two cleanups
+# at once, which the row locks keep safe.
+CLEANUP_LOCK_NAMESPACE: Final = "taskiq_postgresql.cleanup"
+
 # One template for both forms: the query binds the two arguments, the script
 # writes them as literals.
 _LOCK_TEMPLATE: Final = "SELECT pg_advisory_xact_lock(hashtext({ns}), hashtext({key}))"

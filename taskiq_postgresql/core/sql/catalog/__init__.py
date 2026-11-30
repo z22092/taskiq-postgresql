@@ -40,6 +40,7 @@ from taskiq_postgresql.core.sql.catalog.introspection import (
     database_read,
 )
 from taskiq_postgresql.core.sql.catalog.locks import (
+    CLEANUP_LOCK_NAMESPACE,
     MAX_LOCK_TIMEOUT,
     MIGRATION_LOCK_NAMESPACE,
     SAVED_LOCK_TIMEOUT,
@@ -53,6 +54,7 @@ from taskiq_postgresql.core.sql.catalog.locks import (
 from taskiq_postgresql.core.sql.catalog.rows import (
     ClaimByIdQuery,
     ClaimDueQuery,
+    CleanupQuery,
     DeleteByDateQuery,
     DeleteQuery,
     ExistsQuery,
@@ -64,6 +66,7 @@ from taskiq_postgresql.core.sql.catalog.rows import (
 )
 
 __all__ = [
+    "CLEANUP_LOCK_NAMESPACE",
     "MAX_LOCK_TIMEOUT",
     "MIGRATION_LOCK_NAMESPACE",
     "SAVED_LOCK_TIMEOUT",
@@ -73,6 +76,7 @@ __all__ = [
     "ClaimByIdQuery",
     "ClaimColumns",
     "ClaimDueQuery",
+    "CleanupQuery",
     "Column",
     "CreateIndexQuery",
     "CreateTableQuery",

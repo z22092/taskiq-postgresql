@@ -7,12 +7,14 @@ drivers that import them from here, and it is removed with ``QueryDriver`` in
 """
 
 from taskiq_postgresql.core.sql.catalog import (
+    CLEANUP_LOCK_NAMESPACE,
     MIGRATION_LOCK_NAMESPACE,
     AddColumnsQuery,
     AddedIndex,
     ClaimByIdQuery,
     ClaimColumns,
     ClaimDueQuery,
+    CleanupQuery,
     Column,
     CreatedAtColumn,
     CreateIndexQuery,
@@ -34,12 +36,14 @@ from taskiq_postgresql.core.sql.catalog import (
 )
 
 __all__ = [
+    "CLEANUP_LOCK_NAMESPACE",
     "MIGRATION_LOCK_NAMESPACE",
     "AddColumnsQuery",
     "AddedIndex",
     "ClaimByIdQuery",
     "ClaimColumns",
     "ClaimDueQuery",
+    "CleanupQuery",
     "Column",
     "CreateIndexQuery",
     "CreateTableQuery",
