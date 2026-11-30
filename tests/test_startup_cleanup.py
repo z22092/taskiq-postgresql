@@ -179,6 +179,8 @@ async def test_a_failed_listen_start_leaves_no_pool_and_no_listen_connection(
     async def listen_then_fail() -> None:
         # The real start first, so a LISTEN connection is open when it fails.
         await opened_listen()
+        # Control for the check below: the LISTEN connection is really open here.
+        assert broker.listen_driver.connection is not None
         raise error
 
     monkeypatch.setattr(broker.listen_driver, "on_startup", listen_then_fail)
