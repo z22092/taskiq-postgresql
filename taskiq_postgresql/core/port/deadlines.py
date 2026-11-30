@@ -46,10 +46,6 @@ async def bounded(
     if timeout is None:
         return await answer
     task = ensure_future(answer)
-    # A second cancellation, such as shutdown() and then the end of listen(),
-    # can stop _give_up() before it gathers the task; asyncio would then report
-    # the error of an answer nobody waits for any more as never retrieved.
-    task.add_done_callback(_read_outcome)
     try:
         done, _ = await wait({task}, timeout=timeout)
     finally:
@@ -58,12 +54,6 @@ async def bounded(
     if not done:
         raise AsyncTimeoutError
     return task.result()
-
-
-def _read_outcome(task: Future[Any]) -> None:
-    """Mark the error of ``task``, if any, as read."""
-    if not task.cancelled():
-        task.exception()
 
 
 async def _give_up(task: Future[Any], abort: Callable[[], Awaitable[None]]) -> None:
@@ -77,6 +67,9 @@ async def _give_up(task: Future[Any], abort: Callable[[], Awaitable[None]]) -> N
         await wait({task}, timeout=ABORT_WAIT)
     finally:
         # Only left running if the abort failed to wake it; on an aborted
-        # connection the cancellation ends it at once.
+        # connection the cancellation ends it at once. A second cancellation
+        # of the caller (shutdown() and then the end of listen()) can stop
+        # this wait too: gather still reads the task's error when it ends, so
+        # asyncio never reports it as never retrieved.
         task.cancel()
         await gather(task, return_exceptions=True)

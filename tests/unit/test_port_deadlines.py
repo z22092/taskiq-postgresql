@@ -1,6 +1,7 @@
 """``bounded``: a deadline on one answer, with an abort that wakes the wait."""
 
 import asyncio
+import contextlib
 import gc
 import time
 from typing import Any
@@ -145,16 +146,22 @@ async def test_when_the_caller_is_cancelled_twice__then_no_error_is_left_unread(
 ):
     loop = asyncio.get_running_loop()
     seen: list[dict[str, Any]] = []
+    failed = asyncio.Event()
     loop.set_exception_handler(lambda _loop, context: seen.append(context))
     try:
 
         async def answer() -> None:
             # A driver that answers a cancellation with an error of its own,
-            # after a while: nobody waits for it once the caller is gone.
+            # after a while, and ignores the cancellations that come in the
+            # meantime: nobody waits for that error once the caller is gone.
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                await asyncio.sleep(0.15)
+                ends = loop.time() + 0.15
+                while (left := ends - loop.time()) > 0:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.sleep(left)
+                failed.set()
                 msg = "late"
                 raise ConnectionError(msg) from None
 
@@ -174,4 +181,6 @@ async def test_when_the_caller_is_cancelled_twice__then_no_error_is_left_unread(
     finally:
         loop.set_exception_handler(None)
 
+    # The answer did end with its error, so the check below is not vacuous.
+    assert failed.is_set()
     assert seen == []
