@@ -9,8 +9,9 @@ comes from the catalog in ``core/sql/``, and a test skips only for a
 capability the adapter declares, never for a driver's name.
 
 An adapter class is ``<Driver>PortDriver``, built with the options of its
-pool as keyword arguments: ``POOL_OF_ONE`` gives each test a pool of one
-connection, so that a connection lent twice is the same connection.
+pool as keyword arguments: ``SMALLEST_POOL`` gives each test the smallest pool
+the driver accepts, one connection for asyncpg and psycopg, so that a
+connection lent twice is the same connection there.
 """
 
 import ast
@@ -61,11 +62,14 @@ from tests.silent_proxy import SilentProxy
 
 pytestmark = pytest.mark.anyio
 
-# The options that keep a driver's pool to one connection, by driver.
-POOL_OF_ONE: dict[str, dict[str, Any]] = {
+# The options that keep a driver's pool as small as it can be, by driver: one
+# connection, except psqlpy, whose pool refuses fewer than two ("must be more
+# than 1"). The one test that needs a pool of one (an aborted connection is not
+# lent again) is skipped for a driver that cannot abort, which psqlpy is.
+SMALLEST_POOL: dict[str, dict[str, Any]] = {
     "asyncpg": {"min_size": 1, "max_size": 1},
     "psycopg": {"min_size": 1, "max_size": 1},
-    "psqlpy": {"max_db_pool_size": 1},
+    "psqlpy": {"max_db_pool_size": 2},
 }
 # How long a test waits for a connection from a healthy server.
 ACQUIRE_WAIT = 10.0
@@ -105,10 +109,10 @@ def adapter_class(driver: str) -> type[DriverBase]:
 
 @pytest.fixture
 def make_port(driver: str, adapter_class: type[DriverBase]) -> Callable[[], Any]:
-    """Build a driver of the port, with a pool of one connection."""
+    """Build a driver of the port, with the smallest pool it accepts."""
 
     def make() -> Any:
-        return adapter_class(**POOL_OF_ONE[driver])
+        return adapter_class(**SMALLEST_POOL[driver])
 
     return make
 
