@@ -106,3 +106,14 @@ releases.
 - Names between the two limits of the table keep working, with cut index
   names; mixed-case names keep working and warn.
 - Every accepted name gets the same lock key it has today.
+
+## Update (PR15)
+
+2026-11-30. The result backend's longest accepted name is 61 bytes, the same
+as the other components, where the table above says 62. Step 3 of its table
+adds the index `<table>_updated_at_idx`, whose suffix is 15 bytes (the
+broker's `_not_before_idx` too) against the 12 of `_task_id_idx`, so
+`check_table_names` refuses a 62-byte name through the rule this ADR set,
+with no new code. A 62-byte result backend table name that worked before is
+now refused at construction; the migration path above (rename, configure the
+new name, migrate) applies.

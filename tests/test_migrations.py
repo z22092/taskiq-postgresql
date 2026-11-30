@@ -215,9 +215,16 @@ def test_only_the_broker_and_the_results_table_add_columns_to_an_existing_table(
         (index.name, [column.name for column in index.columns])
         for index in broker.added_indexes
     ] == [("taskiq_messages_not_before_idx", ["channel", "not_before", "id"])]
-    # The results table adds the column progress and no index.
-    assert [column.name for column in result_backend.added_columns] == ["progress"]
-    assert tuple(result_backend.added_indexes) == ()
+    # The results table adds progress (step 2) and updated_at with its index
+    # (step 3).
+    assert [column.name for column in result_backend.added_columns] == [
+        "progress",
+        "updated_at",
+    ]
+    assert [
+        (index.name, [column.name for column in index.columns])
+        for index in result_backend.added_indexes
+    ] == [("taskiq_results_updated_at_idx", ["updated_at"])]
     assert (
         tuple(scheduler_source.added_columns),
         tuple(scheduler_source.added_indexes),

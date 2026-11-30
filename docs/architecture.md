@@ -181,18 +181,19 @@ builders: as columns and indexes (`TableSchema`), and as the ordered
 statements `on_startup` runs (`MigrationStep`: step 1 is `CREATE TABLE` and
 its indexes; step 2 and later come from the declaration's ordered list of
 `DeclaredStep`: on the broker's table the added columns and their index, on the
-result backend's the `progress` column and the relaxed `result`, and none on
-the scheduler's). One catalog function, `declared_step_statements`, builds each
-step's statements for both. `taskiq postgresql
-generate` (`cli.py`) renders the steps as a script for another migration tool,
-with the same advisory lock and, by default, a `SET LOCAL lock_timeout` first,
-so that a run against a live database fails instead of queueing behind open
-transactions. `taskiq postgresql migrate` runs the migration of
-`run_migrations=True` once. `taskiq postgresql plan` and `check` read one
-database's catalog, in one `SELECT` that also returns `current_database()`
-and `current_schemas(false)`, through the schema store of a component (or a
-throwaway catalog driver with `--component`; `read_database`): `plan` prints `MigrationPlan.render_sql`
-with a comment naming that database, or hands the tables cut down to their
+result backend's two steps (the `progress` column and the relaxed `result`,
+then the `updated_at` column and its index), and none on the scheduler's). One
+catalog function, `declared_step_statements`, builds each step's statements for
+both. `taskiq postgresql generate` (`cli.py`) renders the steps as a script for
+another migration tool, with the same advisory lock and, by default, a `SET
+LOCAL lock_timeout` first, so that a run against a live database fails instead
+of queueing behind open transactions. `taskiq postgresql migrate` runs the
+migration of `run_migrations=True` once. `taskiq postgresql plan` and `check`
+read one database's catalog, in one `SELECT` that also returns
+`current_database()` and `current_schemas(false)`, through the schema store of
+a component (or a throwaway catalog driver with `--component`;
+`read_database`): `plan` prints `MigrationPlan.render_sql` with a comment
+naming that database, or hands the tables cut down to their
 pending steps (`MigrationPlan.pending_schemas`) to another format, and the same
 comment, as the file's first line, to any format that declares a keyword-only
 `comments` parameter (`inspect.signature`), whichever package registers it;
@@ -282,28 +283,27 @@ fails while a step is missing because `TaskiqStepOp` is an upgrade operation.
 `contrib/django/` is a Django app (label `taskiq_postgresql`) with
 migrations and no models. Migration `0001` holds `RunTaskiqStep(1)` and each
 later one a `RunTaskiqStep(N, kind=...)` (`operations.py`): `0002` the broker's
-step 2 and `0003` the result backend's. When `migrate` applies one, the
-operation reads
-`TASKIQ_POSTGRESQL_TARGETS` (`conf.py`: `module:object` paths and dicts given
-to `table_schema`, all resolved by `collect_schemas`, which describes each
-table once) and `TASKIQ_POSTGRESQL_LOCK_TIMEOUT`, and runs
-`step_statements(..., step=N, kind=kind)` for the configured tables of its kind
-(every table for step 1) through the schema
-editor, one statement at a time and without parameters, in the migration's
-transaction: the advisory locks in name order and the steps' statements,
-bounded as the Alembic steps are. So `sqlmigrate` shows the SQL, a router's
-`allow_migrate` decides as for any operation, a database that is not
+step 2, `0003` the result backend's step 2 and `0004` its step 3. When
+`migrate` applies one, the operation reads `TASKIQ_POSTGRESQL_TARGETS`
+(`conf.py`: `module:object` paths and dicts given to `table_schema`, all
+resolved by `collect_schemas`, which describes each table once) and
+`TASKIQ_POSTGRESQL_LOCK_TIMEOUT`, and runs `step_statements(..., step=N,
+kind=kind)` for the configured tables of its kind (every table for step 1)
+through the schema editor, one statement at a time and without parameters, in
+the migration's transaction: the advisory locks in name order and the steps'
+statements, bounded as the Alembic steps are. So `sqlmigrate` shows the SQL, a
+router's `allow_migrate` decides as for any operation, a database that is not
 PostgreSQL raises `NotSupportedError`, and the reverse runs nothing. Missing or
 empty targets, and a table name that is not a plain SQL identifier, raise
 `ImproperlyConfigured` before any statement runs; the app's `ready()` registers
 a system check (`taskiq_postgresql.E001`, `E002`) that reads the settings, and
-the names of the dicts, without importing the paths (`parse_target` only
-checks their form). Because the migrations are static and read the settings
-when they run, a step added by a release needs a new migration file, one per
-step and kind of table, because step 2 of the broker's table and step 2 of the
-result backend's are two steps (`RunTaskiqStep(number, kind=...)` runs one of
-them through `step_statements(..., kind=...)`);
-`tests/test_contrib_django.py` pins one migration per step and kind.
+the names of the dicts, without importing the paths (`parse_target` only checks
+their form). Because the migrations are static and read the settings when they
+run, a step added by a release needs a new migration file, one per step and
+kind of table, because step 2 of the broker's table and step 2 of the result
+backend's are two steps (`RunTaskiqStep(number, kind=...)` runs one of them
+through `step_statements(..., kind=...)`); `tests/test_contrib_django.py` pins
+one migration per step and kind.
 `contrib/django_format.py` is the `django` migration format: one
 `migrations.RunSQL` per step and table with the SQL written out, so the file
 imports only Django, `RunSQL.noop` as reverse, and the option `dependencies`
@@ -313,16 +313,20 @@ Django itself, so `generate --format django` works without the extra.
 | Table | Columns | Indexes |
 |---|---|---|
 | `taskiq_messages` | `id SERIAL` (PK), `task_id` (type from `field_for_task_id`), `task_name VARCHAR`, `message BYTEA`, `labels JSONB`, `created_at`; added: `channel VARCHAR`, `not_before TIMESTAMP WITH TIME ZONE` | hash on `id`; added: btree `taskiq_messages_not_before_idx` on `(channel, not_before, id)` |
-| `taskiq_results` | `task_id` (PK, type from `field_for_task_id`), `result BYTEA` (nullable), `created_at`; added: `progress BYTEA` (nullable) | hash on `task_id` |
+| `taskiq_results` | `task_id` (PK, type from `field_for_task_id`), `result BYTEA` (nullable), `created_at`; added: `progress BYTEA` (nullable), `updated_at TIMESTAMP WITH TIME ZONE` | hash on `task_id`; added: btree `taskiq_results_updated_at_idx` on `(updated_at)` |
 | `taskiq_schedulers` | `id UUID` (PK), `task_name VARCHAR(100)`, `schedule JSONB`, `updated_at`, `created_at` | hash on `id` and on `task_name` |
 
 All columns but the broker's `channel` and the result backend's `result` and
 `progress` are `NOT NULL`; `created_at`, `updated_at` and `not_before` default
-to `NOW()`. A row stored by 0.4.x has no `channel`. A row of the results table
-holds a result, a progress report or both, each written by its own upsert; only
-a row with `result IS NOT NULL` is a ready result. `progress` is UTF-8 JSON
-(`TaskProgress.model_dump_json()`), whatever the backend's `serializer` is, and
-`keep_results=False` deletes the row, progress included, when a result is read.
+to `NOW()`. The results table's `updated_at` is renewed by every upsert (the
+`SET` of both lists it), so it is the time of the last write; `result_ttl` and
+`cleanup()` delete by it, and the btree index on it serves the cleanup. A row
+that existed before step 3 got the time the step ran. A row stored by 0.4.x has
+no `channel`. A row of the results table holds a result, a progress report or
+both, each written by its own upsert; only a row with `result IS NOT NULL` is a
+ready result. `progress` is UTF-8 JSON (`TaskProgress.model_dump_json()`),
+whatever the backend's `serializer` is, and `keep_results=False` deletes the
+row, progress included, when a result is read.
 
 ### Queries by operation
 
@@ -331,10 +335,11 @@ a row with `result IS NOT NULL` is a ready result. `progress` is UTF-8 JSON
 | `PostgresqlBroker.kick` | `InsertQuery` | `INSERT ... (..., channel, not_before) VALUES ($1, ..., $5, NOW() + make_interval(secs => $6::double precision)) RETURNING id`, then `NOTIFY` when the message is due at once |
 | `PostgresqlBroker.listen`, sweep | `ClaimDueQuery`, run by `fetch_row` | `DELETE FROM ... WHERE id = (SELECT id ... WHERE channel = $1 AND not_before <= NOW() ORDER BY not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING message` |
 | `PostgresqlBroker.listen`, notified id | `ClaimByIdQuery`, run by `fetch_row` | `DELETE FROM ... WHERE id = $2 AND not_before <= NOW() AND (channel = $1 OR channel IS NULL) RETURNING message` |
-| `PostgresqlResultBackend.set_result` | `InsertOrUpdateQuery` | `INSERT ... ON CONFLICT (task_id) DO UPDATE SET result = EXCLUDED.result` |
+| `PostgresqlResultBackend.set_result` | `InsertOrUpdateQuery` | `INSERT ... ON CONFLICT (task_id) DO UPDATE SET result = EXCLUDED.result, updated_at = EXCLUDED.updated_at` |
 | `is_result_ready` | `ExistsQuery` | `SELECT 1 FROM ... WHERE task_id = $1 AND result IS NOT NULL` |
 | `get_result` | `SelectQuery`, then `DeleteQuery` unless `keep_results` | `SELECT result ... WHERE task_id = $1 AND result IS NOT NULL`; a row without a result raises `ResultIsMissingError` before any `DELETE` |
-| `set_progress` (nothing when `store_progress` is `False`) | `InsertOrUpdateQuery` | `INSERT (task_id, progress) ... ON CONFLICT (task_id) DO UPDATE SET progress = EXCLUDED.progress` |
+| `set_progress` (nothing when `store_progress` is `False`) | `InsertOrUpdateQuery` | `INSERT (task_id, progress) ... ON CONFLICT (task_id) DO UPDATE SET progress = EXCLUDED.progress, updated_at = EXCLUDED.updated_at` |
+| `PostgresqlResultBackend.cleanup`, and the timer `startup()` starts with `result_ttl` | `CleanupQuery`, run by `fetch_row`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time runs a batch against a table |
 | `get_progress` | `SelectQuery` | `SELECT progress ... WHERE task_id = $1`; `None` without a row or with a `NULL` |
 | `delete_by_date` | `DeleteByDateQuery` | `DELETE ... WHERE created_at >= $1 AND ($2::... IS NULL OR created_at <= $2)`, so a `NULL` `to_date` means no upper bound |
 | `PostgresqlSchedulerSource.get_schedules` | `SelectQuery` | `SELECT id, schedule FROM ...` |

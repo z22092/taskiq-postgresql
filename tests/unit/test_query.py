@@ -194,6 +194,59 @@ def test_delete_by_date_treats_a_null_upper_bound_as_none() -> None:
     )
 
 
+def test_cleanup_takes_the_lock_then_deletes_the_oldest_rows_it_can_lock() -> None:
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
+
+    sql = CleanupQuery("results").make_query(TASK_ID, UpdatedAtColumn())
+
+    assert sql == (
+        "WITH gate AS (SELECT pg_try_advisory_xact_lock("
+        "hashtext($1::text), hashtext($2::text)) AS taken), "
+        "doomed AS (SELECT task_id FROM results "
+        "WHERE (SELECT taken FROM gate) "
+        "AND updated_at < NOW() - make_interval(secs => $3::double precision) "
+        "ORDER BY updated_at LIMIT $4::bigint FOR UPDATE SKIP LOCKED), "
+        "deleted AS (DELETE FROM results "
+        "WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) "
+        "SELECT (SELECT taken FROM gate) AS taken, "
+        "(SELECT count(*) FROM deleted) AS deleted"
+    )
+
+
+def test_cleanup_names_the_columns_it_is_given() -> None:
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
+
+    key = Column("job_id", "UUID")
+    clock = Column("touched_at", "TIMESTAMP WITH TIME ZONE")
+
+    sql = CleanupQuery("jobs").make_query(key, clock)
+
+    assert "SELECT job_id FROM jobs" in sql
+    assert "AND touched_at < NOW()" in sql
+    assert "ORDER BY touched_at" in sql
+    assert "WHERE job_id IN (SELECT job_id FROM doomed)" in sql
+
+
+def test_cleanup_binds_every_value() -> None:
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
+
+    sql = CleanupQuery("results").make_query(TASK_ID, UpdatedAtColumn())
+
+    assert [f"${n}" in sql for n in (1, 2, 3, 4)] == [True] * 4
+    assert "$5" not in sql
+    assert "'" not in sql
+
+
+def test_the_cleanup_lock_namespace_is_not_the_migration_key() -> None:
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CLEANUP_LOCK_NAMESPACE,
+        MIGRATION_LOCK_NAMESPACE,
+    )
+
+    assert CLEANUP_LOCK_NAMESPACE == "taskiq_postgresql.cleanup"
+    assert CLEANUP_LOCK_NAMESPACE != MIGRATION_LOCK_NAMESPACE
+
+
 def test_select_without_filter() -> None:
     assert SelectQuery("schedules").make_query([Column("schedule", "JSONB")]) == (
         "SELECT schedule FROM schedules "

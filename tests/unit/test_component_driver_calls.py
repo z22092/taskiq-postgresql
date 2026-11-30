@@ -12,7 +12,7 @@ import json
 import logging
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import TracebackType
 from typing import Any, Optional
@@ -633,7 +633,7 @@ async def test_results_when_a_result_is_set__then_it_is_upserted_by_task_id() ->
                 [columns.primary_key, columns.result],
                 ["task-1", backend.serializer.dumpb(result)],
                 [columns.primary_key],
-                [columns.result],
+                [columns.result, columns.updated_at],
             ),
             {},
         ),
@@ -800,7 +800,7 @@ async def test_progress_when_it_is_set__then_only_its_column_is_upserted() -> No
                 [columns.primary_key, columns.progress],
                 ["task-1", STARTED_JSON],
                 [columns.primary_key],
-                [columns.progress],
+                [columns.progress, columns.updated_at],
             ),
             {},
         ),
@@ -1082,3 +1082,108 @@ async def test_schedules_when_it_shuts_down__then_the_driver_is_closed() -> None
     await source.shutdown()
 
     assert driver.calls == [("on_shutdown", (), {})]
+
+
+# The calls ``cleanup()`` makes. The timer that runs it is tested in
+# ``test_result_ttl.py``.
+
+CLEANED = {"taken": True, "deleted": 0}
+RESULTS_LOGGER = "taskiq_postgresql.result_backend"
+
+
+def fetches(driver: RecordingDriver) -> int:
+    """Count the cleanup statements the driver was asked to run."""
+    return [name for name, _, _ in driver.calls].count("fetch_row")
+
+
+@pytest.mark.anyio
+async def test_cleanup_when_it_is_called__then_the_store_statement_runs() -> None:
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CLEANUP_LOCK_NAMESPACE,
+        CleanupQuery,
+    )
+
+    backend, driver = make_result_backend(
+        result_ttl=timedelta(hours=1),
+        cleanup_interval=None,
+        cleanup_batch_size=10,
+    )
+    driver.fetch_row_returns = {"taken": True, "deleted": 4}
+    columns = backend.columns
+    text = CleanupQuery(driver.table).make_query(
+        columns.primary_key,
+        columns.updated_at,
+    )
+
+    assert await backend.cleanup() == 4  # noqa: PLR2004
+
+    assert driver.calls == [
+        ("fetch_row", (text, CLEANUP_LOCK_NAMESPACE, "taskiq_results", 3600.0, 10), {}),
+    ]
+
+
+@pytest.mark.anyio
+async def test_cleanup_when_the_batch_is_full__then_it_asks_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, driver = make_result_backend(result_ttl=60, cleanup_batch_size=2)
+    answers = [
+        {"taken": True, "deleted": 2},
+        {"taken": True, "deleted": 2},
+        {"taken": True, "deleted": 1},
+    ]
+
+    async def fetch_row(query: str, *values: Any) -> dict[str, Any]:
+        driver.calls.append(("fetch_row", (query, *values), {}))
+        return answers.pop(0)
+
+    monkeypatch.setattr(driver, "fetch_row", fetch_row)
+
+    assert await backend.cleanup() == 5  # noqa: PLR2004
+    assert fetches(driver) == 3  # noqa: PLR2004
+
+
+@pytest.mark.anyio
+async def test_cleanup_without_a_ttl__then_it_raises_and_calls_nothing() -> None:
+    backend, driver = make_result_backend()
+
+    with pytest.raises(ValueError, match="result_ttl"):
+        await backend.cleanup()
+
+    assert driver.calls == []
+
+
+@pytest.mark.anyio
+async def test_cleanup_when_it_deleted_rows__then_it_logs_the_count_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    backend, driver = make_result_backend(result_ttl=90, cleanup_interval=None)
+    driver.fetch_row_returns = {"taken": True, "deleted": 3}
+
+    with caplog.at_level(logging.INFO, logger=RESULTS_LOGGER):
+        await backend.cleanup()
+
+    records = [r for r in caplog.records if r.name == RESULTS_LOGGER]
+    assert [(r.levelno, r.getMessage()) for r in records] == [
+        (
+            logging.INFO,
+            "Deleted 3 results older than 90.0 seconds from taskiq_results",
+        ),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "answer", [{"taken": True, "deleted": 0}, {"taken": False, "deleted": 0}]
+)
+async def test_cleanup_when_it_deleted_nothing__then_it_logs_nothing(
+    caplog: pytest.LogCaptureFixture,
+    answer: dict[str, Any],
+) -> None:
+    backend, driver = make_result_backend(result_ttl=90, cleanup_interval=None)
+    driver.fetch_row_returns = answer
+
+    with caplog.at_level(logging.DEBUG, logger=RESULTS_LOGGER):
+        assert await backend.cleanup() == 0
+
+    assert [r for r in caplog.records if r.name == RESULTS_LOGGER] == []

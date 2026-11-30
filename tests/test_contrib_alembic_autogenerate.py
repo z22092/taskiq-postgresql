@@ -112,6 +112,8 @@ def prepare(dsn: str, driver: str, state: str, schema: TableSchema) -> None:
         script = BROKER_TABLE_0_4_SQL.format(table=schema.name)
     elif state == "step-1":
         script = script_through(schema, 1)
+    elif state == "step-2":
+        script = script_through(schema, 2)
     elif state == "current":
         script = script_through(schema, schema.steps[-1].number)
     else:
@@ -507,7 +509,7 @@ def test_no_alembic_plugin_entry_point_is_published() -> None:
     ("kind", "table_name", "state", "expected"),
     [
         ("broker", "Jobs_Queue", "0.4-ddl", [2]),
-        ("result_backend", LONG_NAME, "fresh", [1, 2]),
+        ("result_backend", LONG_NAME, "fresh", [1, 2, 3]),
     ],
     ids=["mixed-case-0.4", "long-mixed-case-fresh"],
 )
@@ -575,7 +577,7 @@ def test_autogenerate_leaves_only_the_step_for_a_column_it_relaxes(
     assert not asyncio.run(column_is_not_null(dsn, schema.name, RELAXED))
 
 
-def test_autogenerate_leaves_only_the_step_for_progress_and_a_relaxed_result(
+def test_autogenerate_leaves_only_the_steps_for_progress_relaxed_result_updated_at(
     driver: str,
     new_database: Callable[[], str],
 ) -> None:
@@ -584,17 +586,21 @@ def test_autogenerate_leaves_only_the_step_for_progress_and_a_relaxed_result(
     prepare(dsn, driver, "step-1", results)
     metadata = taskiq_metadata(results)
 
-    # The metadata has progress, which the database lacks, and result nullable,
-    # which the database has NOT NULL: step 2 covers both, so Alembic proposes
-    # neither an add_column nor an alter_column beside it.
+    # The metadata has progress and updated_at, which the database lacks, and
+    # result nullable, which the database has NOT NULL: steps 2 and 3 cover
+    # them, so Alembic proposes no add_column, create_index or alter_column
+    # beside them.
     script = produce(dsn, metadata)
 
-    assert script.upgrade_ops.as_diffs() == [(STEP, "taskiq_results", 2)]
+    assert script.upgrade_ops.as_diffs() == [
+        (STEP, "taskiq_results", 2),
+        (STEP, "taskiq_results", 3),
+    ]
     assert all(
         isinstance(operation, TaskiqStepOp) for operation in script.upgrade_ops.ops
     )
     assert not any(
-        isinstance(operation, (ops.AddColumnOp, ops.AlterColumnOp))
+        isinstance(operation, (ops.AddColumnOp, ops.AlterColumnOp, ops.CreateIndexOp))
         for operation in script.upgrade_ops.ops
     )
     # Putting NOT NULL back would refuse the first row that holds a NULL.
@@ -602,6 +608,7 @@ def test_autogenerate_leaves_only_the_step_for_progress_and_a_relaxed_result(
     assert "SET NOT NULL" not in downgrade
     assert "alter_column" not in downgrade
     assert "drop_column" not in downgrade
+    assert "drop_index" not in downgrade
 
     statements = [
         statement
@@ -612,6 +619,40 @@ def test_autogenerate_leaves_only_the_step_for_progress_and_a_relaxed_result(
 
     assert produce(dsn, metadata).upgrade_ops.as_diffs() == []
     assert not asyncio.run(column_is_not_null(dsn, "taskiq_results", "result"))
+
+
+def test_autogenerate_writes_only_step_3_for_a_results_table_of_step_2(
+    driver: str,
+    new_database: Callable[[], str],
+) -> None:
+    dsn = new_database()
+    results = table_schema("result_backend")
+    prepare(dsn, driver, "step-2", results)
+    metadata = taskiq_metadata(results)
+
+    script = produce(dsn, metadata)
+
+    assert script.upgrade_ops.as_diffs() == [(STEP, "taskiq_results", 3)]
+    upgrade = render_python_code(script.upgrade_ops)
+    assert executed(upgrade) == bounded(
+        [lock_of(results), *results.steps[2].statements]
+    )
+    assert "# taskiq-postgresql step 3 of the " in upgrade
+    assert "taskiq_results" in upgrade
+    # The downgrade leaves the additive step in place.
+    downgrade = render_python_code(script.downgrade_ops)
+    assert executed(downgrade) == []
+    assert "drop_column" not in downgrade
+    assert "drop_index" not in downgrade
+
+    statements = [
+        statement
+        for operation in script.upgrade_ops.ops
+        for statement in operation.statements
+    ]
+    asyncio.run(run_script(dsn, driver, script_of(statements)))
+
+    assert produce(dsn, metadata).upgrade_ops.as_diffs() == []
 
 
 # --- upgrade_taskiq_tables with through ----------------------------------------

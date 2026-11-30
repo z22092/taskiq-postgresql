@@ -289,6 +289,7 @@ def test_autogenerate_proposes_every_step_on_an_empty_database(
         ("taskiq_postgresql_step", "taskiq_messages", 2),
         ("taskiq_postgresql_step", "taskiq_results", 1),
         ("taskiq_postgresql_step", "taskiq_results", 2),
+        ("taskiq_postgresql_step", "taskiq_results", 3),
         ("taskiq_postgresql_step", "taskiq_schedulers", 1),
     ]
 
@@ -339,17 +340,19 @@ def test_the_filter_keeps_tables_of_the_same_name_in_other_schemas() -> None:
 
 def upgrade_default_tables() -> None:
     """What a hand-written revision runs for the default tables of this release."""
-    broker, *others = default_schemas()
+    broker, results, scheduler = default_schemas()
     upgrade_taskiq_tables(op, broker, through=2)
-    upgrade_taskiq_tables(op, *others, through=1)
+    upgrade_taskiq_tables(op, results, through=3)
+    upgrade_taskiq_tables(op, scheduler, through=1)
 
 
 def default_statements() -> list[str]:
-    broker, *others = default_schemas()
+    broker, results, scheduler = default_schemas()
     # Each call bounds the lock waits of its own statements.
     return [
         *bounded(migration_statements([broker], through=2)),
-        *bounded(migration_statements(others, through=1)),
+        *bounded(migration_statements([results], through=3)),
+        *bounded(migration_statements([scheduler], through=1)),
     ]
 
 

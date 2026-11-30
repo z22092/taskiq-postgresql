@@ -319,9 +319,11 @@ def test_the_broker_and_the_scheduler_tables_relax_nothing(kind: str) -> None:
 def test_the_results_table_relaxes_result_in_its_second_step_only() -> None:
     schema = table_schema("result_backend")
 
+    # Step 3 adds updated_at and relaxes nothing.
     assert [step.objects.nullable_columns for step in schema.steps] == [
         (),
         ("result",),
+        (),
     ]
     by_name = {column.name: column for column in schema.columns}
     assert by_name["result"].nullable

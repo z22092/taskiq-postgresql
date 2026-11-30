@@ -380,7 +380,7 @@ def test_the_plan_brings_a_database_to_what_a_new_install_holds(
     assert code == 0, err
     assert (
         "\n-- pending: cli_messages step 2, cli_results step 1, cli_results step 2, "
-        "cli_schedules step 1\n"
+        "cli_results step 3, cli_schedules step 1\n"
     ) in script
     asyncio.run(run_script(scratch_dsn, driver, script))
 
@@ -422,7 +422,7 @@ def test_plan_reads_one_database_and_check_reads_each(
     assert code == 0, err
     assert (
         "\n-- pending: taskiq_messages step 1, taskiq_messages step 2, "
-        "taskiq_results step 1, taskiq_results step 2\n"
+        "taskiq_results step 1, taskiq_results step 2, taskiq_results step 3\n"
     ) in out
 
     code, out, err = run_in_process(["check", *target], capsys)
@@ -430,6 +430,7 @@ def test_plan_reads_one_database_and_check_reads_each(
     assert f"{PROG}: pending: taskiq_messages step 1 (required): " in err
     assert f"{PROG}: pending: taskiq_results step 1 (required): " in err
     assert f"{PROG}: pending: taskiq_results step 2 (required): " in err
+    assert f"{PROG}: pending: taskiq_results step 3 (required): " in err
 
 
 def test_plan_fails_with_1_on_a_target_without_a_component(
@@ -722,7 +723,7 @@ def test_check_without_any_driver_helps_and_says_what_to_install() -> None:
     assert "pip install taskiq-postgresql[asyncpg]" in failed.stderr
 
 
-def test_plan_and_check_find_progress_missing_from_a_results_table_of_step_1(
+def test_plan_and_check_find_steps_2_and_3_missing_from_a_results_table_of_step_1(
     scratch_dsn: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -733,25 +734,45 @@ def test_plan_and_check_find_progress_missing_from_a_results_table_of_step_1(
     code, out, err = run_in_process(["check", *options, "--json"], capsys)
 
     assert code == 3  # noqa: PLR2004
-    (item,) = json.loads(out)["pending"]
-    assert (item["table"], item["step"], item["severity"]) == (
+    step_2, step_3 = json.loads(out)["pending"]
+    assert (step_2["table"], step_2["step"], step_2["severity"]) == (
         RESULTS.name,
         2,
         "required",
     )
-    assert item["missing"] == {"table": False, "columns": ["progress"], "indexes": []}
-    assert item["not_null_columns"] == ["result"]
+    assert step_2["missing"] == {
+        "table": False,
+        "columns": ["progress"],
+        "indexes": [],
+    }
+    assert step_2["not_null_columns"] == ["result"]
+    assert (step_3["table"], step_3["step"], step_3["severity"]) == (
+        RESULTS.name,
+        3,
+        "required",
+    )
+    assert step_3["missing"] == {
+        "table": False,
+        "columns": ["updated_at"],
+        "indexes": [f"{RESULTS.name}_updated_at_idx"],
+    }
+    assert step_3["not_null_columns"] == []
     assert (
         f"{PROG}: pending: {RESULTS.name} step 2 (required): missing columns: "
         "progress; columns still NOT NULL: result\n"
+    ) in err
+    assert (
+        f"{PROG}: pending: {RESULTS.name} step 3 (required): missing columns: "
+        f"updated_at; missing indexes: {RESULTS.name}_updated_at_idx\n"
     ) in err
 
     code, out, err = run_in_process(["plan", *options], capsys)
 
     assert code == 0, err
-    assert f"\n-- pending: {RESULTS.name} step 2\n" in out
-    for statement in RESULTS.steps[1].statements:
-        assert f"{statement};\n" in out
+    assert f"\n-- pending: {RESULTS.name} step 2, {RESULTS.name} step 3\n" in out
+    for step in RESULTS.steps[1:]:
+        for statement in step.statements:
+            assert f"{statement};\n" in out
     assert "step 1 " not in out
     assert "ACCESS EXCLUSIVE" in err
 
@@ -761,3 +782,37 @@ def test_plan_and_check_find_progress_missing_from_a_results_table_of_step_1(
     assert (code, out) == (0, "")
     assert f"tables up to date: {RESULTS.name}" in err
     assert run_in_process(["plan", *options], capsys)[:2] == (0, "")
+
+
+def test_plan_and_check_find_only_step_3_missing_from_a_results_table_of_step_2(
+    scratch_dsn: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # What 0.5.0 creates: the results table with progress, without updated_at.
+    execute(
+        scratch_dsn,
+        script_of([*RESULTS.steps[0].statements, *RESULTS.steps[1].statements]),
+    )
+    options = ["--component", "result_backend", "--dsn", scratch_dsn]
+
+    code, out, err = run_in_process(["check", *options, "--json"], capsys)
+
+    assert code == 3  # noqa: PLR2004
+    (item,) = json.loads(out)["pending"]
+    assert (item["table"], item["step"], item["severity"]) == (
+        RESULTS.name,
+        3,
+        "required",
+    )
+    assert err.count("pending:") == 1
+
+    code, out, err = run_in_process(["plan", *options], capsys)
+
+    assert code == 0, err
+    assert f"\n-- pending: {RESULTS.name} step 3\n" in out
+    assert "step 2" not in out
+    for statement in RESULTS.steps[2].statements:
+        assert f"{statement};\n" in out
+
+    execute(scratch_dsn, out)
+    assert run_in_process(["check", *options], capsys)[0] == 0

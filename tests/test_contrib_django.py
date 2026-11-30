@@ -278,7 +278,7 @@ def test_a_path_is_not_imported_from_the_working_directory(
 
 def test_each_later_migration_runs_the_step_of_its_own_kind(django_db: str) -> None:
     broker, results = table_schema("broker"), table_schema("result_backend")
-    first, second, third = migration_names()
+    first, second, third, fourth = migration_names()
 
     with configured([{"kind": "broker"}, {"kind": "result_backend"}]):
         migrate(LABEL, first)
@@ -290,24 +290,38 @@ def test_each_later_migration_runs_the_step_of_its_own_kind(django_db: str) -> N
         )
         migrate(LABEL, third)
         after_third = plan_of(django_db, [broker, results])
+        result_not_null_after_third = asyncio.run(
+            column_is_not_null(django_db, results.name, "result"),
+        )
+        migrate(LABEL, fourth)
+        after_fourth = plan_of(django_db, [broker, results])
 
-    # The first migration is step 1 of both tables; each of the next two is
-    # step 2 of one kind, and leaves the other kind's step 2 pending.
+    # The first migration is step 1 of both tables; each of the next three is
+    # one step of one kind, and leaves the other steps pending.
     assert [(item.table, item.step.number) for item in after_first.pending] == [
         (broker.name, 2),
         (results.name, 2),
+        (results.name, 3),
     ]
-    (still_pending,) = after_second.pending
-    assert (still_pending.table, still_pending.step.number) == (results.name, 2)
-    assert still_pending.missing_columns == ("progress",)
-    assert still_pending.not_null_columns == ("result",)
+    assert [(item.table, item.step.number) for item in after_second.pending] == [
+        (results.name, 2),
+        (results.name, 3),
+    ]
     assert result_not_null_after_second
-    assert after_third.is_current
-    assert after_third.problems == ()
+    step_2, step_3 = after_second.pending
+    assert step_2.missing_columns == ("progress",)
+    assert step_2.not_null_columns == ("result",)
+    assert step_3.missing_columns == ("updated_at",)
+    (still_pending,) = after_third.pending
+    assert (still_pending.table, still_pending.step.number) == (results.name, 3)
+    assert still_pending.missing_columns == ("updated_at",)
+    assert not result_not_null_after_third
+    assert after_fourth.is_current
+    assert after_fourth.problems == ()
     assert not asyncio.run(column_is_not_null(django_db, results.name, "result"))
 
 
-def test_a_results_table_of_step_1_gets_progress_from_the_third_migration(
+def test_a_step_1_results_table_gets_steps_2_and_3_from_the_last_two_migrations(
     django_db: str,
 ) -> None:
     results = table_schema("result_backend")
@@ -321,18 +335,29 @@ def test_a_results_table_of_step_1_gets_progress_from_the_third_migration(
             " VALUES (gen_random_uuid(), 'old')",
         ),
     )
-    *_, third = migration_names()
+    *_, third, fourth = migration_names()
 
     with configured([{"kind": "result_backend"}]):
         migrate(LABEL, third)
+        after_third = plan_of(django_db, [results])
+        migrate(LABEL, fourth)
 
     # The earlier migrations are applied too, and touch no results table.
     assert applied() == migration_names()
+    assert [item.step.number for item in after_third.pending] == [3]
     assert plan_of(django_db, [results]).is_current
     rows = asyncio.run(
-        fetch_on_server(django_db, f"SELECT result, progress FROM {results.name}"),  # noqa: S608
+        fetch_on_server(
+            django_db,
+            f"SELECT result, progress, updated_at IS NOT NULL AS stamped"  # noqa: S608
+            f" FROM {results.name}",
+        ),
     )
-    assert [(bytes(row["result"]), row["progress"]) for row in rows] == [(b"old", None)]
+    assert [
+        (bytes(row["result"]), row["progress"], row["stamped"]) for row in rows
+    ] == [
+        (b"old", None, True),
+    ]
 
 
 def test_the_operation_says_which_kind_of_table_it_runs_a_step_for() -> None:
@@ -431,6 +456,10 @@ def test_sqlmigrate_shows_each_step_with_the_lock_and_the_bound(
         # Step 2 of the results table: another step, in a migration of its own.
         transaction_of(
             bounded([lock_of(results), *results.steps[1].statements], seconds)
+        ),
+        # Step 3 of the results table: the clock the deletion reads.
+        transaction_of(
+            bounded([lock_of(results), *results.steps[2].statements], seconds)
         ),
     ]
     assert ("lock_timeout" in "".join(shown)) == bool(seconds)
