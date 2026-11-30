@@ -13,10 +13,12 @@ from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Liste
 from taskiq_postgresql.core.sql import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import UNREADABLE_DSN
+from tests.helpers import word
 
 pytestmark = pytest.mark.anyio
 
-PASSWORD = "s3cr3tpw"  # noqa: S105  # a made-up secret to look for
+# Made up at run time, so that no literal looks like a credential.
+PASSWORD = word()
 DSN = f"postgresql://user:{PASSWORD}@localhost:5432/db"
 OTHER_DSN = f"postgresql://user:{PASSWORD}x@localhost:5432/other"
 AMBIGUOUS = f"postgresql://user:{PASSWORD}@x@localhost/db"

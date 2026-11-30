@@ -1,29 +1,38 @@
 """The core port's connection error: no DSN and no password, and no cause."""
 
+from urllib.parse import quote
+
 import pytest
+
 from taskiq_postgresql.core.port.errors import (
     connection_error,
     passwords,
     without_dsn,
 )
-
 from taskiq_postgresql.exceptions import DatabaseConnectionError
+from tests.helpers import word
 
-SECRET = "s3cr3t-w0rd"  # noqa: S105
+# Made up at run time, so that no literal looks like a credential.
+SECRET = word()
 URL = f"postgresql://user:{SECRET}@db.example:5432/app"
-ENCODED_SECRET = "p%40ss%2Fw0rd"  # noqa: S105
+# "@" and "/", which a URL must percent-encode.
+DECODED_SECRET = f"{word()}@{word()}/{word()}"
+ENCODED_SECRET = quote(DECODED_SECRET, safe="")
 ENCODED_URL = f"postgresql://user:{ENCODED_SECRET}@db.example:5432/app"
 KEY_VALUE_BARE = f"host=db.example dbname=app user=user password={SECRET}"
-KEY_VALUE_QUOTED = r"host=db.example user=user password='it\'s a s3cr3t'"
+# A quote and a space, which a key=value string must quote and escape.
+QUOTED_SECRET = f"{word()}'s a {word()}"
+ESCAPED_SECRET = QUOTED_SECRET.replace("'", "\\'")
+KEY_VALUE_QUOTED = f"host=db.example user=user password='{ESCAPED_SECRET}'"
 
 
 @pytest.mark.parametrize(
     ("dsn", "secrets"),
     [
         (URL, {SECRET}),
-        (ENCODED_URL, {ENCODED_SECRET, "p@ss/w0rd"}),
+        (ENCODED_URL, {ENCODED_SECRET, DECODED_SECRET}),
         (KEY_VALUE_BARE, {SECRET}),
-        (KEY_VALUE_QUOTED, {"it's a s3cr3t"}),
+        (KEY_VALUE_QUOTED, {QUOTED_SECRET}),
         ("host=db.example dbname=app", set()),
     ],
 )
@@ -39,9 +48,9 @@ def test_passwords_lists_each_form_of_the_password(
     [
         (URL, SECRET),
         (ENCODED_URL, ENCODED_SECRET),
-        (ENCODED_URL, "p@ss/w0rd"),
+        (ENCODED_URL, DECODED_SECRET),
         (KEY_VALUE_BARE, SECRET),
-        (KEY_VALUE_QUOTED, "it's a s3cr3t"),
+        (KEY_VALUE_QUOTED, QUOTED_SECRET),
     ],
 )
 def test_when_the_driver_text_quotes_the_dsn__then_neither_it_nor_the_password_is_kept(
