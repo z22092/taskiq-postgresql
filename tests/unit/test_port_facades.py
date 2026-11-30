@@ -150,6 +150,60 @@ class FakePsycopgListening(FakeListening):
         self.closed = True
 
 
+class FakePsqlpyListener:
+    """A psqlpy listener whose connection connects to nothing."""
+
+    def __init__(self, pool: "FakePsqlpyPool") -> None:
+        self.pool = pool
+        self.connection = self
+        self.shut_down = False
+
+    async def add_callback(self, channel: str, callback: Any) -> None:
+        """Record the channel, after the hold or the failure the test set."""
+        await self.pool.add_listener(channel, callback)
+
+    async def startup(self) -> None:
+        """Start."""
+
+    async def execute(self, text: str) -> None:
+        """Answer the ``LISTEN`` the adapter sends on the listener's connection."""
+
+    async def shutdown(self) -> None:
+        """Shut down."""
+        self.shut_down = True
+
+    async def __aiter__(self) -> AsyncGenerator[Any, None]:
+        """Wait for a notification that never comes, until cancelled."""
+        await asyncio.Event().wait()
+        yield None
+
+
+class FakePsqlpyPool(FakeListening, FakePool):
+    """
+    psqlpy's pool, built at once and closed without a round trip.
+
+    The pool of a query facade and the pool of a listen facade are the same
+    stand-in: a pool counts its closes, and a listener of it records the
+    channel it listens on.
+    """
+
+    def __init__(self, dsn: str, options: dict[str, Any]) -> None:
+        FakePool.__init__(self, dsn, options)
+        FakeListening.__init__(self, dsn, options)
+
+    def close(self) -> None:  # type: ignore[override]
+        """Count a close; ``closed`` is how many there were."""
+        self.closed += 1  # type: ignore[assignment, operator]
+
+    def is_closed(self) -> bool:
+        """Tell whether the pool was closed."""
+        return bool(self.closed)
+
+    def listener(self) -> FakePsqlpyListener:
+        """Build a listener on this pool."""
+        return FakePsqlpyListener(self)
+
+
 class Connections:
     """The LISTEN connections the stand-in made, and how the next one behaves."""
 
@@ -180,6 +234,9 @@ class Stand(NamedTuple):
     port_module: str
     port_class: str
     install: Callable[[pytest.MonkeyPatch, ModuleType], tuple[Pools, Connections]]
+    # Whether the facade bounds its wait for a connection by ``query_timeout``;
+    # psqlpy's pool has no such wait, and the facade adds none.
+    bounds_the_wait: bool = True
 
 
 def _install_asyncpg(
@@ -234,6 +291,39 @@ def _install_psycopg(
     return pools, connections
 
 
+def _install_psqlpy(
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+) -> tuple[Pools, Connections]:
+    from psqlpy.exceptions import ConnectionPoolBuildError  # noqa: PLC0415
+
+    pools, connections = Pools(), Connections()
+    port_module = importlib.import_module("taskiq_postgresql.drivers._psqlpy_port")
+
+    def make_pool(dsn: str, **options: Any) -> FakePsqlpyPool:
+        failure = pools.fail or connections.fail
+        if failure is not None:
+            # The one error psqlpy raises that can quote the string.
+            raise ConnectionPoolBuildError(str(failure))
+        pool = FakePsqlpyPool(dsn, options)
+        pool.fail_listen = connections.fail_listen
+        pool.hold_listen = connections.hold_listen
+        pools.made.append(pool)
+        connections.made.append(pool)
+        return pool
+
+    # Where the adapter looks it up, at the moment it makes a pool.
+    monkeypatch.setattr(port_module, "ConnectionPool", make_pool)
+    # psqlpy has no parser of its own: the handle builds a pool with no option
+    # to read the string, which would count as one of the stand's pools. What
+    # it does with a string psqlpy cannot read is covered, against psqlpy
+    # itself, by test_unreadable_dsn.py.
+    monkeypatch.setattr(port_module.PsqlpyHandle, "_readable", lambda self: True)
+    # Every failure of the stand's pool is the error that quotes the string.
+    monkeypatch.setattr(port_module, "is_dsn_parse_error", lambda error: True)
+    return pools, connections
+
+
 STANDS = [
     Stand(
         "asyncpg",
@@ -251,6 +341,15 @@ STANDS = [
         "PsycopgPortDriver",
         _install_psycopg,
     ),
+    Stand(
+        "psqlpy",
+        "PsqlpyDriver",
+        "PsqlpyListenDriver",
+        "taskiq_postgresql.drivers._psqlpy_port",
+        "PsqlpyPortDriver",
+        _install_psqlpy,
+        bounds_the_wait=False,
+    ),
 ]
 
 
@@ -266,6 +365,7 @@ class Facades:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         self.module = module
+        self.bounds_the_wait = stand.bounds_the_wait
         self.pools = pools
         self.connections = connections
         self.port_module = importlib.import_module(stand.port_module)
@@ -533,7 +633,11 @@ async def test_a_connection_is_lent_for_query_timeout(facades: Facades) -> None:
     driver.query_timeout = QUERY_TIMEOUT
     async with driver, driver.connection() as connection:
         assert connection is facades.pools.made[0].lent[0]
-        assert connection.timeout == QUERY_TIMEOUT
+        # A pool that has no such wait is asked for none: ``None``, not a
+        # deadline that would be new.
+        assert connection.timeout == (
+            QUERY_TIMEOUT if facades.bounds_the_wait else None
+        )
     await driver.on_shutdown()
 
 

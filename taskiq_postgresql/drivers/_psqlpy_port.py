@@ -11,6 +11,7 @@ psqlpy cannot drop one connection of its pool, so the adapter declares no
 a listener that stops answering is given up by closing the pool it owns.
 """
 
+import json
 import logging
 from asyncio import Queue as AsyncQueue
 from asyncio import Task, create_task, gather, wait_for
@@ -25,6 +26,7 @@ from psqlpy import Connection as PsqlpyConnection
 from psqlpy import ConnectionPool, Transaction
 from psqlpy import Listener as PsqlpyListener
 from psqlpy.exceptions import ConnectionPoolBuildError
+from psqlpy.extra_types import JSONB
 
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
@@ -32,7 +34,6 @@ from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
 from taskiq_postgresql.core.sql.catalog import listen_script
 from taskiq_postgresql.core.sql.identifier import excerpt
 from taskiq_postgresql.drivers._params import decode_value
-from taskiq_postgresql.drivers._psqlpy import encode_psqlpy_value, is_dsn_parse_error
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
 
@@ -41,6 +42,41 @@ logger = logging.getLogger(__name__)
 LISTENER_NOT_OPEN = "the LISTEN connection is not open"
 LISTENER_CLOSED = "the LISTEN connection was closed"
 NO_NESTING = "psqlpy cannot nest a transaction inside another"
+
+
+def is_dsn_parse_error(error: ConnectionPoolBuildError) -> bool:
+    """
+    Tell whether ``error`` is psqlpy failing to parse the connection string.
+
+    Only that error quotes part of the string; the others (a pool that cannot
+    be built from valid settings) keep their own message.
+    """
+    return "Cannot parse configuration from dsn string" in str(error)
+
+
+def encode_psqlpy_value(value: object, type_: ParamType) -> object:
+    """
+    Return ``value`` as psqlpy binds a parameter of ``type_``.
+
+    A ``JSONB`` value is wrapped in psqlpy's ``JSONB`` (JSON text is parsed
+    first) and a ``UUID`` value becomes a ``uuid.UUID``; psqlpy converts
+    neither on its own. Every other value passes through.
+
+    Args:
+        value: the value to bind.
+        type_: the type of the parameter it is bound to.
+
+    Returns:
+        The value to send with the query.
+    """
+    if type_ is ParamType.JSONB:
+        payload: Any = json.loads(value) if isinstance(value, str) else value
+        return JSONB(payload)
+
+    if type_ is ParamType.UUID:
+        return UUID(value)  # ty: ignore[invalid-argument-type]  # a str, as before
+
+    return value
 
 
 async def _ignore_notify(*_: Any) -> None:
@@ -422,6 +458,13 @@ class PsqlpyPortListener:
         """Show the class only."""
         return f"{type(self).__name__}()"
 
+    @property
+    def native_connection(self) -> Optional[ConnectionPool]:
+        """The pool of the connection that listens, or ``None`` while stopped."""
+        # Outside the Listener protocol: the facade shows it as its
+        # ``connection``, and tests read it to tell a closed listener.
+        return self._pool
+
     async def start(self) -> None:
         """
         Connect and ``LISTEN``; return once the channel is active.
@@ -433,7 +476,12 @@ class PsqlpyPortListener:
         if self._pool is not None:
             return
         pool = await self._handle.connect_listener()
-        outcome = await self._listen(pool)
+        try:
+            outcome = await self._listen(pool)
+        except BaseException:
+            # A cancelled start: nothing else holds the pool yet.
+            pool.close()
+            raise
         if isinstance(outcome, DatabaseConnectionError):
             pool.close()
             raise outcome
@@ -492,6 +540,9 @@ class PsqlpyPortListener:
         if pool is None or native is None:
             return
         self._pool = self._native = self._reader = None
+        # Ends a running receive() of this connection at once, the way a closed
+        # connection ends it on the other adapters.
+        self._queue.put_nowait(DatabaseConnectionError(LISTENER_CLOSED))
         try:
             await wait_for(self._wind_down(native, reader), timeout)
         except Exception as error:
