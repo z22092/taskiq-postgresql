@@ -194,7 +194,7 @@ once, at startup, for all three components and all drivers; if it returns
 | `run_migrations` | `bool` | `False` | Create the table and index on startup, add the `progress` column, make `result` accept `NULL`, and add the `updated_at` column with its index. Off, startup only checks them; see [Check at startup](#check-at-startup). |
 | `store_progress` | `bool` | `True` | When `False`, `set_progress` writes nothing; reading progress and the table do not change. See [Task progress](#task-progress). |
 | `result_ttl` | `float`, `timedelta` or `None` | `None` | Delete results not written for this long, in seconds or as a `timedelta`; `None` deletes nothing. See [Cleaning up old results](#cleaning-up-old-results). |
-| `cleanup_interval` | `float` or `None` | `3600.0` | Seconds between two cleanups of the timer `startup()` starts when `result_ttl` is set; `None` starts no timer. |
+| `cleanup_interval` | `float`, `timedelta` or `None` | `3600.0` | Time between two cleanups of the timer `startup()` starts when `result_ttl` is set, in seconds or as a `timedelta`; `None` starts no timer. |
 | `cleanup_batch_size` | `int` | `1000` | The most rows one cleanup statement deletes, from 1 to 2147483647. |
 | `**connect_kwargs` | `Any` | none | Keyword arguments for the driver's connection pool. |
 
@@ -290,13 +290,20 @@ result_backend = PostgresqlResultBackend(
 - `startup()` starts a timer when both `result_ttl` and `cleanup_interval` are
   set. Its first run waits a random time of up to `cleanup_interval`, so
   workers started together do not all clean at once; after that it runs every
-  `cleanup_interval` seconds, and `shutdown()` stops it. A failed run is logged
-  as a warning with the type of the error, and the next one is tried.
+  `cleanup_interval`, and `shutdown()` stops it. A failed run is logged as a
+  warning with the type of the error, the type of its cause when it has one
+  (psycopg and psqlpy wrap every error in their own), and a SQLSTATE when the
+  error or its cause carries one, such as `42501` for a missing privilege.
+  Never its message, which can hold a connection string or a row. The next run
+  is tried.
 - A run deletes the oldest rows first, `cleanup_batch_size` at a time, and goes
-  on while a batch is full. Only one process cleans the table at a time (an
-  advisory lock); a process that finds another cleaning deletes nothing and
-  waits for its next run. A row another transaction has locked is left for the
-  next run. A run that deleted rows logs how many at `INFO`, never a task id.
+  on while a batch is full. Only one process runs a batch at a time (an
+  advisory lock, held for one statement); a process that finds another batch
+  running deletes nothing and waits for its next run. Between two batches of one
+  run another process can take the lock, so the batches of two runs interleave:
+  every row is still deleted once. A row another transaction has locked is left
+  for the next run. A run that deleted rows logs how many at `INFO`, never a
+  task id.
 - `await result_backend.cleanup()` runs one cleanup and returns how many rows it
   deleted, for a process that wants its own schedule (a cron job, a
   scheduled task): call it after `startup()`, with `cleanup_interval=None` so
@@ -306,6 +313,12 @@ result_backend = PostgresqlResultBackend(
 Adding the `updated_at` column is step 3 of the results table. Rows written
 before it count from the moment the step ran, so nothing is deleted the day
 the release is installed: the oldest of them goes `result_ttl` after the step.
+They all carry the same time, so the first run after `result_ttl` has passed
+deletes the whole backlog at once, batch after batch with no pause between
+them: on a large table that is a burst of WAL, replication lag and vacuum work.
+A smaller `cleanup_batch_size` keeps each statement short but adds no pause. To
+choose when it happens, set `cleanup_interval=None` and call `cleanup()`
+yourself in a quiet hour.
 A process still on 0.5.0 does not renew `updated_at` when it
 writes: upgrade every process that writes results before relying on
 `result_ttl`.
@@ -314,6 +327,40 @@ Every write now also updates `updated_at`, so it is no longer a
 [HOT update](https://www.postgresql.org/docs/current/storage-hot.html): expect
 more index writes and a little more bloat on a table with many rewrites of
 the same row.
+
+Step 3 is not lock-free on a large table. Every path that runs it
+(`run_migrations=True`, `taskiq postgresql migrate`, the SQL that `generate`
+and `plan` print, the Alembic revision, the Django migration) runs it in one
+transaction, so the table is locked against reads and writes from the
+`ALTER TABLE` until the commit, and the index is built meanwhile: every
+`set_result`, `set_progress`, `is_result_ready` and `get_result` waits for as
+long as the build takes, which grows with the number of rows. On a large
+table, before you deploy, add the column and build the index yourself. First
+the column:
+
+```sql
+ALTER TABLE taskiq_results
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();
+```
+
+Then the index, outside a transaction (a `psql` run with `--single-transaction`
+is one):
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS taskiq_results_updated_at_idx
+  ON taskiq_results (updated_at);
+```
+
+With another table name, use it in both statements and in the index name.
+After that, `run_migrations=True` and `taskiq postgresql migrate` plan first
+and find nothing pending, so they run no DDL. The Django migration `0004`, the
+script `generate` prints and the other migration formats run the step's
+statements whatever the database holds: both are `IF NOT EXISTS` no-ops that
+take only a brief `ACCESS EXCLUSIVE` lock and build nothing. If
+`CREATE INDEX CONCURRENTLY` fails, it leaves an invalid index. That does not
+make the step pending, and `plan` and `check` report it as advisory: run
+`DROP INDEX CONCURRENTLY IF EXISTS taskiq_results_updated_at_idx;` and build
+it again.
 
 ### PostgresqlSchedulerSource
 
@@ -653,8 +700,9 @@ then runs in one transaction: it sets a lock timeout for that transaction,
 takes, per table, the advisory lock `run_migrations=True` takes, then creates
 each table and index with `IF NOT EXISTS`, adds the broker's `channel` and
 `not_before` columns and their index the same way, which also upgrades a
-broker table created by 0.4.x, and adds the results table's `progress` column
-and lets its `result` accept `NULL`. The statements are the ones in
+broker table created by 0.4.x, adds the results table's `progress` column and
+lets its `result` accept `NULL`, and adds its `updated_at` column and the index
+on it. The statements are the ones in
 [Database schema](#database-schema), with your table names and
 `field_for_task_id`.
 
