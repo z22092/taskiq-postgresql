@@ -38,8 +38,12 @@ async def test_a_pool_that_fails_to_open_is_closed_and_leaves_no_task(
 
     try:
         await handle.open()
+        # Made closed, so that building the pool never starts a task: it is
+        # opened by its first borrow, where the failure shows.
+        assert (await handle.native_pool()).closed
         with pytest.raises(DatabaseConnectionError):
-            await handle.native_pool()
+            async with handle.borrow(timeout=1.0):
+                pass
     finally:
         await handle.release(timeout=1.0)
 

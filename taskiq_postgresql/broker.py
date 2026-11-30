@@ -709,7 +709,7 @@ class PostgresqlBroker(AsyncBroker):
         try:
             # Not cancelled from here: asyncpg and psycopg bound the claim by
             # query_timeout themselves, and cancelling it would leave psycopg
-            # waiting on a silent socket, see drivers/_psycopg.py. psqlpy's
+            # waiting on a silent socket, see core/port/deadlines.py. psqlpy's
             # claims are not bounded at all, see the README.
             row = await claiming
         except AsyncTimeoutError:

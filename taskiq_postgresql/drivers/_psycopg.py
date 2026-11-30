@@ -1,149 +1,47 @@
-import os
-import socket
-from asyncio import Future, ensure_future, gather, wait
+"""
+The psycopg facades: a query driver and a listen driver on the port handle.
+
+Both are thin: the pool, the dedicated ``LISTEN`` connection and every error
+that names the connection string come from the adapter in
+``taskiq_postgresql.drivers._psycopg_port``, through the handle of the port
+(``taskiq_postgresql.core.port.handle``). What stays here is the surface the
+components and the tests use: ``async with driver``, ``driver.pool``,
+``driver.connection()`` over the native connection, the query methods and the
+listen driver's iterator.
+"""
+
 from asyncio import TimeoutError as AsyncTimeoutError
-from collections.abc import Awaitable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from functools import partial
+from math import inf
 from types import TracebackType
-from typing import (
-    Any,
-    AsyncGenerator,
-    Optional,
-    Sequence,
-    TypeVar,
-    Union,
-    cast,
-)
+from typing import Any, Optional, Sequence, Union
 
-from psycopg import AsyncConnection, AsyncCursor, AsyncRawCursor
-from psycopg import Error as PsycopgError
-from psycopg.conninfo import conninfo_to_dict
+from psycopg import AsyncConnection, AsyncCursor
 from psycopg.rows import DictRow, TupleRow, dict_row
 from psycopg_pool import AsyncConnectionPool
-from typing_extensions import LiteralString, Self
+from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
-from taskiq_postgresql.core.port.health import check_listen
+from taskiq_postgresql.core.port.deadlines import bounded
+from taskiq_postgresql.core.port.facade import port_facade
+from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
+from taskiq_postgresql.core.port.health import notifications
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     Column,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.startup import Session, start_driver
+from taskiq_postgresql.drivers import _psycopg_port
+from taskiq_postgresql.drivers._facade import LISTEN_NOT_OPEN, HandleHold, ListenHold
 from taskiq_postgresql.drivers._params import encode_params
+from taskiq_postgresql.drivers._psycopg_port import sql
 from taskiq_postgresql.exceptions import DatabaseConnectionError
-from taskiq_postgresql.utils.dsn import UNREADABLE_DSN, is_ambiguous_uri
 
-
-def sql(query: str) -> LiteralString:
-    """
-    Mark a query built by ``taskiq_postgresql.core.sql.catalog`` as trusted SQL.
-
-    psycopg's annotations accept only literal strings, to keep data out of
-    the query text. These queries are built from the table, column and channel
-    names given to the component at construction; values always travel as
-    bind parameters.
-
-    Args:
-        query: the SQL text, built by the query builders.
-
-    Returns:
-        The same string, typed so the type checker accepts it.
-    """
-    return cast("LiteralString", query)
-
-
-_T = TypeVar("_T")
-
-
-def _is_readable(connection_string: str) -> bool:
-    """
-    Tell whether libpq can read ``connection_string``, saying nothing of why not.
-
-    libpq quotes part of the string it cannot parse, password included, and
-    psycopg_pool logs that message from its workers on every retry. Parsing
-    first, before any pool or connection exists, keeps it out of the log and
-    out of the exception chain. A ``%e9`` in a URI passes libpq and fails
-    psycopg's own decoding with a ``UnicodeDecodeError``, a ``ValueError``.
-
-    Args:
-        connection_string: the connection string the driver will connect with.
-
-    Returns:
-        ``False`` when the string cannot be parsed, or is a URI that libpq
-        would read differently from what was written.
-    """
-    if is_ambiguous_uri(connection_string):
-        return False
-    try:
-        conninfo_to_dict(connection_string)
-    except (PsycopgError, ValueError):
-        return False
-    return True
-
-
-# Seconds a wait woken up by shutting its socket down gets to end.
-_WAKE_UP_WITHIN = 1.0
-
-
-async def _answered_within(
-    connection: AsyncConnection[Any],
-    answer: Awaitable[_T],
-    timeout: Optional[float],
-) -> _T:
-    """
-    Await ``answer`` from ``connection``, closing the connection after ``timeout``.
-
-    Cancelling the query instead makes psycopg try to cancel it on the server
-    and then wait for its result, with no deadline up to psycopg 3.3.4: on a
-    connection that never answers, forever. Shutting the socket down ends that
-    wait.
-
-    Raises:
-        asyncio.TimeoutError: if no answer came within ``timeout`` seconds.
-    """
-    if timeout is None:
-        return await answer
-    task = ensure_future(answer)
-    # A second cancellation, such as shutdown() and then the end of listen(),
-    # can stop _give_up() before it gathers the task; asyncio would then report
-    # the error of an answer nobody waits for any more as never retrieved.
-    task.add_done_callback(_read_outcome)
-    try:
-        done, _ = await wait({task}, timeout=timeout)
-    finally:
-        if not task.done():
-            await _give_up(connection, task)
-    if not done:
-        raise AsyncTimeoutError
-    return task.result()
-
-
-def _read_outcome(task: Future[Any]) -> None:
-    """Mark the error of ``task``, if any, as read."""
-    if not task.cancelled():
-        task.exception()
-
-
-async def _give_up(connection: AsyncConnection[Any], task: Future[Any]) -> None:
-    """End ``task``'s wait for an answer on ``connection``, then close it."""
-    # Closing first would free the socket's fd while asyncio still reads it for
-    # the pending wait: a socket opened next can get the same fd, and the
-    # wait's cleanup would then stop asyncio reading that one. A shutdown,
-    # through a duplicate so the fd itself stays open, wakes the wait instead.
-    with (
-        suppress(OSError, PsycopgError),
-        socket.socket(fileno=os.dup(connection.pgconn.socket)) as duplicate,
-    ):
-        duplicate.shutdown(socket.SHUT_RDWR)
-    await wait({task}, timeout=_WAKE_UP_WITHIN)
-    await connection.close()
-    # Only left running if the shutdown failed; on a closed connection the
-    # cancellation ends it at once.
-    task.cancel()
-    await gather(task, return_exceptions=True)
+__all__ = ["PsycopgDriver", "PsycopgListenDriver"]
 
 
 async def _fetch_value(
@@ -167,10 +65,9 @@ async def _execute(
     await connection.execute(sql(query), params=values or None)
 
 
+@port_facade
 class PsycopgDriver(QueryDriver):
-    """Asyncpg backend."""
-
-    pool: Optional[AsyncConnectionPool] = None
+    """Psycopg backend."""
 
     def __init__(
         self,
@@ -198,16 +95,48 @@ class PsycopgDriver(QueryDriver):
             added_indexes,
             **connection_kwargs,
         )
+        # Kept once: a bound method is a new object at every read, and a
+        # handle tells two sources apart by identity.
+        self._dsn_source = self._read_connection_string
+        self._hold = HandleHold(self._new_port, self._dsn_source)
+
+    def _read_connection_string(self) -> str:
+        """Return the connection string; the handle reads it when it opens."""
+        return self.connection_string
+
+    def _new_port(self) -> _psycopg_port.PsycopgPortDriver:
+        # The options as they are now, not as they were when the driver was built.
+        return _psycopg_port.PsycopgPortDriver(**self.connection_kwargs)
+
+    @property
+    def pool(self) -> Optional[AsyncConnectionPool]:
+        """The psycopg pool, or ``None`` while the driver holds none."""
+        return self._hold.current_pool()
+
+    @pool.setter
+    def pool(self, value: Optional[AsyncConnectionPool]) -> None:
+        # Only to let go of the pool without closing it.
+        if value is not None:
+            msg = "pool can only be set to None, which forgets it"
+            raise TypeError(msg)
+        self._hold.forget()
+
+    def _handle(self) -> _psycopg_port.PsycopgHandle:
+        handle = self._hold.handle
+        if not isinstance(handle, _psycopg_port.PsycopgHandle):
+            raise DatabaseConnectionError(NOT_OPEN)
+        return handle
 
     @asynccontextmanager
     async def connection(self) -> AsyncGenerator[AsyncConnection[TupleRow], None]:
         """
         Borrow a connection from the pool for the duration of the block.
 
-        The pool is created closed and opened here on first use, so building a
-        driver never connects. Every error raised inside the block is
-        re-raised as ``DatabaseConnectionError``, so callers handle one
-        exception type whatever the driver.
+        The pool is made when the driver is entered and opened here on first
+        use, so building a driver never connects. Every error raised inside
+        the block is re-raised as ``DatabaseConnectionError``, so callers
+        handle one exception type whatever the driver; its text holds neither
+        the connection string nor its password.
 
         Yields:
             A pooled psycopg connection, returned when the block ends.
@@ -216,36 +145,29 @@ class PsycopgDriver(QueryDriver):
             DatabaseConnectionError: if the pool object does not exist yet
                 (enter ``async with driver`` first), or for any error raised
                 while the connection is held.
+            asyncio.TimeoutError: if a query got no answer within
+                ``query_timeout``, see ``fetch_row``.
         """
-        if self.pool is None:
-            raise DatabaseConnectionError(
-                "The pool is not open: enter `async with driver` first.",
-            )
+        handle = self._handle()
+        failure: Optional[DatabaseConnectionError] = None
         try:
-            await self.pool.open()
-            async with self.pool.connection() as connection:
+            async with handle.borrow(timeout=self.query_timeout) as connection:
                 yield connection
-        except AsyncTimeoutError:
-            # A query that got no answer, see _answered_within().
+        except (AsyncTimeoutError, DatabaseConnectionError):
+            # A query that got no answer, see fetch_row(); or an error that
+            # is already one of ours, and redacted.
             raise
         except Exception as error:
-            raise DatabaseConnectionError(str(error)) from error
+            failure = self._hold.redacted(error)
+        # Raised outside the except block. An error thrown into a generator
+        # context manager is its context wherever it is raised, so the
+        # converted error also drops it from its display.
+        if failure is not None:
+            raise failure from None
 
     async def __aenter__(self) -> Self:
-        """Enter the context manager."""
-        if self.pool is None:
-            # Raised here, where only `self` is a local: a frame that held the
-            # string would hand it to an error tracker that captures locals.
-            if not _is_readable(self.connection_string):
-                raise DatabaseConnectionError(UNREADABLE_DSN)
-            self.pool = AsyncConnectionPool(
-                self.connection_string,
-                kwargs={
-                    "cursor_factory": AsyncRawCursor,
-                },
-                open=False,
-                **self.connection_kwargs,
-            )
+        """Enter the context manager; the first entry makes the pool."""
+        await self._hold.enter(self.query_timeout)
         return self
 
     async def __aexit__(
@@ -255,6 +177,15 @@ class PsycopgDriver(QueryDriver):
         traceback: Optional[TracebackType],
     ) -> None:
         """Exit the context manager."""
+
+    async def port_handle(self) -> tuple[HandleBase[Any, Any], DriverBase]:
+        """
+        Open the handle as entering the driver does, and return it.
+
+        Returns:
+            The handle and the adapter that made it, which a store drives.
+        """
+        return await self._hold.enter(self.query_timeout)
 
     async def insert(
         self,
@@ -320,11 +251,26 @@ class PsycopgDriver(QueryDriver):
     async def fetch_row(self, query: str, *values: Any) -> Optional[dict[str, Any]]:
         """Return the first row of ``query``, see ``QueryDriver.fetch_row``."""
         async with self, self.connection() as connection:
-            return await _answered_within(
-                connection,
+            # Cancelling the query instead makes psycopg try to cancel it on
+            # the server and then wait for its result, with no deadline up to
+            # psycopg 3.3.4: on a connection that never answers, forever. The
+            # abort shuts the socket down to end that wait, and the handle
+            # closes the connection when the borrow ends.
+            return await bounded(
                 self._fetch_row(connection, query, values),
                 self.query_timeout,
+                self._abort(connection),
             )
+
+    def _abort(
+        self, connection: AsyncConnection[TupleRow]
+    ) -> Callable[[], Awaitable[None]]:
+        handle = self._handle()
+
+        async def abort() -> None:
+            await handle.abort(connection)
+
+        return abort
 
     @staticmethod
     async def _fetch_row(
@@ -417,16 +363,7 @@ class PsycopgDriver(QueryDriver):
         psycopg_pool bounds the close itself, by ``query_timeout`` when it is
         set and 5 s otherwise, and discards a connection that broke.
         """
-        pool = self.pool
-        if pool is None:
-            return
-        try:
-            if self.query_timeout is None:
-                await pool.close()
-            else:
-                await pool.close(timeout=self.query_timeout)
-        finally:
-            self.pool = None
+        await self._hold.release(self.query_timeout)
 
     async def execute(self, query: str, *values: Any) -> list[Any]:
         """Execute a query."""
@@ -452,38 +389,34 @@ class PsycopgListenDriver(ListenDriver):
     ) -> None:
         """Initialize the listen driver."""
         super().__init__(connection_string, channel_name, **connection_kwargs)
-        self.connection: Optional[AsyncConnection[TupleRow]] = None
-        self._listen_statement = sql(self.listen_text)
+        # Kept once, see PsycopgDriver.
+        self._dsn_source = self._read_connection_string
+        self._hold = ListenHold(self._new_port, self._dsn_source)
+
+    def _read_connection_string(self) -> str:
+        """Return the connection string; the handle reads it when it opens."""
+        return self.connection_string
+
+    def _new_port(self) -> _psycopg_port.PsycopgPortDriver:
+        # The options and the deadline as they are now, not as they were when
+        # the driver was built.
+        return _psycopg_port.PsycopgPortDriver(
+            listen_options=dict(self.connection_kwargs),
+            listen_probe_timeout=self.query_timeout,
+        )
+
+    @property
+    def connection(self) -> Optional[AsyncConnection[TupleRow]]:
+        """The psycopg connection that listens, or ``None`` while it is not open."""
+        return self._hold.native_connection()
 
     async def on_startup(self) -> None:
         """Connect and LISTEN on the channel."""
-        # Raised here, not in the check: see PsycopgDriver.__aenter__.
-        if not _is_readable(self.connection_string):
-            raise DatabaseConnectionError(UNREADABLE_DSN)
-        try:
-            connection = self.connection = await AsyncConnection.connect(
-                self.connection_string,
-                **self.connection_kwargs,
-                autocommit=True,
-                cursor_factory=AsyncRawCursor,
-            )
-            await _answered_within(
-                connection,
-                connection.execute(self._listen_statement),
-                self.query_timeout,
-            )
-        except Exception as error:
-            raise DatabaseConnectionError(str(error)) from error
+        await self._hold.start(self.channel, self.query_timeout)
 
     async def on_shutdown(self) -> None:
         """Close the connection; psycopg does not wait on the socket to do it."""
-        connection = self.connection
-        if connection is None:
-            return
-        try:
-            await connection.close()
-        finally:
-            self.connection = None
+        await self._hold.stop(self.query_timeout)
 
     async def __aiter__(self) -> AsyncGenerator[str, None]:
         """
@@ -495,23 +428,17 @@ class PsycopgListenDriver(ListenDriver):
         only works without a notify handler on the connection.
 
         Raises:
-            OperationalError: when the server ends the connection.
-            DatabaseConnectionError: when the connection is not open, or does
-                not answer the health check.
+            DatabaseConnectionError: when the connection is not open, was
+                closed or lost, or does not answer the health check.
         """
-        connection = self.connection
-        if connection is None:
-            raise DatabaseConnectionError("the LISTEN connection is not open")
-        while True:
-            async for notify in connection.notifies(
-                timeout=self.health_check_interval,
-            ):
-                yield notify.payload
-            await check_listen(
-                _answered_within(
-                    connection,
-                    connection.execute(self._listen_statement),
-                    self.query_timeout,
-                ),
-                connection.close,
-            )
+        listener = self._hold.listener
+        if listener is None:
+            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
+        # None never checks; an interval that never ends says so to the listener.
+        interval = self.health_check_interval
+        async for payload in notifications(
+            listener,
+            interval=inf if interval is None else interval,
+            timeout=self.query_timeout,
+        ):
+            yield payload

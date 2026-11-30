@@ -13,9 +13,11 @@ import asyncio
 from collections.abc import Callable
 from typing import Any, Final, Optional
 
+from taskiq_postgresql.core.port.errors import connection_error
 from taskiq_postgresql.core.port.handle import DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Listener
 from taskiq_postgresql.core.sql import Identifier
+from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
 
 LISTEN_NOT_OPEN: Final = "the LISTEN connection is not open"
@@ -54,6 +56,19 @@ class HandleHold:
         """Return the native pool, or ``None`` when none was made."""
         handle = self._handle
         return None if handle is None else handle.current_pool()
+
+    def redacted(self, error: Exception) -> DatabaseConnectionError:
+        """
+        Return ``error`` as a connection error without the string or password.
+
+        The string is read from the handle, in a frame that returns, so the
+        caller keeps it in no local. The result has no cause; the caller
+        raises it outside its ``except`` block.
+        """
+        handle = self._handle
+        if handle is None:
+            return connection_error(error, "")
+        return handle._redacted(error)  # noqa: SLF001  # the hold and its handle are one unit
 
     async def enter(
         self,

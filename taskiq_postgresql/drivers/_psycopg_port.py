@@ -6,8 +6,10 @@ The handle owns a psycopg connection pool; the connections it lends and the
 listener it builds speak to the server only through the core's ``Statement``
 and ``Script`` objects, with values the core encoded by type.
 
-psycopg's pool, unlike the other drivers', runs asyncio tasks of its own, so a
-pool that is made must always be closed, even when it never connected.
+psycopg's pool, unlike the other drivers', runs asyncio tasks of its own once it
+is opened, so a pool that was made must always be closed, even when it never
+connected. It is made closed and opened by its first borrow, so that building
+one never connects.
 """
 
 import logging
@@ -17,13 +19,15 @@ from asyncio import wait_for
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, suppress
 from types import TracebackType
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 from weakref import WeakSet
 
 from psycopg import AsyncConnection, AsyncRawCursor
 from psycopg import Error as PsycopgError
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from typing_extensions import LiteralString
 
 from taskiq_postgresql.core.port.deadlines import bounded
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
@@ -32,14 +36,57 @@ from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
 from taskiq_postgresql.core.sql.catalog import listen_script
 from taskiq_postgresql.core.sql.identifier import excerpt
 from taskiq_postgresql.drivers._params import decode_value, encode_value
-from taskiq_postgresql.drivers._psycopg import _is_readable, sql
 from taskiq_postgresql.exceptions import DatabaseConnectionError
-from taskiq_postgresql.utils.dsn import Dsn
+from taskiq_postgresql.utils.dsn import Dsn, is_ambiguous_uri
 
 logger = logging.getLogger(__name__)
 
 LISTENER_NOT_OPEN = "the LISTEN connection is not open"
 LISTENER_CLOSED = "the LISTEN connection was closed"
+
+
+def sql(query: str) -> LiteralString:
+    """
+    Mark a query built by ``taskiq_postgresql.core.sql.catalog`` as trusted SQL.
+
+    psycopg's annotations accept only literal strings, to keep data out of
+    the query text. These queries are built from the table, column and channel
+    names given to the component at construction; values always travel as
+    bind parameters.
+
+    Args:
+        query: the SQL text, built by the query builders.
+
+    Returns:
+        The same string, typed so the type checker accepts it.
+    """
+    return cast("LiteralString", query)
+
+
+def _is_readable(connection_string: str) -> bool:
+    """
+    Tell whether libpq can read ``connection_string``, saying nothing of why not.
+
+    libpq quotes part of the string it cannot parse, password included, and
+    psycopg_pool logs that message from its workers on every retry. Parsing
+    first, before any pool or connection exists, keeps it out of the log and
+    out of the exception chain. A ``%e9`` in a URI passes libpq and fails
+    psycopg's own decoding with a ``UnicodeDecodeError``, a ``ValueError``.
+
+    Args:
+        connection_string: the connection string the driver will connect with.
+
+    Returns:
+        ``False`` when the string cannot be parsed, or is a URI that libpq
+        would read differently from what was written.
+    """
+    if is_ambiguous_uri(connection_string):
+        return False
+    try:
+        conninfo_to_dict(connection_string)
+    except (PsycopgError, ValueError):
+        return False
+    return True
 
 
 def _shut_down(connection: AsyncConnection[Any]) -> None:
@@ -74,6 +121,7 @@ class PsycopgPortDriver(DriverBase):
     def __init__(
         self,
         listen_options: Optional[dict[str, Any]] = None,
+        listen_probe_timeout: Optional[float] = None,
         **pool_options: Any,
     ) -> None:
         """
@@ -82,11 +130,15 @@ class PsycopgPortDriver(DriverBase):
         Args:
             listen_options: options of ``AsyncConnection.connect``, for the
                 connection of a listener.
+            listen_probe_timeout: seconds the first ``LISTEN`` of a listener
+                may take before its connection is given up; ``None`` waits
+                with no deadline.
             **pool_options: options of ``AsyncConnectionPool``.
         """
         super().__init__()
         self._pool_options = pool_options
         self._listen_options = {} if listen_options is None else listen_options
+        self._listen_probe_timeout = listen_probe_timeout
 
     def encode(self, value: object, type_: ParamType) -> object:
         """Return ``value`` as psycopg binds a parameter of ``type_``."""
@@ -102,6 +154,7 @@ class PsycopgPortDriver(DriverBase):
             dsn_source,
             self._pool_options,
             self._listen_options,
+            self._listen_probe_timeout,
         )
 
 
@@ -114,6 +167,7 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
         dsn_source: Dsn,
         pool_options: dict[str, Any],
         listen_options: dict[str, Any],
+        listen_probe_timeout: Optional[float] = None,
     ) -> None:
         """
         Build a free handle.
@@ -123,10 +177,12 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
             dsn_source: the connection string, or a callable that returns it.
             pool_options: the driver's pool options, read when the pool is made.
             listen_options: the options of a listener's connection.
+            listen_probe_timeout: seconds a listener's first ``LISTEN`` may take.
         """
         super().__init__(driver, dsn_source)
         self._pool_options = pool_options
         self._listen_options = listen_options
+        self.listen_probe_timeout = listen_probe_timeout
         # Connections whose socket was shut down by ``abort``: closed when
         # their borrow ends, before the pool can lend them again.
         self._aborted: WeakSet[AsyncConnection[Any]] = WeakSet()
@@ -139,22 +195,14 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
         return self._dsn or ""
 
     async def _create_pool(self) -> AsyncConnectionPool:
-        pool = AsyncConnectionPool(
+        # Made closed: its worker tasks start at the first borrow, which opens
+        # it, and the handle's release closes it.
+        return AsyncConnectionPool(
             self._conninfo(),
             kwargs={"cursor_factory": AsyncRawCursor},
             open=False,
             **self._pool_options,
         )
-        try:
-            # Opening does not wait for a connection, so a server that is down
-            # shows up as a timeout at the first borrow, not here.
-            await pool.open()
-        except BaseException:
-            # open() starts the pool's worker tasks before it can fail;
-            # nobody else holds the pool, so nothing else would stop them.
-            await pool.close()
-            raise
-        return pool
 
     def _borrow(
         self,
@@ -178,6 +226,18 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
             await pool.close()
         else:
             await pool.close(timeout=timeout)
+
+    async def abort(self, native: "AsyncConnection[Any]") -> None:
+        """
+        Drop ``native``, a borrowed connection, without waiting for the server.
+
+        Phase one, here: the socket is shut down through a duplicate, which
+        fails the pending operation at once and keeps the fd open while asyncio
+        still reads it. Phase two: when its borrow ends, the handle closes the
+        connection instead of handing it back, so it is never lent again.
+        """
+        _shut_down(native)
+        self.mark_aborted(native)
 
     def mark_aborted(self, native: "AsyncConnection[Any]") -> None:
         """Remember that ``native``'s socket was shut down, so it is closed."""
@@ -244,6 +304,7 @@ class _Lease:
         timeout: Optional[float],
     ) -> None:
         self._handle = handle
+        self._pool = pool
         # With no timeout the pool's own default applies, as before.
         self._borrowed = pool.connection(timeout=timeout)
         self._native: Optional[AsyncConnection[Any]] = None
@@ -258,6 +319,9 @@ class _Lease:
     async def _acquire(self) -> "Union[AsyncConnection[Any], DatabaseConnectionError]":
         # Returned and raised outside this except block: see _try_connect.
         try:
+            # A no-op once open. It does not wait for a connection, so a server
+            # that is down shows up as a timeout in the borrow below.
+            await self._pool.open()
             return await self._borrowed.__aenter__()
         except Exception as error:
             return self._handle.failure(error)
@@ -369,8 +433,7 @@ class PsycopgPortConnection:
         still reads it. Phase two: when its borrow ends, the handle closes the
         connection instead of handing it back, so it is never lent again.
         """
-        _shut_down(self._native)
-        self._handle.mark_aborted(self._native)
+        await self._handle.abort(self._native)
 
 
 class _Transaction:
@@ -437,9 +500,19 @@ class PsycopgPortListener:
         """Show the class only."""
         return f"{type(self).__name__}()"
 
+    @property
+    def native_connection(self) -> "Optional[AsyncConnection[Any]]":
+        """The psycopg connection that listens, or ``None`` while stopped."""
+        # Outside the Listener protocol: the facade shows it as its
+        # ``connection``, and tests read it to tell a closed listener.
+        return self._connection
+
     async def start(self) -> None:
         """
         Connect and ``LISTEN``; return once the channel is active.
+
+        The first ``LISTEN`` gets the handle's ``listen_probe_timeout``, if it
+        has one; a connection that does not answer in time is given up.
 
         Raises:
             DatabaseConnectionError: if the connection or the ``LISTEN`` failed;
@@ -448,11 +521,35 @@ class PsycopgPortListener:
         if self._connection is not None:
             return
         connection = await self._handle.connect_listener()
-        failure = await self._listen(connection)
+        try:
+            failure = await self._first_listen(connection)
+        except BaseException:
+            # A cancelled start: nothing else holds the connection yet.
+            await connection.close()
+            raise
         if failure is not None:
             await connection.close()
             raise failure
         self._connection = connection
+
+    async def _first_listen(
+        self,
+        connection: "AsyncConnection[Any]",
+    ) -> Optional[DatabaseConnectionError]:
+        async def abort() -> None:
+            _shut_down(connection)
+
+        try:
+            # Cancelling the probe instead would make psycopg wait for the
+            # server to cancel it, which a silent one never does.
+            return await bounded(
+                self._listen(connection),
+                self._handle.listen_probe_timeout,
+                abort,
+            )
+        except Exception as error:
+            # No answer in time: the error has no text of its own to show.
+            return self._handle.failure(error)
 
     async def _listen(
         self,

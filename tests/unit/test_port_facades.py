@@ -118,11 +118,44 @@ class FakeListening:
         self.terminated = True
 
 
+class FakePsycopgPool(FakePool):
+    """psycopg's pool: made closed, opened by its first borrow."""
+
+    def __init__(self, dsn: str, options: dict[str, Any]) -> None:
+        super().__init__(dsn, options)
+        self.opened = 0
+
+    async def open(self) -> None:
+        """Count an open; a pool already open ignores it."""
+        self.opened += 1
+
+    async def close(self, timeout: Optional[float] = None) -> None:  # type: ignore[override]
+        """Count a close."""
+        self.closed += 1
+
+    def connection(self, *, timeout: Optional[float] = None) -> Any:
+        """Lend a connection that remembers the wait it was asked for."""
+        return self.acquire(timeout=timeout)
+
+
+class FakePsycopgListening(FakeListening):
+    """A psycopg connection that connects to nothing."""
+
+    async def execute(self, text: str) -> None:
+        """Record the channel of a ``LISTEN``."""
+        await self.add_listener(text.removeprefix("LISTEN "), None)
+
+    async def close(self) -> None:  # type: ignore[override]
+        """Close."""
+        self.closed = True
+
+
 class Connections:
     """The LISTEN connections the stand-in made, and how the next one behaves."""
 
     def __init__(self) -> None:
         self.made: list[FakeListening] = []
+        self.factory: Callable[[str, dict[str, Any]], FakeListening] = FakeListening
         self.fail: Optional[Exception] = None
         self.fail_listen: Optional[Exception] = None
         self.hold_listen: Optional[asyncio.Event] = None
@@ -131,7 +164,7 @@ class Connections:
         """Stand in for the driver's connect."""
         if self.fail is not None:
             raise self.fail
-        connection = FakeListening(dsn, options)
+        connection = self.factory(dsn, options)
         connection.fail_listen = self.fail_listen
         connection.hold_listen = self.hold_listen
         self.made.append(connection)
@@ -161,6 +194,46 @@ def _install_asyncpg(
     return pools, connections
 
 
+def _install_psycopg(
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+) -> tuple[Pools, Connections]:
+    from psycopg import AsyncRawCursor  # noqa: PLC0415
+
+    pools, connections = Pools(), Connections()
+    connections.factory = FakePsycopgListening
+    port_module = importlib.import_module("taskiq_postgresql.drivers._psycopg_port")
+
+    def make_pool(
+        dsn: str,
+        *,
+        kwargs: dict[str, Any],
+        open: bool,
+        **options: Any,
+    ) -> FakePsycopgPool:
+        # Entering the driver never connects: the pool is made closed.
+        assert open is False
+        assert kwargs == {"cursor_factory": AsyncRawCursor}
+        if pools.fail is not None:
+            raise pools.fail
+        pool = FakePsycopgPool(dsn, options)
+        pools.made.append(pool)
+        return pool
+
+    class Connecting:
+        @staticmethod
+        async def connect(dsn: str, **options: Any) -> FakeListening:
+            assert options.pop("autocommit") is True
+            assert options.pop("cursor_factory") is AsyncRawCursor
+            return await connections.connect(dsn, **options)
+
+    # Where the adapter looks them up, at the moment it makes a pool or a
+    # connection.
+    monkeypatch.setattr(port_module, "AsyncConnectionPool", make_pool)
+    monkeypatch.setattr(port_module, "AsyncConnection", Connecting)
+    return pools, connections
+
+
 STANDS = [
     Stand(
         "asyncpg",
@@ -169,6 +242,14 @@ STANDS = [
         "taskiq_postgresql.drivers._asyncpg_port",
         "AsyncpgPortDriver",
         _install_asyncpg,
+    ),
+    Stand(
+        "psycopg",
+        "PsycopgDriver",
+        "PsycopgListenDriver",
+        "taskiq_postgresql.drivers._psycopg_port",
+        "PsycopgPortDriver",
+        _install_psycopg,
     ),
 ]
 
