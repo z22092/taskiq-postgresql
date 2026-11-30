@@ -4,8 +4,8 @@ from collections.abc import AsyncIterator
 from typing import Optional
 
 import pytest
-from taskiq_postgresql.core.port.health import check_listen, notifications
 
+from taskiq_postgresql.core.port.health import check_listen, notifications
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 
 pytestmark = pytest.mark.anyio
@@ -60,19 +60,19 @@ class FakeListener:
     ) -> None:
         self.script = script
         self.ping_error = ping_error
-        self.pings: list[float] = []
-        self.stops: list[float] = []
+        self.pings: list[Optional[float]] = []
+        self.stops: list[Optional[float]] = []
         self.idle: Optional[float] = None
 
     async def start(self) -> None:
         """Play the part of the start of a listener."""
         return
 
-    async def stop(self, *, timeout: float) -> None:
+    async def stop(self, *, timeout: Optional[float]) -> None:
         """Play the part of the stop of a listener."""
         self.stops.append(timeout)
 
-    async def ping(self, *, timeout: float) -> None:
+    async def ping(self, *, timeout: Optional[float]) -> None:
         """Play the part of the ping of a listener."""
         self.pings.append(timeout)
         if self.ping_error is not None:

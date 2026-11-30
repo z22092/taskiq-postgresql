@@ -75,7 +75,7 @@ driver for `LISTEN`.
   attributes (`None` by default: no check, no bound). The bundled drivers
   then check a connection that stayed silent for `health_check_interval`
   seconds (psycopg: every `health_check_interval` seconds) by sending the same
-  `LISTEN` again (`check_listen` in `drivers/_health.py`); with no answer
+  `LISTEN` again (`check_listen` in `core/port/health.py`); with no answer
   within `query_timeout`, they close the connection and the iterator raises
   `DatabaseConnectionError`.
 

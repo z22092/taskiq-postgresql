@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 import pytest
+
 from taskiq_postgresql.core.port.deadlines import ABORT_WAIT, bounded
 
 pytestmark = pytest.mark.anyio
@@ -145,11 +146,17 @@ async def test_when_the_caller_is_cancelled_twice__then_no_error_is_left_unread(
     loop = asyncio.get_running_loop()
     seen: list[dict[str, Any]] = []
     loop.set_exception_handler(lambda _loop, context: seen.append(context))
-    release: asyncio.Future[None] = loop.create_future()
     try:
 
         async def answer() -> None:
-            await release
+            # A driver that answers a cancellation with an error of its own,
+            # after a while: nobody waits for it once the caller is gone.
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.15)
+                msg = "late"
+                raise ConnectionError(msg) from None
 
         async def slow_abort() -> None:
             await asyncio.sleep(10)
@@ -161,9 +168,7 @@ async def test_when_the_caller_is_cancelled_twice__then_no_error_is_left_unread(
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await caller
-        # The wait ends with an error nobody waits for any more.
-        release.set_exception(ConnectionError("late"))
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.4)  # the answer ends with its error
         gc.collect()
         await asyncio.sleep(0.05)
     finally:

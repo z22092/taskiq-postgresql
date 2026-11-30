@@ -15,13 +15,13 @@ from psqlpy.extra_types import JSONB
 from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
+from taskiq_postgresql.core.port.health import check_listen
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     Column,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.startup import Session, start_driver
-from taskiq_postgresql.drivers._health import check_listen
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import UNREADABLE_DSN, is_ambiguous_uri
 
