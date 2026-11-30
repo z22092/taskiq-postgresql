@@ -16,11 +16,12 @@ from taskiq_postgresql.utils.dsn import UNREADABLE_DSN
 
 pytestmark = pytest.mark.anyio
 
-PASSWORD = "s3cr3tpw"
+PASSWORD = "s3cr3tpw"  # noqa: S105  # a made-up secret to look for
 DSN = f"postgresql://user:{PASSWORD}@localhost:5432/db"
 OTHER_DSN = f"postgresql://user:{PASSWORD}x@localhost:5432/other"
 AMBIGUOUS = f"postgresql://user:{PASSWORD}@x@localhost/db"
 NOT_OPEN = "The pool is not open: enter `async with driver` first."
+TWO = 2
 SHORT = 0.1
 LONG = 0.5
 
@@ -98,6 +99,7 @@ class FakeHandle(HandleBase[FakePool, FakeNative]):
         pool.terminated = True
 
     def listener(self, channel: Identifier) -> Listener:
+        """Not used by these tests."""
         raise NotImplementedError
 
 
@@ -188,7 +190,7 @@ async def test_the_same_string_shares_the_handle(driver: FakeDriver) -> None:
 
     assert first is second
     assert driver.new_handles == 1
-    assert first._holders == 2
+    assert first._holders == TWO
 
 
 async def test_the_same_callable_shares_the_handle(driver: FakeDriver) -> None:
@@ -199,7 +201,7 @@ async def test_the_same_callable_shares_the_handle(driver: FakeDriver) -> None:
     second = driver.acquire(read)
 
     assert first is second
-    assert first._holders == 2
+    assert first._holders == TWO
 
 
 async def test_an_equal_but_different_callable_is_another_source(
@@ -459,7 +461,7 @@ async def test_after_the_last_release_another_source_can_be_acquired(
     again = driver.acquire(OTHER_DSN)
 
     assert again is not handle
-    assert driver.new_handles == 2
+    assert driver.new_handles == TWO
 
 
 async def test_a_release_without_a_pool_closes_nothing(driver: FakeDriver) -> None:
@@ -495,7 +497,7 @@ async def test_a_pool_is_recreated_after_a_full_cycle(driver: FakeDriver) -> Non
     again = await opened(driver)
     await again.native_pool()
 
-    assert len(driver.pools) == 2
+    assert len(driver.pools) == TWO
 
 
 def test_the_lock_is_made_for_the_running_loop() -> None:
@@ -521,7 +523,7 @@ def test_the_lock_is_made_for_the_running_loop() -> None:
 
     asyncio.run(second())
 
-    assert len(driver.pools) == 2
+    assert len(driver.pools) == TWO
 
 
 def test_repr_shows_the_state_and_neither_the_string_nor_the_source() -> None:
