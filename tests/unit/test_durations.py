@@ -23,11 +23,10 @@ def parse_seconds(value: Any, name: str) -> float:
 
 
 def test_it_is_exported_from_the_utils_package() -> None:
+    from taskiq_postgresql import utils  # noqa: PLC0415
     from taskiq_postgresql.utils.durations import (  # noqa: PLC0415
         parse_seconds as from_module,
     )
-
-    from taskiq_postgresql import utils  # noqa: PLC0415
 
     assert utils.parse_seconds is from_module
     assert "parse_seconds" in utils.__all__

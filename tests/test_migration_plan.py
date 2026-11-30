@@ -365,7 +365,14 @@ def test_pending_steps_come_by_table_name_then_by_step() -> None:
 
     plan = plan_migration(schemas, empty)
 
-    assert pending_of(plan) == [("a", 1), ("a", 2), ("b", 1), ("b", 2), ("c", 1)]
+    assert pending_of(plan) == [
+        ("a", 1),
+        ("a", 2),
+        ("a", 3),
+        ("b", 1),
+        ("b", 2),
+        ("c", 1),
+    ]
     assert plan.statements() == migration_statements(
         sorted(schemas, key=lambda schema: schema.name),
     )
