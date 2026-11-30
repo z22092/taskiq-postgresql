@@ -348,7 +348,7 @@ async def test_when_the_driver_is_deleted_and_assigned__then_the_operation_goes_
     [make_broker, make_result_backend, make_scheduler_source],
     ids=["broker", "result-backend", "scheduler-source"],
 )
-async def test_when_on_startup_raises__then_startup_raises_it_and_nothing_closes(
+async def test_when_on_startup_raises__then_startup_raises_it_and_the_driver_closes(
     make: Callable[[], tuple[Any, ...]],
 ) -> None:
     component, driver, *_ = make()
@@ -359,7 +359,7 @@ async def test_when_on_startup_raises__then_startup_raises_it_and_nothing_closes
         await component.startup()
 
     assert raised.value is error
-    assert [call[0] for call in driver.calls] == ["on_startup"]
+    assert [call[0] for call in driver.calls] == ["on_startup", "on_shutdown"]
 
 
 """The calls of the broker."""
