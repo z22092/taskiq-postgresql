@@ -137,6 +137,25 @@ async def test_a_failed_startup_leaves_no_pool(
     assert asyncio.all_tasks() - before == set()
 
 
+@COMPONENTS
+async def test_shutdown_after_a_failed_startup_does_not_raise(
+    make: Make,
+    postgresql_dsn: str,
+    postgres_table: str,
+    driver: str,
+    closing: list[Component],
+) -> None:
+    """Guard: closing what a failed startup already closed does nothing."""
+    component = make(postgresql_dsn, postgres_table, driver, run_migrations=False)
+    closing.append(component)
+
+    with pytest.raises(SchemaNotReadyError):
+        await component.startup()
+    await component.shutdown()
+
+    assert component.driver.pool is None
+
+
 async def test_a_pool_that_opens_runs_tasks_the_check_can_see(
     postgresql_dsn: str,
     postgres_table: str,

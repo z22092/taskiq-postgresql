@@ -156,6 +156,8 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         Construct new connection pool
         and create new table for results if not exists.
 
+        A failed startup closes what it opened, then raises the original error.
+
         Raises:
             TypeError: if the DSN callable returns ``None`` or an empty
                 string.

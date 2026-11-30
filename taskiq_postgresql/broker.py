@@ -42,7 +42,11 @@ from taskiq_postgresql.core.sql.catalog import (
 from taskiq_postgresql.core.sql.identifier import Identifier, excerpt
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.messages import MessageStore
-from taskiq_postgresql.core.stores.schema import SchemaStore, build_driver
+from taskiq_postgresql.core.stores.schema import (
+    SchemaStore,
+    build_driver,
+    close_quietly,
+)
 from taskiq_postgresql.utils import (
     Dsn,
     dsn_before_startup,
@@ -411,6 +415,8 @@ class PostgresqlBroker(AsyncBroker):
         """
         Initialize the broker.
 
+        A failed startup closes what it opened, then raises the original error.
+
         Raises:
             TypeError: if the DSN callable returns ``None`` or an empty string.
             SchemaNotReadyError: with ``run_migrations=False``, if the table
@@ -426,7 +432,14 @@ class PostgresqlBroker(AsyncBroker):
         await super().startup()
 
         await self._store.start()
-        await self.listen_driver.on_startup()
+        try:
+            await self.listen_driver.on_startup()
+        except BaseException:
+            # The store started, so its pool and the LISTEN connection would
+            # leak: a caller may never call shutdown() after startup() raised.
+            await close_quietly(self._close(self._store.close()))
+            await close_quietly(self._close(self.listen_driver.on_shutdown()))
+            raise
         self._stopping = Event()
 
     async def shutdown(self) -> None:

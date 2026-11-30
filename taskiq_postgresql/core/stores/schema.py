@@ -13,7 +13,8 @@ migration code or a driver.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 from taskiq_postgresql.core.sql.catalog import PrimaryKeyColumn, database_read
@@ -24,6 +25,28 @@ if TYPE_CHECKING:
     from taskiq_postgresql.abc.driver import QueryDriver
     from taskiq_postgresql.drivers import AsyncpgDriver, PsqlpyDriver, PsycopgDriver
     from taskiq_postgresql.migrations import Component, ComponentKind, TableSchema
+
+logger = logging.getLogger(__name__)
+
+
+async def close_quietly(closing: Awaitable[None]) -> None:
+    """
+    Await a close that runs while another error is on its way out.
+
+    A failed close must not hide the error that made it necessary, so it is
+    logged and dropped. Only the type name is logged: the text of a driver's
+    error may carry the connection string.
+
+    Args:
+        closing: The awaitable that closes a driver.
+    """
+    try:
+        await closing
+    except Exception as error:
+        logger.warning(
+            "Closing after a failed startup failed with %s",
+            type(error).__name__,
+        )
 
 
 def build_driver(
@@ -127,8 +150,18 @@ class SchemaStore:
         self.driver.component_kind = self.kind
 
     async def start(self) -> None:
-        """Check or migrate the table, by the driver's ``on_startup``."""
-        await self.driver.on_startup()
+        """
+        Check or migrate the table, by the driver's ``on_startup``.
+
+        A failed startup closes what it opened, then raises the original error.
+        """
+        try:
+            await self.driver.on_startup()
+        except BaseException:
+            # A caller may never call shutdown() after startup() raised, so the
+            # pool the driver opened would leak.
+            await close_quietly(self.driver.on_shutdown())
+            raise
 
     async def close(self) -> None:
         """Close the driver's pool."""
