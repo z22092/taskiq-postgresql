@@ -368,6 +368,10 @@ async def test_a_connection_that_fails_raises_without_the_string_or_the_password
     caplog.set_level(logging.DEBUG)
     port = make_port()
     handle = port.acquire(connection_failure_dsn)
+    # A driver whose pool runs tasks (psycopg's workers) must not leave them
+    # behind when the pool never came up: nothing would ever close them.
+    current = asyncio.current_task()
+    before = asyncio.all_tasks() - {current}
 
     try:
         error = await attempt(handle)
@@ -376,6 +380,7 @@ async def test_a_connection_that_fails_raises_without_the_string_or_the_password
 
     # The error is raised at all: without that, nothing below proves anything.
     assert isinstance(error, DatabaseConnectionError)
+    assert asyncio.all_tasks() - {current} - before == set()
     secrets = {
         connection_failure_dsn,
         *passwords(connection_failure_dsn),
