@@ -18,7 +18,7 @@ from math import inf
 from types import TracebackType
 from typing import Any, Optional, Sequence, Union
 
-from psqlpy import Connection, ConnectionPool, Transaction
+from psqlpy import Connection, ConnectionPool, Listener, Transaction
 from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
@@ -375,15 +375,23 @@ class PsqlpyListenDriver(ListenDriver):
         return self.connection_string
 
     def _new_port(self) -> _psqlpy_port.PsqlpyPortDriver:
-        # The options as they are now, not as they were when the driver was built.
+        # The options and the deadline as they are now, not as they were when
+        # the driver was built.
         return _psqlpy_port.PsqlpyPortDriver(
-            listen_options=dict(self.connection_kwargs)
+            listen_options=dict(self.connection_kwargs),
+            listen_probe_timeout=self.query_timeout,
         )
 
     @property
     def connection(self) -> Optional[ConnectionPool]:
         """The pool of the connection that listens, or ``None`` while it is not open."""
         return self._hold.native_connection()
+
+    @property
+    def listener(self) -> Optional[Listener]:
+        """The psqlpy listener, or ``None`` while it is not open."""
+        # An attribute of the adapter's listener, outside the Listener protocol.
+        return getattr(self._hold.listener, "native_listener", None)
 
     async def on_startup(self) -> None:
         """Open a pool and its listener, and start reading the listener."""

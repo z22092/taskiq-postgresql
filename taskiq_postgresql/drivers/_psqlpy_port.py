@@ -98,6 +98,7 @@ class PsqlpyPortDriver(DriverBase):
     def __init__(
         self,
         listen_options: Optional[dict[str, Any]] = None,
+        listen_probe_timeout: Optional[float] = None,
         **pool_options: Any,
     ) -> None:
         """
@@ -106,11 +107,15 @@ class PsqlpyPortDriver(DriverBase):
         Args:
             listen_options: options of ``ConnectionPool``, for the pool that
                 holds the connection of a listener.
+            listen_probe_timeout: seconds the first ``LISTEN`` of a listener
+                may take before its pool is given up; ``None`` waits with no
+                deadline.
             **pool_options: options of ``ConnectionPool``.
         """
         super().__init__()
         self._pool_options = pool_options
         self._listen_options = {} if listen_options is None else listen_options
+        self._listen_probe_timeout = listen_probe_timeout
 
     def encode(self, value: object, type_: ParamType) -> object:
         """Return ``value`` as psqlpy binds a parameter of ``type_``."""
@@ -129,6 +134,7 @@ class PsqlpyPortDriver(DriverBase):
             dsn_source,
             self._pool_options,
             self._listen_options,
+            self._listen_probe_timeout,
         )
 
 
@@ -141,6 +147,7 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
         dsn_source: Dsn,
         pool_options: dict[str, Any],
         listen_options: dict[str, Any],
+        listen_probe_timeout: Optional[float] = None,
     ) -> None:
         """
         Build a free handle.
@@ -150,10 +157,12 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
             dsn_source: the connection string, or a callable that returns it.
             pool_options: the driver's pool options, read when the pool is made.
             listen_options: the options of the pool of a listener.
+            listen_probe_timeout: seconds a listener's first ``LISTEN`` may take.
         """
         super().__init__(driver, dsn_source)
         self._pool_options = pool_options
         self._listen_options = listen_options
+        self.listen_probe_timeout = listen_probe_timeout
 
     def _readable(self) -> bool:
         # psqlpy has no parser of its own, so a pool with no option at all is
@@ -465,9 +474,19 @@ class PsqlpyPortListener:
         # ``connection``, and tests read it to tell a closed listener.
         return self._pool
 
+    @property
+    def native_listener(self) -> Optional[PsqlpyListener]:
+        """The psqlpy listener, or ``None`` while stopped."""
+        # Outside the Listener protocol, like ``native_connection``.
+        return self._native
+
     async def start(self) -> None:
         """
         Connect and ``LISTEN``; return once the channel is active.
+
+        The first ``LISTEN`` gets the handle's ``listen_probe_timeout``, if it
+        has one; a pool that does not answer in time is closed, which is how
+        psqlpy gives a connection up.
 
         Raises:
             DatabaseConnectionError: if the connection or the ``LISTEN`` failed;
@@ -503,8 +522,12 @@ class PsqlpyPortListener:
             # psqlpy (0.13.1 at least) sends its own LISTEN only once
             # iterating starts, so a NOTIFY before that would be lost: listen
             # before returning (psqlpy-python/psqlpy#179).
-            await native.connection.execute(self._probe)
+            await wait_for(
+                native.connection.execute(self._probe),
+                self._handle.listen_probe_timeout,
+            )
         except Exception as error:
+            # No answer in time: the error has no text of its own to show.
             return self._handle.failure(error)
         return native
 

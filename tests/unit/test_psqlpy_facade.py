@@ -328,6 +328,22 @@ async def test_the_connection_is_the_pool_of_the_listener(stand: Stand) -> None:
     assert stand.connections.made[0].is_closed()
 
 
+async def test_the_listener_is_the_psqlpy_listener_and_read_only(
+    stand: Stand,
+) -> None:
+    driver = stand.listen()
+    assert driver.listener is None
+    with pytest.raises(AttributeError):
+        driver.listener = object()
+
+    await driver.on_startup()
+
+    assert isinstance(driver.listener, FakePsqlpyListener)
+    assert driver.listener.pool is driver.connection
+    await driver.on_shutdown()
+    assert driver.listener is None
+
+
 # The end of the listener, as the iterator tells it.
 
 
