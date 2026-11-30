@@ -42,6 +42,7 @@ _MAX_RESULT_TTL: Final = 36525 * 86400
 # The server reads the batch size as a bigint and LIMIT takes no more; a
 # 32-bit ceiling keeps one statement's work and locks bounded.
 _MAX_BATCH_SIZE: Final = 2**31 - 1
+_SQLSTATE_LENGTH: Final = 5
 
 
 @dataclass
@@ -96,6 +97,85 @@ def results_steps(table: str, columns: Table) -> tuple[DeclaredStep, ...]:
     )
 
 
+def _cleanup_options(
+    result_ttl: Optional[Union[float, timedelta]],
+    cleanup_interval: Optional[Union[float, timedelta]],
+    cleanup_batch_size: int,
+) -> tuple[Optional[float], Optional[float], int]:
+    """
+    Check the options that delete old results.
+
+    Args:
+        result_ttl: The age from which a result goes, in seconds or as a
+            ``timedelta``; ``None`` deletes nothing.
+        cleanup_interval: The time between two runs of the timer, in seconds
+            or as a ``timedelta``; ``None`` starts no timer.
+        cleanup_batch_size: The most rows one statement deletes.
+
+    Returns:
+        The ttl and the interval in seconds (``None`` when not set), and the
+        batch size.
+
+    Raises:
+        ValueError: if a duration is not a finite number of seconds above zero,
+            the ttl is more than 100 years, or the batch size is not an int
+            from 1 to 2147483647.
+    """
+    ttl = None if result_ttl is None else parse_seconds(result_ttl, "result_ttl")
+    if ttl is not None and ttl > _MAX_RESULT_TTL:
+        msg = f"result_ttl must be at most 100 years, got {result_ttl!r:.50}"
+        raise ValueError(msg)
+    interval = (
+        None
+        if cleanup_interval is None
+        else parse_seconds(cleanup_interval, "cleanup_interval")
+    )
+    # bool is an int subclass, so True would silently mean a batch of 1.
+    if (
+        not isinstance(cleanup_batch_size, int)
+        or isinstance(cleanup_batch_size, bool)
+        or not 1 <= cleanup_batch_size <= _MAX_BATCH_SIZE
+    ):
+        msg = (
+            "cleanup_batch_size must be an int from 1 to "
+            f"{_MAX_BATCH_SIZE}, got {cleanup_batch_size!r:.50}"
+        )
+        raise ValueError(msg)
+    return ttl, interval, cleanup_batch_size
+
+
+def _describe_failure(error: Exception) -> str:
+    """
+    Name a failed cleanup by types and SQLSTATE, never by message.
+
+    psycopg and psqlpy re-raise every failure as their own wrapper, so the
+    wrapper's type alone does not tell a missing privilege from a lost
+    connection. The cause is one level deep: ``__cause__``, else
+    ``__context__`` unless it was suppressed. A SQLSTATE is read from the
+    error, else from the cause, when it is a 5-character string: asyncpg puts
+    it on its error, psycopg on the cause, and psqlpy has none. The message
+    and the arguments can carry a DSN or a row, so they are never read.
+
+    Args:
+        error: The error one cleanup run raised.
+
+    Returns:
+        The error's type, the cause's type if there is a cause, and the
+        SQLSTATE if there is one.
+    """
+    cause = error.__cause__
+    if cause is None and not error.__suppress_context__:
+        cause = error.__context__
+    detail = type(error).__name__
+    if cause is not None:
+        detail += f", caused by {type(cause).__name__}"
+    for source in (error, cause):
+        state = getattr(source, "sqlstate", None)
+        if isinstance(state, str) and len(state) == _SQLSTATE_LENGTH:
+            return f"{detail} (SQLSTATE {state})"
+    return detail
+
+
 class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
     """Result backend for TaskIQ based on Asyncpg."""
 
@@ -112,7 +192,7 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         run_migrations: bool = False,
         store_progress: bool = True,
         result_ttl: Optional[Union[float, timedelta]] = None,
-        cleanup_interval: Optional[float] = 3600.0,
+        cleanup_interval: Optional[Union[float, timedelta]] = 3600.0,
         cleanup_batch_size: int = 1000,
         **connect_kwargs: Any,
     ) -> None:
@@ -141,11 +221,11 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
                 counts from the last write of the row (its result or its
                 progress) and applies to every row of the table, so give the
                 backend its own table. Needs the ``DELETE`` privilege.
-            cleanup_interval: seconds between two cleanups of the timer that
-                startup() starts when ``result_ttl`` is set; ``None`` starts no
-                timer and leaves ``cleanup()`` to the caller. The first run
-                waits a random part of it, so processes started together do
-                not all clean at once.
+            cleanup_interval: time between two cleanups of the timer that
+                startup() starts when ``result_ttl`` is set, as seconds or a
+                ``timedelta``; ``None`` starts no timer and leaves
+                ``cleanup()`` to the caller. The first run waits a random part
+                of it, so processes started together do not all clean at once.
             cleanup_batch_size: the most rows one cleanup statement deletes,
                 from 1 to 2147483647; a cleanup repeats it while batches are
                 full.
@@ -161,40 +241,15 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         # stacklevel 3: the warning points at the line that built the backend.
         table = Identifier.parse(table_name, what="table name", stacklevel=3)
         dsn = require_dsn(dsn, type(self).__name__)
-        ttl_seconds = (
-            None
-            if result_ttl is None
-            else parse_seconds(
-                result_ttl,
-                "result_ttl",
-            )
+        ttl_seconds, interval_seconds, batch_size = _cleanup_options(
+            result_ttl,
+            cleanup_interval,
+            cleanup_batch_size,
         )
-        if ttl_seconds is not None and ttl_seconds > _MAX_RESULT_TTL:
-            msg = f"result_ttl must be at most 100 years, got {result_ttl!r:.50}"
-            raise ValueError(msg)
-        interval_seconds = (
-            None
-            if cleanup_interval is None
-            else parse_seconds(
-                cleanup_interval,
-                "cleanup_interval",
-            )
-        )
-        # bool is an int subclass, so True would silently mean a batch of 1.
-        if (
-            not isinstance(cleanup_batch_size, int)
-            or isinstance(cleanup_batch_size, bool)
-            or not 1 <= cleanup_batch_size <= _MAX_BATCH_SIZE
-        ):
-            msg = (
-                "cleanup_batch_size must be an int from 1 to "
-                f"{_MAX_BATCH_SIZE}, got {cleanup_batch_size!r:.50}"
-            )
-            raise ValueError(msg)
         self._dsn: Final[Dsn] = dsn
         self.result_ttl: Final = ttl_seconds
         self.cleanup_interval: Final = interval_seconds
-        self.cleanup_batch_size: Final = cleanup_batch_size
+        self.cleanup_batch_size: Final = batch_size
         self._table_label: Final = table.name
         self._cleanup_task: Optional[Task[None]] = None
         self.keep_results: Final = keep_results
@@ -280,23 +335,28 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         previous shutdown().
         """
         task, self._cleanup_task = self._cleanup_task, None
-        if task is not None:
-            task.cancel()
-            # Waited for, so no cleanup is running on a pool being closed.
-            # wait() does not raise the task's CancelledError, and needs no
-            # Task.cancelling(), which Python 3.10 lacks.
-            await wait({task})
-        await self._store.close()
+        try:
+            if task is not None:
+                task.cancel()
+                # Waited for, so no cleanup is running on a pool being closed.
+                # wait() does not raise the task's CancelledError, and needs
+                # no Task.cancelling(), which Python 3.10 lacks.
+                await wait({task})
+        finally:
+            # Closed even when the wait raises (a timer of a loop that is
+            # already closed) or shutdown() is cancelled: the pool must not
+            # leak.
+            await self._store.close()
 
     async def cleanup(self) -> int:
         """
         Delete the results not written for ``result_ttl``.
 
         Call it after startup(). The timer startup() starts calls it too.
-        Only one process at a time cleans the table: one that finds another
-        cleaning deletes nothing. Rows are deleted in batches of
-        ``cleanup_batch_size``, oldest first, and a row another transaction
-        holds locked is left for the next run.
+        Only one process at a time runs a batch: one that finds another batch
+        running deletes nothing, and the batches of two runs can interleave.
+        Rows are deleted in batches of ``cleanup_batch_size``, oldest first,
+        and a row another transaction holds locked is left for the next run.
 
         Returns:
             How many results were deleted.
@@ -321,8 +381,10 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         """
         Run ``cleanup()`` every ``interval`` seconds until cancelled.
 
-        A failed run is logged by the error's type only (its message can carry
-        a DSN) and the next one is tried.
+        A failed run is logged at WARNING by the error's type, the type of its
+        cause when it has one, and a SQLSTATE when the error or the cause has
+        one (see ``_describe_failure``), never by its message, which can carry
+        a DSN or a row. The next run is tried.
         """
         # Not for security: it only spreads the first runs of processes that
         # started together.
@@ -333,7 +395,7 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
             except Exception as error:
                 logger.warning(
                     "Cleaning up old results failed: %s",
-                    type(error).__name__,
+                    _describe_failure(error),
                 )
             await sleep(interval)
 

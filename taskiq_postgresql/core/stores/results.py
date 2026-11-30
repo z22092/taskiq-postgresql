@@ -51,6 +51,9 @@ class ResultStore(TableStore):
             data: The serialized result.
         """
         columns = self._table
+        # ``updated_at`` is updated but not inserted, so ``EXCLUDED.updated_at``
+        # is the column's ``DEFAULT NOW()`` and that renews the clock. Listing
+        # it among the inserted columns would make the renewal a bind.
         # Without ``returning``, as the backend has always called it and every
         # bundled driver defaults it, though the abstract signature has none.
         await self.driver.insert_or_update(  # ty: ignore[missing-argument]
@@ -174,9 +177,10 @@ class ResultStore(TableStore):
         Delete the rows not written for ``seconds``, a batch at a time.
 
         Each batch is one statement that takes a try-lock first, so only one
-        session cleans the table at once; a session that does not get it
-        deletes nothing. Rows another transaction holds locked are left for
-        the next run. A batch short of ``batch_size`` ends the loop.
+        session runs a batch at once; a session that does not get it deletes
+        nothing, and the lock is free again between two batches. Rows another
+        transaction holds locked are left for the next run. A batch short of
+        ``batch_size`` ends the loop.
 
         Args:
             seconds: The age, in seconds since the last write, from which a
@@ -195,6 +199,8 @@ class ResultStore(TableStore):
                 float(seconds),
                 batch_size,
             )
+            # The statement is an aggregate and always yields one row; ``None``
+            # is only the ``Optional`` of the driver's ``fetch_row`` contract.
             if row is None or not row["taken"]:
                 return total
             deleted = int(row["deleted"])
