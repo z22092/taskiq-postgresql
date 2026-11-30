@@ -123,9 +123,9 @@ audit = [
     "pip-audit==2.10.1; python_version >= \"3.11\"",
 ]
 lint = [
-    "ruff==0.17.4",
+    "ruff==0.17.5",
     "pre-commit==4.7.0; python_version >= \"3.11\"",
-    "ty==0.0.99",
+    "ty==0.0.104",
 ]
 # The wheel ships the git-cliff binary, so the release tooling needs no Rust
 # toolchain and the lock holds its hash like every other tool.
