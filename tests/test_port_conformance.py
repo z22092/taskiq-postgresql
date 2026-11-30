@@ -10,8 +10,9 @@ capability the adapter declares, never for a driver's name.
 
 An adapter class is ``<Driver>PortDriver``, built with the options of its
 pool as keyword arguments: ``SMALLEST_POOL`` gives each test the smallest pool
-the driver accepts, one connection for asyncpg and psycopg, so that a
-connection lent twice is the same connection there.
+the driver accepts: one connection for asyncpg and psycopg, so that a
+connection lent twice is the same connection there, and two for psqlpy, whose
+pool refuses fewer.
 """
 
 import ast
@@ -611,7 +612,9 @@ async def test_a_silent_connection_is_aborted_and_not_lent_again(
                 elapsed = time.monotonic() - started
 
             assert elapsed < SILENT_DEADLINE + ABORT_WAIT + SLACK
-            # With a pool of one, a reused connection would be the silent one.
+            # The pool holds one connection here (this test is skipped for a driver
+            # that cannot abort, the only one with a larger smallest pool), so a
+            # reused connection would be the silent one.
             async with handle.connection(timeout=ACQUIRE_WAIT) as fresh:
                 assert await fresh.fetch(statement, []) == []
         finally:
