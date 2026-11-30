@@ -106,11 +106,8 @@ class Handle(Protocol):
         ...
 
 
-class Driver(Protocol):
-    """A PostgreSQL driver, as the core sees it."""
-
-    name: str
-    capabilities: Capabilities
+class Codec(Protocol):
+    """The part of a driver that shapes values by type."""
 
     def encode(self, value: object, type_: ParamType) -> object:
         """Return ``value`` as the driver binds a parameter of ``type_``."""
@@ -119,6 +116,13 @@ class Driver(Protocol):
     def decode(self, value: object, type_: ParamType) -> object:
         """Return a column of ``type_`` as the driver returned it, decoded."""
         ...
+
+
+class Driver(Codec, Protocol):
+    """A PostgreSQL driver, as the core sees it."""
+
+    name: str
+    capabilities: Capabilities
 
     def acquire(self, dsn_source: Union[str, Callable[[], str]]) -> Handle:
         """Return the handle for ``dsn_source``, a string or a callable."""

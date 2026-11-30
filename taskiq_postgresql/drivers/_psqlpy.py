@@ -16,12 +16,14 @@ from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
 from taskiq_postgresql.core.port.health import check_listen
+from taskiq_postgresql.core.sql import ParamType
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     Column,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.startup import Session, start_driver
+from taskiq_postgresql.drivers._params import column_bind_type
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import UNREADABLE_DSN, is_ambiguous_uri
 
@@ -34,6 +36,31 @@ def is_dsn_parse_error(error: ConnectionPoolBuildError) -> bool:
     be built from valid settings) keep their own message.
     """
     return "Cannot parse configuration from dsn string" in str(error)
+
+
+def encode_psqlpy_value(value: object, type_: ParamType) -> object:
+    """
+    Return ``value`` as psqlpy binds a parameter of ``type_``.
+
+    A ``JSONB`` value is wrapped in psqlpy's ``JSONB`` (JSON text is parsed
+    first) and a ``UUID`` value becomes a ``uuid.UUID``; psqlpy converts
+    neither on its own. Every other value passes through.
+
+    Args:
+        value: the value to bind.
+        type_: the type of the parameter it is bound to.
+
+    Returns:
+        The value to send with the query.
+    """
+    if type_ is ParamType.JSONB:
+        payload: Any = json.loads(value) if isinstance(value, str) else value
+        return JSONB(payload)
+
+    if type_ is ParamType.UUID:
+        return UUID(value)  # ty: ignore[invalid-argument-type]  # a str, as before
+
+    return value
 
 
 def encode_psqlpy_params(
@@ -65,13 +92,9 @@ def encode_psqlpy_params(
     new_values = [*values]
 
     for index, (column, value) in enumerate(zip(columns, values, strict=True)):
-        if column.type.upper() == "JSONB":
-            if isinstance(value, str):
-                value = json.loads(value)  # noqa: PLW2901
-            new_values[index] = JSONB(value)
-
-        if column.type.upper() == "UUID":
-            new_values[index] = UUID(value)
+        type_ = column_bind_type(column)
+        if type_ is not None:
+            new_values[index] = encode_psqlpy_value(value, type_)
 
     return new_values
 

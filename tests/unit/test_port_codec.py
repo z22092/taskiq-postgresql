@@ -197,7 +197,10 @@ def test_binds_of_a_statement_without_parameters_is_empty() -> None:
     assert binds(_Recorder(), Statement("SELECT 1"), []) == []
 
 
-@pytest.mark.parametrize("values", [[], ["only one"], ["a", "b", "c"]])
+@pytest.mark.parametrize(
+    "values",
+    [[], ["only-one-secret"], ["first-secret", "second-secret", "third-secret"]],
+)
 def test_binds_refuses_a_count_mismatch_naming_counts_only(
     values: list[str],
 ) -> None:
