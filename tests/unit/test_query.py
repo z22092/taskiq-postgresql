@@ -195,7 +195,7 @@ def test_delete_by_date_treats_a_null_upper_bound_as_none() -> None:
 
 
 def test_cleanup_takes_the_lock_then_deletes_the_oldest_rows_it_can_lock() -> None:
-    from taskiq_postgresql.abc.query import CleanupQuery  # noqa: PLC0415
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
 
     sql = CleanupQuery("results").make_query(TASK_ID, UpdatedAtColumn())
 
@@ -214,7 +214,7 @@ def test_cleanup_takes_the_lock_then_deletes_the_oldest_rows_it_can_lock() -> No
 
 
 def test_cleanup_names_the_columns_it_is_given() -> None:
-    from taskiq_postgresql.abc.query import CleanupQuery  # noqa: PLC0415
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
 
     key = Column("job_id", "UUID")
     clock = Column("touched_at", "TIMESTAMP WITH TIME ZONE")
@@ -228,7 +228,7 @@ def test_cleanup_names_the_columns_it_is_given() -> None:
 
 
 def test_cleanup_binds_every_value() -> None:
-    from taskiq_postgresql.abc.query import CleanupQuery  # noqa: PLC0415
+    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
 
     sql = CleanupQuery("results").make_query(TASK_ID, UpdatedAtColumn())
 
@@ -238,7 +238,7 @@ def test_cleanup_binds_every_value() -> None:
 
 
 def test_the_cleanup_lock_namespace_is_not_the_migration_key() -> None:
-    from taskiq_postgresql.abc.query import (  # noqa: PLC0415
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
         CLEANUP_LOCK_NAMESPACE,
         MIGRATION_LOCK_NAMESPACE,
     )
