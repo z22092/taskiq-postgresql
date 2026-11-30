@@ -20,7 +20,7 @@ as extras: `asyncpg`, `psqlpy` and `psycopg`.
 | Path | What it holds |
 |---|---|
 | `taskiq_postgresql/broker.py` | Broker: INSERT, plus `NOTIFY` when due at once, on kick; `LISTEN` and a periodic sweep, each claiming with `DELETE ... RETURNING`, on listen; reopens a lost `LISTEN` connection |
-| `taskiq_postgresql/result_backend.py` | Result backend: upsert, select, delete of serialized results (pickle by default), and set and get of task progress (JSON, in its own column of the result row) |
+| `taskiq_postgresql/result_backend.py` | Result backend: upsert, select, delete of serialized results (pickle by default), set and get of task progress (JSON, in its own column of the result row), and deletion of the results older than `result_ttl`, by a timer `startup()` starts or by `cleanup()` |
 | `taskiq_postgresql/scheduler_source.py` | Schedule source: schedules stored as JSONB |
 | `taskiq_postgresql/core/sql/` | The SQL core. `identifier.py`: `Identifier` (the rule for a table or channel name, with its fold and its warning), `derived_names` and `check_table_names` (the derived names of a table, and the refusal of a clash) and `RESERVED_WORDS`; `statement.py`: `Statement` and `Script` (SQL text with the `ParamType` of each bind and result column); `catalog/` (a package: `base.py`, `columns.py`, `ddl.py` (with `DeclaredStep`, one migration step after `CREATE TABLE`, and the one function that turns it into statements), `rows.py`, `locks.py`, `introspection.py`): every DDL statement, row query, the `pg_notify` statement, the `LISTEN` script and the catalog read, as builders over checked names; `check_table_objects` is the derived-name check callers use (it reads a table's declaration into `check_table_names`) |
 | `taskiq_postgresql/abc/query.py` | Re-exports the catalog's builders, so third-party drivers that import it keep working |
@@ -44,6 +44,7 @@ as extras: `asyncpg`, `psqlpy` and `psycopg`.
 | `tests/test_migration_plan.py`, `tests/golden/migration_steps.sql` | The comparison engine against real catalogs, and the released steps, which must never change |
 | `tests/relax_schema.py`, `tests/unit/test_migration_relax.py`, `tests/unit/test_alembic_relax.py` | Test-only tables whose steps relax `NOT NULL` (the result backend's step 2 is the one real step that does), and the engine's and the Alembic comparator's handling of them without a database |
 | `tests/test_result_progress.py`, `tests/test_result_progress_migration.py` | Task progress in the result row on each driver (round trip, per-column upserts, a progress-only row, `keep_results`, JSON on disk), and step 2 of the results table on a table made by step 1 (startup, the step run twice, the check without `run_migrations`) |
+| `tests/test_result_ttl.py`, `tests/unit/test_result_ttl.py` | Deleting results older than `result_ttl` on each driver (the clock every write renews, the batches, the lock held by another session or on another table, the timer and `shutdown`), and the constructor checks without a database |
 | `tests/unit/test_step_statements_kind.py` | `step_statements(kind=...)`, which the Django migrations use to run step 2 of one kind of table |
 | `tests/test_startup_check.py`, `tests/test_cli_plan.py` | The table check of `startup()` without `run_migrations`, and `taskiq postgresql plan` and `check`, against real catalogs |
 | `tests/test_contrib_*.py` | The SQLAlchemy, SQLModel, Alembic and Django integrations; the Alembic ones carry the `alembic` mark (`pytest -m alembic`), which CI also runs on the oldest Alembic the extra allows; the Django ones configure Django once per session with `settings.configure()` (no pytest-django) and point its default database at a database of their own |
@@ -131,7 +132,7 @@ suite. Raise `fail_under` when coverage rises; never lower it to pass.
   list, `TableDeclaration.steps` of `DeclaredStep`, kept once on the driver as
   `QueryDriver.steps` (`added_columns` and `added_indexes` are read from it),
   so a later release adds one item to it. Each component defines its step once
-  (`result_backend.RESULTS_STEPS`, `broker.claim_step`), and one function in
+  (`result_backend.results_steps`, `broker.claim_step`), and one function in
   `core/sql/catalog/` (`declared_step_statements`) builds each step's
   statements for both `run_migrations=True` and `migrations.py`, which cannot
   then differ. Changing a column is a schema change for existing deployments;

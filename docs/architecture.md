@@ -181,8 +181,8 @@ builders: as columns and indexes (`TableSchema`), and as the ordered
 statements `on_startup` runs (`MigrationStep`: step 1 is `CREATE TABLE` and
 its indexes; step 2 and later come from the declaration's ordered list of
 `DeclaredStep`: on the broker's table the added columns and their index, on the
-result backend's the `progress` column and the relaxed `result`, and none on
-the scheduler's). One catalog function, `declared_step_statements`, builds each
+result backend's two steps (the `progress` column and the relaxed `result`,
+then the `updated_at` column and its index), and none on the scheduler's). One catalog function, `declared_step_statements`, builds each
 step's statements for both. `taskiq postgresql
 generate` (`cli.py`) renders the steps as a script for another migration tool,
 with the same advisory lock and, by default, a `SET LOCAL lock_timeout` first,
@@ -282,7 +282,7 @@ fails while a step is missing because `TaskiqStepOp` is an upgrade operation.
 `contrib/django/` is a Django app (label `taskiq_postgresql`) with
 migrations and no models. Migration `0001` holds `RunTaskiqStep(1)` and each
 later one a `RunTaskiqStep(N, kind=...)` (`operations.py`): `0002` the broker's
-step 2 and `0003` the result backend's. When `migrate` applies one, the
+step 2, `0003` the result backend's step 2 and `0004` its step 3. When `migrate` applies one, the
 operation reads
 `TASKIQ_POSTGRESQL_TARGETS` (`conf.py`: `module:object` paths and dicts given
 to `table_schema`, all resolved by `collect_schemas`, which describes each
@@ -313,12 +313,15 @@ Django itself, so `generate --format django` works without the extra.
 | Table | Columns | Indexes |
 |---|---|---|
 | `taskiq_messages` | `id SERIAL` (PK), `task_id` (type from `field_for_task_id`), `task_name VARCHAR`, `message BYTEA`, `labels JSONB`, `created_at`; added: `channel VARCHAR`, `not_before TIMESTAMP WITH TIME ZONE` | hash on `id`; added: btree `taskiq_messages_not_before_idx` on `(channel, not_before, id)` |
-| `taskiq_results` | `task_id` (PK, type from `field_for_task_id`), `result BYTEA` (nullable), `created_at`; added: `progress BYTEA` (nullable) | hash on `task_id` |
+| `taskiq_results` | `task_id` (PK, type from `field_for_task_id`), `result BYTEA` (nullable), `created_at`; added: `progress BYTEA` (nullable), `updated_at TIMESTAMP WITH TIME ZONE` | hash on `task_id`; added: btree `taskiq_results_updated_at_idx` on `(updated_at)` |
 | `taskiq_schedulers` | `id UUID` (PK), `task_name VARCHAR(100)`, `schedule JSONB`, `updated_at`, `created_at` | hash on `id` and on `task_name` |
 
 All columns but the broker's `channel` and the result backend's `result` and
 `progress` are `NOT NULL`; `created_at`, `updated_at` and `not_before` default
-to `NOW()`. A row stored by 0.4.x has no `channel`. A row of the results table
+to `NOW()`. The results table's `updated_at` is renewed by every upsert (the
+`SET` of both lists it), so it is the time of the last write; `result_ttl`
+and `cleanup()` delete by it, and the btree index on it serves the cleanup. A
+row that existed before step 3 got the time the step ran. A row stored by 0.4.x has no `channel`. A row of the results table
 holds a result, a progress report or both, each written by its own upsert; only
 a row with `result IS NOT NULL` is a ready result. `progress` is UTF-8 JSON
 (`TaskProgress.model_dump_json()`), whatever the backend's `serializer` is, and
@@ -331,10 +334,11 @@ a row with `result IS NOT NULL` is a ready result. `progress` is UTF-8 JSON
 | `PostgresqlBroker.kick` | `InsertQuery` | `INSERT ... (..., channel, not_before) VALUES ($1, ..., $5, NOW() + make_interval(secs => $6::double precision)) RETURNING id`, then `NOTIFY` when the message is due at once |
 | `PostgresqlBroker.listen`, sweep | `ClaimDueQuery`, run by `fetch_row` | `DELETE FROM ... WHERE id = (SELECT id ... WHERE channel = $1 AND not_before <= NOW() ORDER BY not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING message` |
 | `PostgresqlBroker.listen`, notified id | `ClaimByIdQuery`, run by `fetch_row` | `DELETE FROM ... WHERE id = $2 AND not_before <= NOW() AND (channel = $1 OR channel IS NULL) RETURNING message` |
-| `PostgresqlResultBackend.set_result` | `InsertOrUpdateQuery` | `INSERT ... ON CONFLICT (task_id) DO UPDATE SET result = EXCLUDED.result` |
+| `PostgresqlResultBackend.set_result` | `InsertOrUpdateQuery` | `INSERT ... ON CONFLICT (task_id) DO UPDATE SET result = EXCLUDED.result, updated_at = EXCLUDED.updated_at` |
 | `is_result_ready` | `ExistsQuery` | `SELECT 1 FROM ... WHERE task_id = $1 AND result IS NOT NULL` |
 | `get_result` | `SelectQuery`, then `DeleteQuery` unless `keep_results` | `SELECT result ... WHERE task_id = $1 AND result IS NOT NULL`; a row without a result raises `ResultIsMissingError` before any `DELETE` |
-| `set_progress` (nothing when `store_progress` is `False`) | `InsertOrUpdateQuery` | `INSERT (task_id, progress) ... ON CONFLICT (task_id) DO UPDATE SET progress = EXCLUDED.progress` |
+| `set_progress` (nothing when `store_progress` is `False`) | `InsertOrUpdateQuery` | `INSERT (task_id, progress) ... ON CONFLICT (task_id) DO UPDATE SET progress = EXCLUDED.progress, updated_at = EXCLUDED.updated_at` |
+| `PostgresqlResultBackend.cleanup`, and the timer `startup()` starts with `result_ttl` | `CleanupQuery`, run by `fetch_row`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time cleans a table |
 | `get_progress` | `SelectQuery` | `SELECT progress ... WHERE task_id = $1`; `None` without a row or with a `NULL` |
 | `delete_by_date` | `DeleteByDateQuery` | `DELETE ... WHERE created_at >= $1 AND ($2::... IS NULL OR created_at <= $2)`, so a `NULL` `to_date` means no upper bound |
 | `PostgresqlSchedulerSource.get_schedules` | `SelectQuery` | `SELECT id, schedule FROM ...` |
