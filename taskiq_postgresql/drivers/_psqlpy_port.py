@@ -28,7 +28,12 @@ from psqlpy import Listener as PsqlpyListener
 from psqlpy.exceptions import ConnectionPoolBuildError
 from psqlpy.extra_types import JSONB
 
-from taskiq_postgresql.core.port.errors import first_listen_timeout
+from taskiq_postgresql.core.port.errors import (
+    LISTEN_CLOSED,
+    LISTEN_NOT_OPEN,
+    first_listen_timeout,
+    guarded,
+)
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
@@ -40,8 +45,6 @@ from taskiq_postgresql.utils.dsn import Dsn
 
 logger = logging.getLogger(__name__)
 
-LISTENER_NOT_OPEN = "the LISTEN connection is not open"
-LISTENER_CLOSED = "the LISTEN connection was closed"
 NO_NESTING = "psqlpy cannot nest a transaction inside another"
 
 
@@ -230,7 +233,7 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
         except DatabaseConnectionError:
             raise
         except Exception as error:
-            failure = self.failure(error)
+            failure = self.redacted(error)
         # Raised outside the except block: see PsycopgHandle.connection.
         if failure is not None:
             raise failure from None
@@ -257,24 +260,13 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
                 connection string nor its password, and the error has no
                 cause.
         """
-        result = self._try_pool()
-        if isinstance(result, DatabaseConnectionError):
-            raise result
-        return result
-
-    def _try_pool(self) -> Union[ConnectionPool, DatabaseConnectionError]:
         if self._dsn is None:
-            return DatabaseConnectionError(NOT_OPEN)
-        # The redacted error is returned and raised by the caller, outside the
-        # except block, so it carries no context.
-        try:
-            return ConnectionPool(self._dsn, **self._listen_options)
-        except Exception as error:
-            return self.failure(error)
+            raise DatabaseConnectionError(NOT_OPEN)
+        return await guarded(self._build_listener_pool(), self.redacted)
 
-    def failure(self, error: Exception) -> DatabaseConnectionError:
-        """Return ``error`` as a connection error without the string or password."""
-        return self._redacted(error)
+    async def _build_listener_pool(self) -> ConnectionPool:
+        # A coroutine only so that ``guarded`` can await it.
+        return ConnectionPool(self._dsn, **self._listen_options)
 
 
 class _Lease:
@@ -297,22 +289,13 @@ class _Lease:
         self._borrowed = pool.acquire()
 
     async def __aenter__(self) -> PsqlpyConnection:
-        result = await self._acquire()
-        if isinstance(result, DatabaseConnectionError):
-            raise result
-        return result
-
-    async def _acquire(self) -> Union[PsqlpyConnection, DatabaseConnectionError]:
-        # Returned and raised outside this except block: see
-        # PsqlpyHandle._try_pool.
-        try:
-            return await wait_for(self._borrowed.__aenter__(), self._timeout)
-        except AsyncTimeoutError:
-            # The wait for a free connection ran out: not a failure of the
-            # server, so it is not turned into an error of the port.
-            raise
-        except Exception as error:
-            return self._handle.failure(error)
+        # The wait for a free connection that ran out is not a failure of the
+        # server, so it is not turned into an error of the port.
+        return await guarded(
+            wait_for(self._borrowed.__aenter__(), self._timeout),
+            self._handle.redacted,
+            passthrough=(AsyncTimeoutError,),
+        )
 
     async def __aexit__(
         self,
@@ -354,10 +337,10 @@ class PsqlpyPortConnection:
             DatabaseConnectionError: if psqlpy failed; the text holds neither
                 the connection string nor its password.
         """
-        outcome = await self._run(statement.text, params, fetch=True)
-        if isinstance(outcome, DatabaseConnectionError):
-            raise outcome
-        return outcome
+        return await guarded(
+            self._fetch(statement.text, params),
+            self._handle.redacted,
+        )
 
     async def execute(self, statement: Statement, params: Sequence[object]) -> None:
         """
@@ -366,9 +349,10 @@ class PsqlpyPortConnection:
         Raises:
             DatabaseConnectionError: as ``fetch``.
         """
-        outcome = await self._run(statement.text, params, fetch=False)
-        if isinstance(outcome, DatabaseConnectionError):
-            raise outcome
+        await guarded(
+            self._native.execute(statement.text, list(params)),
+            self._handle.redacted,
+        )
 
     async def run_script(self, script: Script) -> None:
         """
@@ -377,35 +361,15 @@ class PsqlpyPortConnection:
         Raises:
             DatabaseConnectionError: as ``fetch``.
         """
-        outcome = await self._run_script(script.text)
-        if outcome is not None:
-            raise outcome
+        # execute() prepares its query, which takes one statement only.
+        await guarded(
+            self._native.execute_batch(script.text),
+            self._handle.redacted,
+        )
 
-    async def _run(
-        self,
-        text: str,
-        params: Sequence[object],
-        *,
-        fetch: bool,
-    ) -> Union[list[Row], DatabaseConnectionError]:
-        # The redacted error is returned and raised by the caller: see
-        # PsqlpyHandle._try_pool.
-        try:
-            if fetch:
-                result = await self._native.fetch(text, list(params))
-                return result.result()
-            await self._native.execute(text, list(params))
-        except Exception as error:
-            return self._handle.failure(error)
-        return []
-
-    async def _run_script(self, text: str) -> Optional[DatabaseConnectionError]:
-        try:
-            # execute() prepares its query, which takes one statement only.
-            await self._native.execute_batch(text)
-        except Exception as error:
-            return self._handle.failure(error)
-        return None
+    async def _fetch(self, text: str, params: Sequence[object]) -> list[Row]:
+        result = await self._native.fetch(text, list(params))
+        return result.result()
 
     def transaction(self) -> AbstractAsyncContextManager[Connection]:
         """
@@ -439,19 +403,8 @@ class _Transaction:
         self._open: Optional[Transaction] = None
 
     async def __aenter__(self) -> Connection:
-        failure = await self._begin()
-        if failure is not None:
-            raise failure
-        if self._open is None:
-            raise DatabaseConnectionError(NOT_OPEN)
+        self._open = await guarded(self._native.__aenter__(), self._handle.redacted)
         return PsqlpyPortConnection(self._open, self._handle)
-
-    async def _begin(self) -> Optional[DatabaseConnectionError]:
-        try:
-            self._open = await self._native.__aenter__()
-        except Exception as error:
-            return self._handle.failure(error)
-        return None
 
     async def __aexit__(
         self,
@@ -464,16 +417,7 @@ class _Transaction:
             # it is.
             await self._native.__aexit__(exc_type, exc_value, traceback)
             return None
-        failure = await self._commit()
-        if failure is not None:
-            raise failure
-        return None
-
-    async def _commit(self) -> Optional[DatabaseConnectionError]:
-        try:
-            await self._native.__aexit__(None, None, None)
-        except Exception as error:
-            return self._handle.failure(error)
+        await guarded(self._native.__aexit__(None, None, None), self._handle.redacted)
         return None
 
 
@@ -532,57 +476,55 @@ class PsqlpyPortListener:
             return
         pool = await self._handle.connect_listener()
         try:
-            outcome = await self._listen(pool)
+            native = await self._listen(pool)
         except BaseException:
-            # A cancelled start: nothing else holds the pool yet.
+            # A failed or cancelled start: nothing else holds the pool yet.
             pool.close()
             raise
-        if isinstance(outcome, DatabaseConnectionError):
-            pool.close()
-            raise outcome
         # A new queue, so nothing from a previous connection is read again.
         self._queue = AsyncQueue()
         self._lost = False
         self._pool = pool
-        self._native = outcome
-        self._reader = create_task(self._read(outcome, self._queue))
+        self._native = native
+        self._reader = create_task(self._read(native, self._queue))
 
-    async def _listen(
-        self,
-        pool: ConnectionPool,
-    ) -> Union[PsqlpyListener, DatabaseConnectionError]:
-        native: Optional[PsqlpyListener] = None
+    async def _listen(self, pool: ConnectionPool) -> PsqlpyListener:
         running: Optional[PsqlpyListener] = None
-        failure: Optional[DatabaseConnectionError] = None
         try:
-            native = pool.listener()
-            await native.add_callback(self._channel, _ignore_notify)
-            await native.startup()
-            running = native
-            # psqlpy (0.13.1 at least) sends its own LISTEN only once
-            # iterating starts, so a NOTIFY before that would be lost: listen
-            # before returning (psqlpy-python/psqlpy#179).
-            await wait_for(
-                native.connection.execute(self._probe),
-                self._handle.listen_probe_timeout,
-            )
-        except AsyncTimeoutError:
-            # The wait of the probe is the only one with a deadline of ours.
-            failure = first_listen_timeout(
-                cast("float", self._handle.listen_probe_timeout),
-            )
-        except Exception as error:
-            # Whatever else failed is turned into an error that holds neither
-            # the string nor the password, which psqlpy can quote.
-            failure = self._handle.failure(error)
+            running = await guarded(self._startup(pool), self._handle.redacted)
+            await self._first_listen(running)
         except BaseException:
-            # A cancelled start: nothing else holds the listener yet.
+            # Failed or cancelled, once the listener runs: closing its pool
+            # does not shut it down.
             await self._shut_down(running)
             raise
+        return running
+
+    async def _startup(self, pool: ConnectionPool) -> PsqlpyListener:
+        native = pool.listener()
+        await native.add_callback(self._channel, _ignore_notify)
+        await native.startup()
+        return native
+
+    async def _first_listen(self, native: PsqlpyListener) -> None:
+        timeout = self._handle.listen_probe_timeout
+        failure: Optional[DatabaseConnectionError] = None
+        try:
+            # psqlpy (0.13.1 at least) sends its own LISTEN only once
+            # iterating starts, so a NOTIFY before that would be lost: listen
+            # before returning (psqlpy-python/psqlpy#179). The wait of the
+            # probe is the only one with a deadline of ours.
+            await guarded(
+                wait_for(native.connection.execute(self._probe), timeout),
+                self._handle.redacted,
+                passthrough=(AsyncTimeoutError,),
+            )
+        except AsyncTimeoutError:
+            # Raised below, outside the except block, so that the error has no
+            # context.
+            failure = first_listen_timeout(cast("float", timeout))
         if failure is not None:
-            await self._shut_down(running)
-            return failure
-        return native  # ty: ignore[invalid-return-type]  # set whenever failure is None
+            raise failure
 
     async def _shut_down(self, native: Optional[PsqlpyListener]) -> None:
         """
@@ -613,9 +555,9 @@ class PsqlpyPortListener:
                 queue.put_nowait(message.payload)
         except Exception as error:
             # Queued, not raised: ``receive`` raises it, with no context.
-            queue.put_nowait(self._handle.failure(error))
+            queue.put_nowait(self._handle.redacted(error))
         else:
-            queue.put_nowait(DatabaseConnectionError(LISTENER_CLOSED))
+            queue.put_nowait(DatabaseConnectionError(LISTEN_CLOSED))
 
     async def stop(self, *, timeout: Optional[float]) -> None:
         """
@@ -630,7 +572,7 @@ class PsqlpyPortListener:
         self._pool = self._native = self._reader = None
         # Ends a running receive() of this connection at once, the way a closed
         # connection ends it on the other adapters.
-        self._queue.put_nowait(DatabaseConnectionError(LISTENER_CLOSED))
+        self._queue.put_nowait(DatabaseConnectionError(LISTEN_CLOSED))
         try:
             await wait_for(self._wind_down(native, reader), timeout)
         except Exception as error:
@@ -665,32 +607,23 @@ class PsqlpyPortListener:
                 closed, and ``stop`` is still safe.
         """
         native = self._open_listener()
-        outcome = await self._ask(native, timeout)
-        if outcome is not None:
+        try:
+            await guarded(
+                wait_for(native.connection.execute(self._probe), timeout),
+                self._handle.redacted,
+                passthrough=(AsyncTimeoutError,),
+            )
+        except Exception:
             # Nothing waits on the connection any more: psqlpy cannot drop it
             # alone, so the pool that holds it goes.
             if self._pool is not None:
                 with suppress(Exception):
                     self._pool.close()
-            raise outcome
-
-    async def _ask(
-        self,
-        native: PsqlpyListener,
-        timeout: Optional[float],
-    ) -> Union[DatabaseConnectionError, AsyncTimeoutError, None]:
-        # Returned and raised by the caller: see PsqlpyHandle._try_pool.
-        try:
-            await wait_for(native.connection.execute(self._probe), timeout)
-        except AsyncTimeoutError as error:
-            return error
-        except Exception as error:
-            return self._handle.failure(error)
-        return None
+            raise
 
     def _open_listener(self) -> PsqlpyListener:
         if self._native is None:
-            raise DatabaseConnectionError(LISTENER_NOT_OPEN)
+            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
         return self._native
 
     async def receive(self, *, idle: float) -> AsyncIterator[Optional[str]]:
@@ -705,7 +638,7 @@ class PsqlpyPortListener:
         queue = self._queue
         while True:
             if self._lost:
-                raise DatabaseConnectionError(LISTENER_CLOSED)
+                raise DatabaseConnectionError(LISTEN_CLOSED)
             item: Union[str, DatabaseConnectionError, None] = None
             with suppress(AsyncTimeoutError):
                 item = await wait_for(queue.get(), idle)

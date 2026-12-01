@@ -191,10 +191,16 @@ class HandleBase(ABC, Generic[P, N]):
         except Exception as error:
             if self._passes_through(error):
                 raise
-            return None, self._redacted(error)
+            return None, self.redacted(error)
 
-    def _redacted(self, error: Exception) -> DatabaseConnectionError:
-        # The string is read here, in a frame that returns, not in a caller's.
+    def redacted(self, error: Exception) -> DatabaseConnectionError:
+        """
+        Return ``error`` as a connection error without the string or password.
+
+        The string is read here, in a frame that returns, so the caller keeps
+        it in no local. The result has no cause; ``guarded`` and ``redacting``
+        raise it where it carries no context either.
+        """
         return connection_error(error, self._dsn or "")
 
     @asynccontextmanager

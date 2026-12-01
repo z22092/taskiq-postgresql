@@ -11,7 +11,7 @@ from the one callable the facade passes, when the handle opens.
 
 import asyncio
 from collections.abc import Callable
-from typing import Any, Final, Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from taskiq_postgresql.core.port.errors import connection_error
 from taskiq_postgresql.core.port.handle import DriverBase, HandleBase
@@ -19,8 +19,6 @@ from taskiq_postgresql.core.port.protocol import Driver, Listener
 from taskiq_postgresql.core.sql import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
-
-LISTEN_NOT_OPEN: Final = "the LISTEN connection is not open"
 
 
 class _PortAdapter(Driver, Protocol):
@@ -76,7 +74,7 @@ class HandleHold:
         handle = self._handle
         if handle is None:
             return connection_error(error, "")
-        return handle._redacted(error)  # noqa: SLF001  # the hold and its handle are one unit
+        return handle.redacted(error)
 
     async def enter(
         self,

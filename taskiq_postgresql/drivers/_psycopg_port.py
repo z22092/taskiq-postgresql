@@ -20,7 +20,7 @@ from asyncio import wait_for
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from types import TracebackType
-from typing import Any, Optional, Union, cast
+from typing import Any, Optional, cast
 from weakref import WeakSet
 
 from psycopg import AsyncConnection, AsyncRawCursor
@@ -31,7 +31,11 @@ from psycopg_pool import AsyncConnectionPool
 from typing_extensions import LiteralString
 
 from taskiq_postgresql.core.port.deadlines import bounded
-from taskiq_postgresql.core.port.errors import first_listen_timeout, guarded
+from taskiq_postgresql.core.port.errors import (
+    LISTEN_NOT_OPEN,
+    first_listen_timeout,
+    guarded,
+)
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
@@ -42,9 +46,6 @@ from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn, is_ambiguous_uri
 
 logger = logging.getLogger(__name__)
-
-LISTENER_NOT_OPEN = "the LISTEN connection is not open"
-LISTENER_CLOSED = "the LISTEN connection was closed"
 
 
 def sql(query: str) -> LiteralString:
@@ -247,7 +248,7 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
         except (AsyncTimeoutError, DatabaseConnectionError):
             raise
         except Exception as error:
-            failure = self.failure(error)
+            failure = self.redacted(error)
         # Raised outside the except block. An error thrown into a generator
         # context manager is its context wherever it is raised, so the
         # converted error also drops it from its display.
@@ -300,32 +301,17 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
                 failed to connect; the text holds neither the connection
                 string nor its password, and the error has no cause.
         """
-        result = await self._try_connect()
-        if isinstance(result, DatabaseConnectionError):
-            raise result
-        return result
-
-    async def _try_connect(
-        self,
-    ) -> "Union[AsyncConnection[Any], DatabaseConnectionError]":
         if self._dsn is None:
-            return DatabaseConnectionError(NOT_OPEN)
-        # The redacted error is returned and raised by the caller, outside the
-        # except block, so it carries neither the driver's error nor the
-        # frames of its connect as context.
-        try:
-            return await AsyncConnection.connect(
+            raise DatabaseConnectionError(NOT_OPEN)
+        return await guarded(
+            AsyncConnection.connect(
                 self._dsn,
                 **self._listen_options,
                 autocommit=True,
                 cursor_factory=AsyncRawCursor,
-            )
-        except Exception as error:
-            return self.failure(error)
-
-    def failure(self, error: Exception) -> DatabaseConnectionError:
-        """Return ``error`` as a connection error without the string or password."""
-        return self._redacted(error)
+            ),
+            self.redacted,
+        )
 
 
 class _Lease:
@@ -350,21 +336,15 @@ class _Lease:
         self._native: Optional[AsyncConnection[Any]] = None
 
     async def __aenter__(self) -> "AsyncConnection[Any]":
-        result = await self._acquire()
-        if isinstance(result, DatabaseConnectionError):
-            raise result
-        self._native = result
-        return result
+        native = await guarded(self._enter(), self._handle.redacted)
+        self._native = native
+        return native
 
-    async def _acquire(self) -> "Union[AsyncConnection[Any], DatabaseConnectionError]":
-        # Returned and raised outside this except block: see _try_connect.
-        try:
-            # A no-op once open. It does not wait for a connection, so a server
-            # that is down shows up as a timeout in the borrow below.
-            await self._pool.open()
-            return await self._borrowed.__aenter__()
-        except Exception as error:
-            return self._handle.failure(error)
+    async def _enter(self) -> "AsyncConnection[Any]":
+        # A no-op once open. It does not wait for a connection, so a server
+        # that is down shows up as a timeout in the borrow below.
+        await self._pool.open()
+        return await self._borrowed.__aenter__()
 
     async def __aexit__(
         self,
@@ -408,10 +388,10 @@ class PsycopgPortConnection:
             DatabaseConnectionError: if psycopg failed; the text holds neither
                 the connection string nor its password.
         """
-        outcome = await self._run(statement.text, params, fetch=True)
-        if isinstance(outcome, DatabaseConnectionError):
-            raise outcome
-        return outcome
+        return await guarded(
+            self._run(statement.text, params, fetch=True),
+            self._handle.redacted,
+        )
 
     async def execute(self, statement: Statement, params: Sequence[object]) -> None:
         """
@@ -420,9 +400,10 @@ class PsycopgPortConnection:
         Raises:
             DatabaseConnectionError: as ``fetch``.
         """
-        outcome = await self._run(statement.text, params, fetch=False)
-        if isinstance(outcome, DatabaseConnectionError):
-            raise outcome
+        await guarded(
+            self._run(statement.text, params, fetch=False),
+            self._handle.redacted,
+        )
 
     async def run_script(self, script: Script) -> None:
         """
@@ -432,9 +413,7 @@ class PsycopgPortConnection:
             DatabaseConnectionError: as ``fetch``.
         """
         # No parameters at all, so psycopg sends the script as one query.
-        outcome = await self._run(script.text, (), fetch=False)
-        if isinstance(outcome, DatabaseConnectionError):
-            raise outcome
+        await guarded(self._run(script.text, (), fetch=False), self._handle.redacted)
 
     async def _run(
         self,
@@ -442,22 +421,17 @@ class PsycopgPortConnection:
         params: Sequence[object],
         *,
         fetch: bool,
-    ) -> Union[list[Row], DatabaseConnectionError]:
-        # The redacted error is returned and raised by the caller: see
-        # PsycopgHandle._try_connect.
-        try:
-            rows: list[Row] = []
-            async with self._native.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(sql(text), params=params or None)
-                # A statement without a result set, such as one with no RETURNING.
-                if fetch and cursor.rownumber is not None:
-                    rows = await cursor.fetchall()
-            # Here, within the caller's bound: the pool would commit on its way
-            # out too, but without a limit on the wait for the server's answer.
-            if self._depth == 0:
-                await self._native.commit()
-        except Exception as error:
-            return self._handle.failure(error)
+    ) -> list[Row]:
+        rows: list[Row] = []
+        async with self._native.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(sql(text), params=params or None)
+            # A statement without a result set, such as one with no RETURNING.
+            if fetch and cursor.rownumber is not None:
+                rows = await cursor.fetchall()
+        # Here, within the caller's bound: the pool would commit on its way
+        # out too, but without a limit on the wait for the server's answer.
+        if self._depth == 0:
+            await self._native.commit()
         return rows
 
     def transaction(self) -> AbstractAsyncContextManager[Connection]:
@@ -484,18 +458,9 @@ class _Transaction:
         self._native = connection._native.transaction()  # noqa: SLF001
 
     async def __aenter__(self) -> Connection:
-        failure = await self._begin()
-        if failure is not None:
-            raise failure
+        await guarded(self._native.__aenter__(), self._connection._handle.redacted)  # noqa: SLF001
         self._connection._depth += 1  # noqa: SLF001
         return self._connection
-
-    async def _begin(self) -> Optional[DatabaseConnectionError]:
-        try:
-            await self._native.__aenter__()
-        except Exception as error:
-            return self._connection._handle.failure(error)  # noqa: SLF001
-        return None
 
     async def __aexit__(
         self,
@@ -508,16 +473,10 @@ class _Transaction:
             # The caller's error rolls the transaction back and propagates as
             # it is.
             return await self._native.__aexit__(exc_type, exc_value, traceback)
-        failure = await self._commit()
-        if failure is not None:
-            raise failure
-        return None
-
-    async def _commit(self) -> Optional[DatabaseConnectionError]:
-        try:
-            await self._native.__aexit__(None, None, None)
-        except Exception as error:
-            return self._connection._handle.failure(error)  # noqa: SLF001
+        await guarded(
+            self._native.__aexit__(None, None, None),
+            self._connection._handle.redacted,  # noqa: SLF001
+        )
         return None
 
 
@@ -590,7 +549,7 @@ class PsycopgPortListener:
     async def _listen(self, connection: "AsyncConnection[Any]") -> None:
         # Raised, not returned: an aborted probe fails, and ``bounded`` takes
         # a value that comes in while it aborts for an answer.
-        await guarded(connection.execute(self._probe), self._handle.failure)
+        await guarded(connection.execute(self._probe), self._handle.redacted)
 
     async def stop(self, *, timeout: Optional[float]) -> None:
         """
@@ -635,7 +594,7 @@ class PsycopgPortListener:
 
     def _open_connection(self) -> "AsyncConnection[Any]":
         if self._connection is None:
-            raise DatabaseConnectionError(LISTENER_NOT_OPEN)
+            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
         return self._connection
 
     async def receive(self, *, idle: float) -> AsyncIterator[Optional[str]]:
@@ -652,27 +611,24 @@ class PsycopgPortListener:
         """
         connection = self._open_connection()
         while True:
-            batch = await self._wait(connection, idle)
-            if isinstance(batch, DatabaseConnectionError):
-                raise batch
+            batch = await guarded(
+                self._wait(connection, idle),
+                self._handle.redacted,
+            )
             if not batch:
                 yield None
             for payload in batch:
                 yield payload
 
+    @staticmethod
     async def _wait(
-        self,
         connection: "AsyncConnection[Any]",
         idle: float,
-    ) -> Union[list[str], DatabaseConnectionError]:
+    ) -> list[str]:
         # One payload ends the round, so that it is delivered at once and not
         # when ``idle`` seconds have passed; more that came in the same packet
-        # come with it. Returned and raised by the caller: see
-        # PsycopgHandle._try_connect.
-        try:
-            return [
-                notify.payload
-                async for notify in connection.notifies(timeout=idle, stop_after=1)
-            ]
-        except Exception as error:
-            return self._handle.failure(error)
+        # come with it.
+        return [
+            notify.payload
+            async for notify in connection.notifies(timeout=idle, stop_after=1)
+        ]

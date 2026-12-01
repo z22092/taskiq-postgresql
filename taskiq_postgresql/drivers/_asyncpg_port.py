@@ -17,12 +17,17 @@ from asyncio import TimeoutError as AsyncTimeoutError
 from asyncio import wait_for
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 from asyncpg import Connection as AsyncpgConnection
 from asyncpg import Pool
 
 from taskiq_postgresql.core.port.deadlines import bounded
+from taskiq_postgresql.core.port.errors import (
+    LISTEN_CLOSED,
+    LISTEN_NOT_OPEN,
+    guarded,
+)
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
@@ -34,9 +39,6 @@ from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
 
 logger = logging.getLogger(__name__)
-
-LISTENER_NOT_OPEN = "the LISTEN connection is not open"
-LISTENER_CLOSED = "the LISTEN connection was closed"
 
 
 class AsyncpgPortDriver(DriverBase):
@@ -147,25 +149,12 @@ class AsyncpgHandle(HandleBase[Pool, AsyncpgConnection]):
                 failed to connect; the text holds neither the connection
                 string nor its password, and the error has no cause.
         """
-        result = await self._try_connect()
-        if isinstance(result, DatabaseConnectionError):
-            raise result
-        return result
-
-    async def _try_connect(self) -> Union[AsyncpgConnection, DatabaseConnectionError]:
         if self._dsn is None:
-            return DatabaseConnectionError(NOT_OPEN)
-        # The redacted error is returned and raised by the caller, outside the
-        # except block, so it carries neither the driver's error nor the
-        # frames of its connect as context.
-        try:
-            return await _asyncpg.connect(self._dsn, **self._listen_options)
-        except Exception as error:
-            return self.failure(error)
-
-    def failure(self, error: Exception) -> DatabaseConnectionError:
-        """Return ``error`` as a connection error without the string or password."""
-        return self._redacted(error)
+            raise DatabaseConnectionError(NOT_OPEN)
+        return await guarded(
+            _asyncpg.connect(self._dsn, **self._listen_options),
+            self.redacted,
+        )
 
 
 class AsyncpgPortConnection:
@@ -254,26 +243,20 @@ class AsyncpgPortListener:
             return
         connection = await self._handle.connect_listener()
         try:
-            failure = await self._listen(connection)
+            await self._listen(connection)
         except BaseException:
-            # A cancelled start: nothing else holds the connection yet.
+            # A failed or cancelled start: nothing else holds the connection
+            # yet.
             self._give_up(connection)
             raise
-        if failure is not None:
-            self._give_up(connection)
-            raise failure
         self._connection = connection
 
-    async def _listen(
-        self,
-        connection: AsyncpgConnection,
-    ) -> Optional[DatabaseConnectionError]:
-        try:
-            await connection.add_listener(self._channel, self._notified)
-            connection.add_termination_listener(self._terminated)
-        except Exception as error:
-            return self._handle.failure(error)
-        return None
+    async def _listen(self, connection: AsyncpgConnection) -> None:
+        await guarded(self._subscribe(connection), self._handle.redacted)
+
+    async def _subscribe(self, connection: AsyncpgConnection) -> None:
+        await connection.add_listener(self._channel, self._notified)
+        connection.add_termination_listener(self._terminated)
 
     def _notified(
         self,
@@ -338,7 +321,7 @@ class AsyncpgPortListener:
 
     def _open_connection(self) -> AsyncpgConnection:
         if self._connection is None:
-            raise DatabaseConnectionError(LISTENER_NOT_OPEN)
+            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
         return self._connection
 
     async def receive(self, *, idle: float) -> AsyncIterator[Optional[str]]:
@@ -360,10 +343,10 @@ class AsyncpgPortListener:
             # Raised here, outside the except block, so that the error has no
             # context.
             if quiet and connection.is_closed():
-                raise DatabaseConnectionError(LISTENER_CLOSED)
+                raise DatabaseConnectionError(LISTEN_CLOSED)
             if quiet:
                 yield None
             elif payload is None:
-                raise DatabaseConnectionError(LISTENER_CLOSED)
+                raise DatabaseConnectionError(LISTEN_CLOSED)
             else:
                 yield payload

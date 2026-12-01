@@ -22,6 +22,7 @@ from psqlpy import Connection, ConnectionPool, Listener, Transaction
 from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
+from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
 from taskiq_postgresql.core.port.facade import port_facade, port_of
 from taskiq_postgresql.core.port.handle import NOT_OPEN, HandleBase
 from taskiq_postgresql.core.port.health import notifications
@@ -33,7 +34,7 @@ from taskiq_postgresql.core.sql.catalog import (
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.startup import Session, start_driver, start_port
 from taskiq_postgresql.drivers import _psqlpy_port
-from taskiq_postgresql.drivers._facade import LISTEN_NOT_OPEN, HandleHold, ListenHold
+from taskiq_postgresql.drivers._facade import HandleHold, ListenHold
 from taskiq_postgresql.drivers._params import column_bind_type
 from taskiq_postgresql.drivers._psqlpy_port import encode_psqlpy_value
 from taskiq_postgresql.exceptions import DatabaseConnectionError

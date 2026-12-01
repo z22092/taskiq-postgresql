@@ -10,6 +10,9 @@ from taskiq_postgresql.exceptions import DatabaseConnectionError
 
 T = TypeVar("T")
 
+LISTEN_NOT_OPEN: Final = "the LISTEN connection is not open"
+LISTEN_CLOSED: Final = "the LISTEN connection was closed"
+
 # libpq's password option: a word of the key=value form, quoted or not, or a
 # parameter of a URL's query.
 PASSWORD_OPTION: Final = re.compile(
