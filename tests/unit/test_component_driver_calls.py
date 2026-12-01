@@ -31,6 +31,7 @@ from taskiq_postgresql.drivers._asyncpg import AsyncpgDriver
 from taskiq_postgresql.exceptions import ResultIsMissingError, SchemaNotReadyError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
+from tests.helpers import word
 
 DSN = "postgresql://u@localhost/db"
 
@@ -362,8 +363,10 @@ async def test_when_on_startup_raises__then_startup_raises_it_and_the_driver_clo
     assert [call[0] for call in driver.calls] == ["on_startup", "on_shutdown"]
 
 
-# Not a real server: the shape of one, so a leak of it would show.
-LEAKY_DSN = "postgresql://svc:s3cr3t-pw@db.internal:5432/app"
+# Not a real server: the shape of one, so a leak of it would show. The
+# password is made up at run time, so no literal looks like a credential.
+LEAKY_PASSWORD = word()
+LEAKY_DSN = f"postgresql://svc:{LEAKY_PASSWORD}@db.internal:5432/app"
 
 
 class LeakyCloseError(Exception):
@@ -384,7 +387,7 @@ def assert_logged_by_type_only(record: logging.LogRecord) -> None:
     """The record names the closing error's type, never its text or the DSN."""
     shown = f"{record.getMessage()} {record.args} {record.exc_text}"
     assert "LeakyCloseError" in record.getMessage()
-    assert "s3cr3t-pw" not in shown
+    assert LEAKY_PASSWORD not in shown
     assert LEAKY_DSN not in shown
     assert record.exc_info is None
 

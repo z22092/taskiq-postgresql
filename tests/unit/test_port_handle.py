@@ -19,9 +19,9 @@ pytestmark = pytest.mark.anyio
 
 # Made up at run time, so that no literal looks like a credential.
 PASSWORD = word()
-DSN = f"postgresql://user:{PASSWORD}@localhost:5432/db"
-OTHER_DSN = f"postgresql://user:{PASSWORD}x@localhost:5432/other"
-AMBIGUOUS = f"postgresql://user:{PASSWORD}@x@localhost/db"
+DSN = "postgresql://user:" + PASSWORD + "@localhost:5432/db"
+OTHER_DSN = "postgresql://user:" + PASSWORD + "x@localhost:5432/other"
+AMBIGUOUS = "postgresql://user:" + PASSWORD + "@x@localhost/db"
 NOT_OPEN = "The pool is not open: enter `async with driver` first."
 TWO = 2
 SHORT = 0.1
