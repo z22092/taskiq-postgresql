@@ -307,6 +307,16 @@ class PortQueryFacade(QueryDriver, Generic[PoolT]):
         return None
 
     @property
+    def port_encodes_before_lend(self) -> bool:
+        """
+        Whether this driver's own ``select`` shapes its values before the lend.
+
+        ``False``: it shapes them inside the lend, where the lend converts the
+        error. A facade whose ``select`` does it ahead overrides this.
+        """
+        return False
+
+    @property
     def pool(self) -> Optional[PoolT]:
         """The native pool, or ``None`` while the driver holds none."""
         return self._hold.current_pool()

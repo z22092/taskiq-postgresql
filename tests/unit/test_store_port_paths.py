@@ -380,12 +380,12 @@ async def test_a_schedule_row__keeps_the_stored_value_the_codec_would_decode() -
     assert type(row["schedule"]) is str
 
 
-async def test_the_schedule_rows__are_read_native_and_encoded_before_the_lend(
+async def test_the_schedule_rows__are_a_select_read_native(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: dict[str, Any] = {}
 
-    async def fetch_rows(
+    async def select_rows(
         facade: Any,
         statement: Any,
         values: Any,
@@ -394,12 +394,14 @@ async def test_the_schedule_rows__are_read_native_and_encoded_before_the_lend(
         seen.update(options)
         return [{"id": TASK, "schedule": SCHEDULE}]
 
-    monkeypatch.setattr(schedules, "fetch_rows", fetch_rows)
+    # Where the values are encoded is the facade's to declare, so the call
+    # carries no flag for it: only the decoding is asked for.
+    monkeypatch.setattr(schedules, "select_rows", select_rows)
     store = store_over([FakeFacade("scheduler_source")])
 
     await store.rows()
 
-    assert seen == {"encode_before_lend": True, "decode": False}
+    assert seen == {"decode": False}
 
 
 # Off the exact facade: the driver's own methods, as before.

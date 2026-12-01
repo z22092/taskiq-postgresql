@@ -42,6 +42,16 @@ class PortFacade(Protocol):
         """Seconds the lend of a connection may wait; ``None`` for no deadline."""
         ...
 
+    @property
+    def port_encodes_before_lend(self) -> bool:
+        """
+        Whether the driver's own ``select`` shapes its values before the lend.
+
+        When it does, the port path encodes a read's values before it lends a
+        connection too, so an error they raise is not the one the lend gives.
+        """
+        ...
+
     async def port_handle(self) -> tuple[HandleBase[Any, Any], Driver]:
         """Open the handle, if it is not open, and return it with its codec."""
         ...

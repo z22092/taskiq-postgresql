@@ -18,6 +18,7 @@ from taskiq_postgresql.core.stores.port_calls import (
     execute_statement,
     fetch_first,
     fetch_rows,
+    select_rows,
 )
 from taskiq_postgresql.core.stores.schema import TableStore
 from taskiq_postgresql.exceptions import ResultIsMissingError
@@ -169,13 +170,7 @@ class ResultStore(TableStore):
         facade = self._facade()
         if facade is not None:
             statements = self._prepared(self._build_statements)
-            found = await fetch_rows(
-                facade,
-                statements.get,
-                [task_id],
-                # As its own ``select`` shapes the key before the lend.
-                encode_before_lend=True,
-            )
+            found = await select_rows(facade, statements.get, [task_id])
             if not found:
                 raise _missing(task_id)
             return found[0]["result"]
@@ -231,13 +226,7 @@ class ResultStore(TableStore):
         facade = self._facade()
         if facade is not None:
             statements = self._prepared(self._build_statements)
-            found = await fetch_rows(
-                facade,
-                statements.get_progress,
-                [task_id],
-                # As its own ``select`` shapes the key before the lend.
-                encode_before_lend=True,
-            )
+            found = await select_rows(facade, statements.get_progress, [task_id])
             return self._progress_of(found)
         columns = self._table
         rows = await self.driver.select(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from taskiq_postgresql.core.sql.catalog import DeleteQuery, InsertQuery, SelectQuery
-from taskiq_postgresql.core.stores.port_calls import execute_statement, fetch_rows
+from taskiq_postgresql.core.stores.port_calls import execute_statement, select_rows
 from taskiq_postgresql.core.stores.schema import TableStore
 
 if TYPE_CHECKING:
@@ -59,12 +59,10 @@ class ScheduleStore(TableStore):
         columns = self._table
         facade = self._facade()
         if facade is not None:
-            found = await fetch_rows(
+            found = await select_rows(
                 facade,
                 self._prepared(self._build_statements).rows,
                 [],
-                # As its own ``select`` shapes its values before the lend.
-                encode_before_lend=True,
                 # The stored schedule as the adapter read it: asyncpg hands
                 # JSONB back as text, and the source reads it from there.
                 decode=False,

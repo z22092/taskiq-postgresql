@@ -238,6 +238,9 @@ class Stand(NamedTuple):
     # asyncpg does. psqlpy's pool has no such wait, and psycopg's has its own
     # (the ``timeout`` option of the pool), which the facade leaves alone.
     bounds_the_wait: bool = True
+    # Whether the driver's own ``select`` shapes its values before it lends a
+    # connection: only psqlpy's does.
+    encodes_before_lend: bool = False
 
 
 def _install_asyncpg(
@@ -351,6 +354,7 @@ STANDS = [
         "PsqlpyPortDriver",
         _install_psqlpy,
         bounds_the_wait=False,
+        encodes_before_lend=True,
     ),
 ]
 
@@ -368,6 +372,7 @@ class Facades:
     ) -> None:
         self.module = module
         self.bounds_the_wait = stand.bounds_the_wait
+        self.encodes_before_lend = stand.encodes_before_lend
         self.pools = pools
         self.connections = connections
         self.port_module = importlib.import_module(stand.port_module)
@@ -661,6 +666,13 @@ async def test_both_paths_ask_the_pool_for_the_same_wait(facades: Facades) -> No
     assert driver.port_lease_timeout == expected
     assert [lent.timeout for lent in facades.pools.made[0].lent] == [expected] * TWICE
     await driver.on_shutdown()
+
+
+@pytest.mark.anyio
+async def test_the_facade_declares_where_its_select_encodes(facades: Facades) -> None:
+    driver = facades.query()
+
+    assert driver.port_encodes_before_lend is facades.encodes_before_lend
 
 
 @pytest.mark.anyio

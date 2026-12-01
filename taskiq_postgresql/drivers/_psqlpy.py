@@ -99,6 +99,11 @@ class PsqlpyDriver(PortQueryFacade[ConnectionPool]):
         # The options as they are now, not as they were when the driver was built.
         return _psqlpy_port.PsqlpyPortDriver(**self.connection_kwargs)
 
+    @property
+    def port_encodes_before_lend(self) -> bool:
+        """Whether ``select`` shapes its values before the lend: here it does."""
+        return True
+
     @asynccontextmanager
     async def connection(self) -> AsyncGenerator[Connection, None]:
         """

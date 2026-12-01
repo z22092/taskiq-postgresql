@@ -81,22 +81,47 @@ async def fetch_rows(
     facade: PortFacade,
     statement: Statement,
     values: Sequence[object],
-    *,
-    encode_before_lend: bool = False,
-    decode: bool = True,
 ) -> list[Row]:
     """
     Run ``statement`` on one lent connection and return every row, with no deadline.
+
+    The values are encoded inside the lend, as the driver's own ``exists``
+    does.
 
     Args:
         facade: The driver, on the port.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
-        encode_before_lend: Encode the values before the connection is lent, so
-            that an error they raise is not the one the lend gives. A read that
-            a driver's own ``select`` encodes ahead of its lend asks for it.
-        decode: Decode each column by its type; ``False`` returns the rows as
-            the adapter read them.
+
+    Returns:
+        The rows, decoded, in the order the statement returned them.
+
+    Raises:
+        ValueError: if ``values`` do not match the binds of ``statement``.
+    """
+    return await _fetch_rows(facade, statement, values, early=False, decode=True)
+
+
+async def select_rows(
+    facade: PortFacade,
+    statement: Statement,
+    values: Sequence[object],
+    *,
+    decode: bool = True,
+) -> list[Row]:
+    """
+    Run a ``SELECT`` on one lent connection and return every row, with no deadline.
+
+    Where the values are encoded is the facade's to say (``port_encodes_before_lend``):
+    it is where its own ``select`` shapes them, ahead of the lend or inside it.
+
+    Args:
+        facade: The driver, on the port.
+        statement: The statement of the catalog.
+        values: The values to bind, in the order of ``statement.params``.
+        decode: Decode each column by its type; ``False`` returns the driver's
+            native value for each, as the driver's own ``select`` does (asyncpg
+            hands JSONB back as text), for a caller that reads it from there.
 
     Returns:
         The rows, in the order the statement returned them.
@@ -104,10 +129,27 @@ async def fetch_rows(
     Raises:
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
+    return await _fetch_rows(
+        facade,
+        statement,
+        values,
+        early=facade.port_encodes_before_lend,
+        decode=decode,
+    )
+
+
+async def _fetch_rows(
+    facade: PortFacade,
+    statement: Statement,
+    values: Sequence[object],
+    *,
+    early: bool,
+    decode: bool,
+) -> list[Row]:
     handle, port = await facade.port_handle()
-    early = binds(port, statement, values) if encode_before_lend else None
+    ahead = binds(port, statement, values) if early else None
     async with handle.connection(timeout=facade.port_lease_timeout) as connection:
-        args = binds(port, statement, values) if early is None else early
+        args = binds(port, statement, values) if ahead is None else ahead
         found = await connection.fetch(statement, args)
         return rows(port, statement, found) if decode else found
 
