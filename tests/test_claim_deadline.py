@@ -10,12 +10,12 @@ claim is where a driver can lose it.
 """
 
 import asyncio
-import importlib
 import logging
 
 import pytest
 
 from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
+from tests.helpers import can_abort
 from tests.silent_proxy import SilentProxy
 from tests.test_listen_recovery import (
     LOGGER,
@@ -35,17 +35,6 @@ GRACE = 1.5
 CEILING = QUERY_TIMEOUT + ABORT_WAIT + GRACE
 # The deadline starts when the query is sent, a hair after the clock starts.
 STARTED_LATE = 0.1
-
-
-def can_abort(driver: str) -> bool:
-    """
-    Whether ``driver`` declares that it can give one connection up.
-
-    Read from the capability the adapter declares, never from the name.
-    """
-    module = importlib.import_module(f"taskiq_postgresql.drivers._{driver}_port")
-    adapter = getattr(module, f"{driver.capitalize()}PortDriver")
-    return bool(adapter.capabilities.abort)
 
 
 async def test_when_a_claim_gets_no_answer__then_it_is_given_up_within_the_deadline_and_the_row_is_claimable_again(  # noqa: E501

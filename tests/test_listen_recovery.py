@@ -12,6 +12,7 @@ import gc
 import logging
 import uuid
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from taskiq_postgresql.abc.driver import ListenDriver
 from taskiq_postgresql.broker import _ReopenWaits
 from tests.helpers import (
     NOTIFY_DELIVERS_WITHIN,
+    can_abort,
     eventually,
     fetch_on_server,
     listen_backends,
@@ -29,6 +31,7 @@ from tests.helpers import (
     with_sslmode_allow,
 )
 from tests.silent_proxy import SilentProxy
+from tests.test_port_conformance import skips_keyed_on_a_driver
 
 pytestmark = pytest.mark.anyio
 
@@ -290,8 +293,11 @@ async def test_when_the_pool_goes_silent__then_listen_keeps_its_pace(
     listening: list[asyncio.Task[None]],
 ) -> None:
     """A connection that stops answering, in a claim or its release, is given up."""
-    if driver == "psqlpy":
-        pytest.skip("psqlpy claims are not bounded by query_timeout, see README")
+    if not can_abort(driver):
+        pytest.skip(
+            "this driver cannot abort one connection (capabilities.abort), so its "
+            "claim has no deadline, see the README",
+        )
     loop = asyncio.get_running_loop()
     message = message_for(b"after-pool-silence")
     received: list[bytes] = []
@@ -399,8 +405,6 @@ async def test_when_listen_dies_right_after_each_reopen__then_the_waits_keep_gro
     listening: list[asyncio.Task[None]],
 ) -> None:
     """A connection that dies at once does not reset the wait to its shortest."""
-    if driver != "asyncpg":
-        pytest.skip("the waits are the broker's, alike for every driver")
     async with SilentProxy(postgresql_dsn) as proxy:
         worker = recovering_broker(
             proxy.dsn,
@@ -508,8 +512,6 @@ async def test_when_shutdown_meets_a_reopen_in_progress__then_it_cancels_it(
     driver: str,
 ) -> None:
     """shutdown() cancels an on_startup() that would never return on its own."""
-    if driver != "asyncpg":
-        pytest.skip("the reopen is the broker's, alike for every driver")
     loop = asyncio.get_running_loop()
     # Out of the way, so that only shutdown() can end the reopen.
     worker = recovering_broker(
@@ -555,8 +557,6 @@ async def test_when_a_reopen_hangs__then_it_is_given_up_after_query_timeout(
     listening: list[asyncio.Task[None]],
 ) -> None:
     """An on_startup() that never returns counts as a failed attempt."""
-    if driver != "asyncpg":
-        pytest.skip("the reopen is the broker's, alike for every driver")
     worker = recovering_broker(
         postgresql_dsn,
         postgres_table,
@@ -650,8 +650,11 @@ async def test_when_a_health_check_is_cancelled_twice__then_no_error_is_left_unr
     shutdown() cancels the reader, and the end of listen() cancels it again,
     often while it still waits for the probe it gave up.
     """
-    if driver != "psycopg":
-        pytest.skip("only psycopg waits for its probe in a task of its own")
+    if not can_abort(driver):
+        pytest.skip(
+            "only a driver that can abort waits for its probe in a task of its own "
+            "(capabilities.abort)",
+        )
     loop = asyncio.get_running_loop()
     unread: list[str] = []
     previous = loop.get_exception_handler()
@@ -696,3 +699,9 @@ async def test_when_a_health_check_is_cancelled_twice__then_no_error_is_left_unr
         loop.set_exception_handler(previous)
 
     assert unread == []
+
+
+def test_no_skip_of_this_module_is_keyed_on_a_driver() -> None:
+    source = Path(__file__).read_text(encoding="utf-8")
+
+    assert skips_keyed_on_a_driver(source) == []
