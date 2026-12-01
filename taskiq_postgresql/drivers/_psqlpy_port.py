@@ -497,8 +497,14 @@ class PsqlpyPortListener:
 
     async def _startup(self, pool: ConnectionPool) -> PsqlpyListener:
         native = pool.listener()
-        await native.add_callback(self._channel, _ignore_notify)
-        await native.startup()
+        try:
+            await native.add_callback(self._channel, _ignore_notify)
+            await native.startup()
+        except BaseException:
+            # The caller only gets the listener when this returns, so a failure
+            # or cancel in between is the last chance to shut it down.
+            await self._shut_down(native)
+            raise
         return native
 
     async def _first_listen(self, native: PsqlpyListener) -> None:
