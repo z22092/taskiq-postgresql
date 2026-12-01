@@ -152,8 +152,8 @@ taskiq scheduler app:scheduler
 ```
 
 `PostgresqlSchedulerSource` is imported from
-`taskiq_postgresql.scheduler_source`; the package root exports only the broker
-and the result backend.
+`taskiq_postgresql.scheduler_source`; the package root exports the broker, the
+result backend and `register_cleanup`.
 
 ## Configuration
 
@@ -194,7 +194,7 @@ once, at startup, for all three components and all drivers; if it returns
 | `run_migrations` | `bool` | `False` | Create the table and index on startup, add the `progress` column, make `result` accept `NULL`, and add the `updated_at` column with its index. Off, startup only checks them; see [Check at startup](#check-at-startup). |
 | `store_progress` | `bool` | `True` | When `False`, `set_progress` writes nothing; reading progress and the table do not change. See [Task progress](#task-progress). |
 | `result_ttl` | `float`, `timedelta` or `None` | `None` | Delete results not written for this long, in seconds or as a `timedelta`; `None` deletes nothing. See [Cleaning up old results](#cleaning-up-old-results). |
-| `cleanup_interval` | `float`, `timedelta` or `None` | `3600.0` | Time between two cleanups of the timer `startup()` starts when `result_ttl` is set, in seconds or as a `timedelta`; `None` starts no timer. |
+| `cleanup_interval` | `float`, `timedelta` or `None` | `3600.0` | Time between two cleanups of the timer `startup()` starts when `result_ttl` is set, in seconds or as a `timedelta`; `None` starts no timer; pass `None` with `register_cleanup`. |
 | `cleanup_batch_size` | `int` | `1000` | The most rows one cleanup statement deletes, from 1 to 2147483647. |
 | `**connect_kwargs` | `Any` | none | Keyword arguments for the driver's connection pool. |
 
@@ -266,8 +266,74 @@ The changelog's "Upgrading from 0.4.x" has the whole list.
 
 ### Cleaning up old results
 
-Results stay in the table until something deletes them. With `result_ttl`, the
-backend deletes the rows that have not been written for that long:
+Results stay in the table until something deletes them. Set `result_ttl`, then
+pick what runs the cleanup:
+
+| Path | You set | It runs | Pick it when |
+|---|---|---|---|
+| **taskiq scheduler (recommended)** | `result_ttl` and `cleanup_interval=None`, and call `register_cleanup(broker, cron=...)` | As one task that `taskiq scheduler` kicks, on one worker | you run, or can run, `taskiq scheduler` |
+| **built-in timer** | `result_ttl` only (`cleanup_interval` keeps its default) | In every process that calls `broker.startup()`: workers, `taskiq scheduler` and any client that starts the broker; a lock lets one delete at a time | you run no scheduler |
+| **your own call** | `result_ttl` and `cleanup_interval=None`, and `await result_backend.cleanup()` after `startup()` | Where and when you call it | another scheduler already drives your jobs |
+
+**With `taskiq scheduler` (recommended).** `register_cleanup` registers the
+cleanup as a task with a `schedule` label, which `LabelScheduleSource` reads:
+
+```python
+import os
+from datetime import timedelta
+
+from taskiq import TaskiqScheduler
+from taskiq.schedule_sources import LabelScheduleSource
+
+from taskiq_postgresql import (
+    PostgresqlBroker,
+    PostgresqlResultBackend,
+    register_cleanup,
+)
+
+result_backend = PostgresqlResultBackend(
+    dsn=os.environ["POSTGRESQL_URL"],
+    result_ttl=timedelta(days=7),
+    cleanup_interval=None,
+)
+broker = PostgresqlBroker(dsn=os.environ["POSTGRESQL_URL"]).with_result_backend(
+    result_backend,
+)
+register_cleanup(broker, cron="0 3 * * *")
+scheduler = TaskiqScheduler(broker, sources=[LabelScheduleSource(broker)])
+```
+
+With this in `app.py`, run a worker and a scheduler:
+
+```bash
+taskiq worker app:broker
+taskiq scheduler app:scheduler
+```
+
+- Call `register_cleanup` in the module that both `taskiq worker` and
+  `taskiq scheduler` import, the one that builds the broker: the scheduler
+  reads the label to know when to kick the task, and the worker needs the task
+  to run it.
+- `register_cleanup` needs a `PostgresqlResultBackend` with `result_ttl` set
+  and `cleanup_interval=None`, and raises otherwise. The scheduled task
+  replaces the built-in timer, which starts in every process that calls
+  `broker.startup()` and would run beside the task in all of them.
+- `cron` is read in UTC. `cron_offset` takes a time zone name
+  (`"Europe/Lisbon"`) or a `timedelta` added to the clock. `register_cleanup`
+  does not check `cron`: `taskiq scheduler` logs a warning and never sends the
+  task for a `cron` it cannot parse.
+- Run one `taskiq scheduler`: it kicks one message per tick and one worker runs
+  it. If two schedulers run, the cleanup's lock lets one delete and the other
+  returns 0.
+- The task's count is stored as a result like any other, and `result_ttl`
+  deletes it in time.
+- A scheduler takes several sources. With the Quickstart's
+  `PostgresqlSchedulerSource`, add the label source beside it,
+  `sources=[scheduler_source, LabelScheduleSource(broker)]`, rather than
+  replacing it.
+
+**With the built-in timer.** With `result_ttl` and no scheduler, the backend
+deletes the rows that have not been written for that long:
 
 ```python
 import os
@@ -288,14 +354,15 @@ result_backend = PostgresqlResultBackend(
   deleted while it does. It applies to every row of the table, so give the
   backend a table of its own. The broker's table is never touched.
 - `startup()` starts a timer when both `result_ttl` and `cleanup_interval` are
-  set. Its first run waits a random time of up to `cleanup_interval`, so
-  workers started together do not all clean at once; after that it runs every
-  `cleanup_interval`, and `shutdown()` stops it. A failed run is logged as a
-  warning with the type of the error, the type of its cause when it has one
-  (psycopg and psqlpy wrap every error in their own), and a SQLSTATE when the
-  error or its cause carries one, such as `42501` for a missing privilege.
-  Never its message, which can hold a connection string or a row. The next run
-  is tried.
+  set, in every process that calls `broker.startup()`: workers,
+  `taskiq scheduler` and any client that starts the broker. Its first run waits
+  a random time of up to `cleanup_interval`, so workers started together do not
+  all clean at once; after that it runs every `cleanup_interval`, and
+  `shutdown()` stops it. A failed run is logged as a warning with the type of
+  the error, the type of its cause when it has one (psycopg and psqlpy wrap
+  every error in their own), and a SQLSTATE when the error or its cause carries
+  one, such as `42501` for a missing privilege. Never its message, which can
+  hold a connection string or a row. The next run is tried.
 - A run deletes the oldest rows first, `cleanup_batch_size` at a time, and goes
   on while a batch is full. Only one process runs a batch at a time (an
   advisory lock, held for one statement); a process that finds another batch
@@ -305,9 +372,10 @@ result_backend = PostgresqlResultBackend(
   for the next run. A run that deleted rows logs how many at `INFO`, never a
   task id.
 - `await result_backend.cleanup()` runs one cleanup and returns how many rows it
-  deleted, for a process that wants its own schedule (a cron job, a
-  scheduled task): call it after `startup()`, with `cleanup_interval=None` so
-  no timer runs too. It raises `ValueError` when `result_ttl` is `None`.
+  deleted, for a process that wants its own schedule (another scheduler that
+  already runs your jobs): call it after `startup()`, with
+  `cleanup_interval=None` so no timer runs too. It raises `ValueError` when
+  `result_ttl` is `None`.
 - `result_ttl` needs the `DELETE` privilege ([Privileges](#privileges)).
 
 Adding the `updated_at` column is step 3 of the results table. Rows written
@@ -317,8 +385,8 @@ They all carry the same time, so the first run after `result_ttl` has passed
 deletes the whole backlog at once, batch after batch with no pause between
 them: on a large table that is a burst of WAL, replication lag and vacuum work.
 A smaller `cleanup_batch_size` keeps each statement short but adds no pause. To
-choose when it happens, set `cleanup_interval=None` and call `cleanup()`
-yourself in a quiet hour.
+choose when it happens, use `register_cleanup` with a `cron` in a quiet hour, or
+call `cleanup()` yourself then, with `cleanup_interval=None` in both cases.
 A process still on 0.5.0 does not renew `updated_at` when it
 writes: upgrade every process that writes results before relying on
 `result_ttl`.
