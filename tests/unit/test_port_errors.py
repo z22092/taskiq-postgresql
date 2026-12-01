@@ -214,9 +214,7 @@ def test_when_the_text_is_only_the_dsn__then_the_redacted_text_stays() -> None:
 
 
 @pytest.mark.anyio
-async def test_when_the_answer_times_out_without_text__then_guarded_names_the_type() -> (
-    None
-):
+async def test_when_the_answer_times_out_bare__then_guarded_names_the_type() -> None:
     with pytest.raises(DatabaseConnectionError) as raised:
         await guarded(fails_with(asyncio.TimeoutError()), redact)
 

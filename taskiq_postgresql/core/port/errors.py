@@ -72,9 +72,10 @@ def connection_error(error: BaseException, dsn: str) -> DatabaseConnectionError:
     The text is the driver's own, without ``dsn`` and without its password.
     A driver that gives none (asyncpg's connect and pool timeouts raise
     ``asyncio.TimeoutError()``) gets a sentence naming the type of its error,
-    since the result has no cause to show it. The result never has a cause. It is raised by ``guarded`` or
-    ``redacting``, which keep it from showing ``error``; the caller keeps
-    ``dsn`` in an attribute, never in a local of the frame that raises.
+    since the result has no cause to show it. The result never has a cause.
+    It is raised by ``guarded`` or ``redacting``, which keep it from showing
+    ``error``; the caller keeps ``dsn`` in an attribute, never in a local of
+    the frame that raises.
 
     Args:
         error: what the driver raised.
