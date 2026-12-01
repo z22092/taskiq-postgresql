@@ -3,6 +3,7 @@
 from typing import Any
 
 import pytest
+
 from taskiq_postgresql.core.port.facade import DATA_METHODS, port_facade, port_of
 
 
