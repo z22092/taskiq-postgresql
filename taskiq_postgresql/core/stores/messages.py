@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from taskiq_postgresql.broker import Table
     from taskiq_postgresql.core.sql import Statement
+    from taskiq_postgresql.core.sql.catalog import Column
     from taskiq_postgresql.core.sql.identifier import Identifier
     from taskiq_postgresql.core.stores.declaration import TableDeclaration
     from taskiq_postgresql.core.stores.schema import SchemaStore
@@ -73,18 +74,22 @@ class MessageStore(TableStore):
         """
         self.driver.query_timeout = query_timeout
 
-    def _insert_statement(self, declaration: TableDeclaration) -> Statement:
+    def _insert_columns(self) -> list[Column]:
+        """The columns an insert writes, in the order of its values."""
         columns = self._table
+        return [
+            columns.task_id,
+            columns.task_name,
+            columns.message,
+            columns.labels,
+            columns.channel,
+            columns.not_before,
+        ]
+
+    def _insert_statement(self, declaration: TableDeclaration) -> Statement:
         return InsertQuery(declaration.table).statement(
-            [
-                columns.task_id,
-                columns.task_name,
-                columns.message,
-                columns.labels,
-                columns.channel,
-                columns.not_before,
-            ],
-            [columns.primary_key],
+            self._insert_columns(),
+            [self._table.primary_key],
         )
 
     async def insert(
@@ -105,38 +110,25 @@ class MessageStore(TableStore):
             The id of the new row.
         """
         columns = self._table
+        values = [
+            message.task_id,
+            message.task_name,
+            message.message,
+            message.labels,
+            channel,
+            delay_seconds,
+        ]
         facade = self._facade()
         if facade is not None:
             rows = await fetch_rows(
                 facade,
                 self._prepared(self._insert_statement),
-                [
-                    message.task_id,
-                    message.task_name,
-                    message.message,
-                    message.labels,
-                    channel,
-                    delay_seconds,
-                ],
+                values,
             )
             return rows[0][columns.primary_key.name] if rows else None
         return await self.driver.insert(
-            [
-                columns.task_id,
-                columns.task_name,
-                columns.message,
-                columns.labels,
-                columns.channel,
-                columns.not_before,
-            ],
-            [
-                message.task_id,
-                message.task_name,
-                message.message,
-                message.labels,
-                channel,
-                delay_seconds,
-            ],
+            self._insert_columns(),
+            values,
             [columns.primary_key],
         )
 
