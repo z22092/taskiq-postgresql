@@ -457,8 +457,10 @@ async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time
     elapsed = asyncio.get_running_loop().time() - started
 
     assert elapsed < SOON
-    # What it was before: an error type the broker already handles, no text.
-    assert str(raised.value) == ""
+    # An error type the broker already handles, with a text that says what
+    # went wrong and holds no connection string.
+    assert str(raised.value) == "the first LISTEN got no answer within 0.05 s"
+    assert password not in str(raised.value)
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     (pool,) = stand.connections.made

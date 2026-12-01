@@ -115,6 +115,9 @@ class Stand:
                 connection.events.append("shut_down")
                 connection.woken.set()
             elif self.hang_listen is not None:
+                # A socket that was shut down fails the LISTEN waiting on it;
+                # it does not answer it.
+                connection.fail_listen = OSError("the socket was shut down")
                 self.hang_listen.set()
 
         monkeypatch.setattr(_psycopg_port, "_shut_down", shut_down)
@@ -358,8 +361,9 @@ async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time
     assert driver.connection is None
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
-    # What it was before: an error type the broker already handles, no text.
-    assert str(raised.value) == ""
+    # An error type the broker already handles, with a text that says what
+    # went wrong and holds no connection string.
+    assert str(raised.value) == "the first LISTEN got no answer within 0.05 s"
     await driver.on_shutdown()
 
 
