@@ -551,10 +551,14 @@ class PsqlpyPortListener:
         self,
         pool: ConnectionPool,
     ) -> Union[PsqlpyListener, DatabaseConnectionError]:
+        native: Optional[PsqlpyListener] = None
+        running: Optional[PsqlpyListener] = None
+        failure: Optional[DatabaseConnectionError] = None
         try:
             native = pool.listener()
             await native.add_callback(self._channel, _ignore_notify)
             await native.startup()
+            running = native
             # psqlpy (0.13.1 at least) sends its own LISTEN only once
             # iterating starts, so a NOTIFY before that would be lost: listen
             # before returning (psqlpy-python/psqlpy#179).
@@ -564,14 +568,33 @@ class PsqlpyPortListener:
             )
         except AsyncTimeoutError:
             # The wait of the probe is the only one with a deadline of ours.
-            return first_listen_timeout(
+            failure = first_listen_timeout(
                 cast("float", self._handle.listen_probe_timeout),
             )
         except Exception as error:
             # Whatever else failed is turned into an error that holds neither
             # the string nor the password, which psqlpy can quote.
-            return self._handle.failure(error)
-        return native
+            failure = self._handle.failure(error)
+        except BaseException:
+            # A cancelled start: nothing else holds the listener yet.
+            await self._shut_down(running)
+            raise
+        if failure is not None:
+            await self._shut_down(running)
+            return failure
+        return native  # ty: ignore[invalid-return-type]  # set whenever failure is None
+
+    async def _shut_down(self, native: Optional[PsqlpyListener]) -> None:
+        """
+        Shut ``native`` down, if it started; closing its pool does not.
+
+        Bounded by the deadline of the first ``LISTEN``. A listener that fails
+        to shut down is dropped: the pool is closed right after.
+        """
+        if native is None:
+            return
+        with suppress(Exception):
+            await wait_for(native.shutdown(), self._handle.listen_probe_timeout)
 
     async def _read(
         self,
