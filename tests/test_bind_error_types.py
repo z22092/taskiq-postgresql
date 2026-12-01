@@ -28,6 +28,7 @@ OPERATIONS: dict[str, Callable[[PostgresqlResultBackend[Any]], Awaitable[Any]]] 
     ),
     "is_result_ready": lambda backend: backend.is_result_ready(BAD_ID),
     "get_result": lambda backend: backend.get_result(BAD_ID),
+    "get_progress": lambda backend: backend.get_progress(BAD_ID),
 }
 
 
