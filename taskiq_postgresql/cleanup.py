@@ -8,17 +8,36 @@ It replaces the backend's built-in timer, which runs in every process that
 starts the broker.
 """
 
+import re
 from collections.abc import Coroutine
 from datetime import timedelta
 from typing import Any, Final, Optional, Union
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from taskiq.abc.broker import AsyncBroker
 from taskiq.decor import AsyncTaskiqDecoratedTask
 
-from taskiq_postgresql.result_backend import PostgresqlResultBackend
+from taskiq_postgresql.result_backend import (
+    PostgresqlResultBackend,
+    _describe_failure,
+)
 
 # The module:function style taskiq gives a task it names itself.
 CLEANUP_TASK_NAME: Final = "taskiq_postgresql:cleanup_results"
+
+# The five fields of a cron expression with the range each accepts, in the
+# scheduler's numbering: its matcher counts Sunday as 0 and has no 7.
+_CRON_FIELDS: Final = (
+    ("minute", 0, 59),
+    ("hour", 0, 23),
+    ("day of month", 1, 31),
+    ("month", 1, 12),
+    ("day of week", 0, 6),
+)
+
+# ASCII digits only (``\d`` and ``str.isdigit`` accept other scripts), and short
+# enough that ``int`` never refuses the text (its limit is 4300 digits).
+_NUMBER: Final = re.compile(r"[0-9]{1,9}")
 
 
 def _cleanup_backend(broker: AsyncBroker) -> PostgresqlResultBackend[Any]:
@@ -65,6 +84,106 @@ def _cleanup_backend(broker: AsyncBroker) -> PostgresqlResultBackend[Any]:
     return backend
 
 
+def _step_error(step: str) -> Optional[str]:
+    """Return what is wrong with the step after a slash, or ``None``."""
+    if not _NUMBER.fullmatch(step) or int(step) < 1:
+        return "has a step that is not a whole number from 1"
+    return None
+
+
+def _range_error(text: str, low: int, high: int) -> Optional[str]:
+    """Return what is wrong with ``A`` or ``A-B``, or ``None``."""
+    first, dash, last = text.partition("-")
+    ends = [first, last] if dash else [first]
+    if not all(map(_NUMBER.fullmatch, ends)):
+        return "holds something that is not a number, a range or */n"
+    numbers = [int(end) for end in ends]
+    if any(not low <= number <= high for number in numbers):
+        return f"has a number outside {low}-{high}"
+    if numbers != sorted(numbers):
+        return "has a descending range"
+    return None
+
+
+def _item_error(item: str, low: int, high: int) -> Optional[str]:
+    """Return what is wrong with one item of a field, or ``None``."""
+    body, slash, step = item.partition("/")
+    if not slash:
+        if body == "*":
+            # The scheduler reads `*` as "every" only as the whole field.
+            return "has `*` in a list: write it alone"
+        return _range_error(body, low, high)
+    error = _step_error(step)
+    if error is not None or body == "*":
+        return error
+    if "-" not in body:
+        return "has a step after a single number: use `*` or a range"
+    return _range_error(body, low, high)
+
+
+def _field_error(field: str, low: int, high: int) -> Optional[str]:
+    """Return what is wrong with one field of the cron, or ``None``."""
+    if field == "*":
+        return None
+    for item in field.split(","):
+        error = _item_error(item, low, high)
+        if error is not None:
+            return error
+    return None
+
+
+def _check_cron(cron: str) -> None:
+    """
+    Refuse a ``cron`` the scheduler would crash on or never run.
+
+    The grammar is numbers only: ``*`` alone, or a comma list of ``*/n``,
+    ``a``, ``a-b`` and ``a-b/n``. It does not check that a listed month has the
+    listed day of month, so ``31`` in month ``2`` passes and never runs.
+
+    Args:
+        cron: The cron expression.
+
+    Raises:
+        ValueError: if ``cron`` has not five fields separated by single spaces,
+            or a field is outside the grammar.
+    """
+    fields = cron.split(" ")
+    if len(fields) != len(_CRON_FIELDS):
+        msg = (
+            f"cron {cron!r:.50} must have five fields separated by single "
+            f"spaces, got {len(fields)}"
+        )
+        raise ValueError(msg)
+    for field, (name, low, high) in zip(fields, _CRON_FIELDS, strict=True):
+        problem = _field_error(field, low, high)
+        if problem is not None:
+            hint = "; Sunday is 0, there is no 7" if name == "day of week" else ""
+            msg = f"cron {cron!r:.50}: the {name} field {field!r:.50} {problem}{hint}"
+            raise ValueError(msg)
+
+
+def _check_time_zone(name: str) -> None:
+    """
+    Refuse a ``cron_offset`` name the scheduler could not read.
+
+    Args:
+        name: The ``cron_offset`` given as a ``str``.
+
+    Raises:
+        ValueError: if ``zoneinfo`` finds no time zone of that name.
+    """
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        msg = (
+            "cron_offset must be an IANA time zone name that Python's zoneinfo "
+            "finds on this host (the system tz database, or the tzdata package "
+            "where there is none, such as Windows or Alpine), or a timedelta "
+            f"for a fixed offset, got {name!r:.50}"
+        )
+        raise ValueError(msg) from None
+
+
 def _cleanup_schedule(
     cron: str,
     cron_offset: Optional[Union[str, timedelta]],
@@ -83,7 +202,8 @@ def _cleanup_schedule(
     Raises:
         TypeError: if ``cron`` is not a ``str``, or ``cron_offset`` is not
             ``None``, a ``str`` or a ``timedelta``.
-        ValueError: if ``cron`` is empty.
+        ValueError: if ``cron`` is empty or the scheduler cannot use it, or
+            ``cron_offset`` is a ``str`` that names no time zone.
     """
     if not isinstance(cron, str):
         msg = f"cron must be a str, got {type(cron).__name__}"
@@ -91,16 +211,47 @@ def _cleanup_schedule(
     if not cron.strip():
         msg = "cron must not be empty"
         raise ValueError(msg)
+    _check_cron(cron)
     if cron_offset is not None and not isinstance(cron_offset, (str, timedelta)):
         msg = (
             "cron_offset must be None, a time zone name or a timedelta, got "
             f"{type(cron_offset).__name__}"
         )
         raise TypeError(msg)
+    if isinstance(cron_offset, str):
+        _check_time_zone(cron_offset)
     schedule: dict[str, Any] = {"cron": cron}
     if cron_offset is not None:
         schedule["cron_offset"] = cron_offset
     return schedule
+
+
+def _cleanup_task_name(broker: AsyncBroker, task_name: str) -> str:
+    """
+    Check the name the task is registered under.
+
+    Args:
+        broker: The broker the task is registered on.
+        task_name: The name asked for.
+
+    Returns:
+        The name, unchanged.
+
+    Raises:
+        TypeError: if ``task_name`` is not a ``str``.
+        ValueError: if ``task_name`` is blank or already registered.
+    """
+    if not isinstance(task_name, str):
+        msg = f"task_name must be a str, got {type(task_name).__name__}"
+        raise TypeError(msg)
+    if not task_name.strip():
+        msg = "task_name must not be empty"
+        raise ValueError(msg)
+    if task_name in broker.get_all_tasks():
+        # Registering again would replace the first task without a word.
+        msg = f"task_name {task_name!r:.50} is already registered on the broker"
+        raise ValueError(msg)
+    return task_name
 
 
 def register_cleanup(
@@ -113,30 +264,28 @@ def register_cleanup(
     """
     Register the result cleanup as a task that ``taskiq scheduler`` kicks.
 
-    The task calls ``cleanup()`` of the broker's result backend, so one worker
-    deletes the results older than ``result_ttl`` each time the schedule
-    fires. Its count is stored as an ordinary result and ages like any other.
     Call it in the module both ``taskiq worker`` and ``taskiq scheduler``
-    import, the broker's: the scheduler needs the label to schedule the task
-    and the worker needs the task to run it. Run one scheduler; with two, the
-    cleanup's lock lets one delete and the other return 0.
+    import, the broker's. Build the backend with ``result_ttl`` set and
+    ``cleanup_interval=None``, which this call checks and never changes: the
+    task replaces the built-in timer. See "Cleaning up old results" in the
+    README for the rest.
 
-    Build the backend with ``result_ttl`` set and ``cleanup_interval=None``:
-    the task replaces the built-in timer, which otherwise runs in every
-    process that starts the broker (workers, ``taskiq scheduler`` and any
-    client) beside it. The call refuses a backend that is not set that way and
-    never changes it.
+    ``cron`` is read in UTC, shifted by ``cron_offset``. It must be five fields
+    separated by single spaces, numbers only (Sunday is 0): ``*`` alone, or a
+    comma list of ``*/n``, ``a``, ``a-b`` and ``a-b/n``. Anything else raises
+    ``ValueError`` here. A day of month that none of the listed months has,
+    such as ``31`` in February, is not refused and never runs.
 
-    ``cron`` is not parsed here: ``taskiq scheduler`` logs a warning and sends
-    nothing for a ``cron`` it cannot parse. It is read in UTC, shifted by
-    ``cron_offset``.
+    A failed run raises an error that carries only the type and SQLSTATE of the
+    failure, because taskiq logs the error and stores it in the result row.
 
     Args:
         broker: The broker, with a ``PostgresqlResultBackend`` already set
             through ``with_result_backend``.
         cron: The cron expression of the runs, such as ``"0 3 * * *"``.
-        cron_offset: A time zone name such as ``"Europe/Lisbon"``, or a
-            ``timedelta`` added to the clock; ``None`` reads ``cron`` in UTC.
+        cron_offset: A time zone name that Python's ``zoneinfo`` finds on this
+            host, such as ``"Europe/Lisbon"``, or a ``timedelta`` added to the
+            clock; ``None`` reads ``cron`` in UTC.
         task_name: The name of the task; change it to register the cleanup of
             a second broker's backend beside this one.
 
@@ -145,11 +294,13 @@ def register_cleanup(
 
     Raises:
         TypeError: if the broker's result backend is not a
-            ``PostgresqlResultBackend``, ``cron`` is not a ``str``, or
-            ``cron_offset`` is not ``None``, a ``str`` or a ``timedelta``.
+            ``PostgresqlResultBackend``, ``cron`` or ``task_name`` is not a
+            ``str``, or ``cron_offset`` is not ``None``, a ``str`` or a
+            ``timedelta``.
         ValueError: if the backend has no ``result_ttl`` or has a
-            ``cleanup_interval``, ``cron`` is empty, or ``task_name`` is empty
-            or already registered on the broker.
+            ``cleanup_interval``, ``cron`` is empty or outside the grammar,
+            ``cron_offset`` names no time zone, or ``task_name`` is empty or
+            already registered on the broker.
 
     Example:
         ::
@@ -166,22 +317,28 @@ def register_cleanup(
                 sources=[LabelScheduleSource(broker)],
             )
     """
-    backend = _cleanup_backend(broker)
+    # Checked here for the caller at import time, and again on every run.
+    _cleanup_backend(broker)
     schedule = _cleanup_schedule(cron, cron_offset)
-    if not isinstance(task_name, str) or not task_name.strip():
-        msg = "task_name must be a non-empty str"
-        raise ValueError(msg)
-    if task_name in broker.get_all_tasks():
-        # Registering again would replace the first task without a word.
-        msg = f"task_name {task_name!r:.50} is already registered on the broker"
-        raise ValueError(msg)
+    name = _cleanup_task_name(broker, task_name)
 
     async def cleanup_results() -> int:
         """Delete the results older than ``result_ttl``."""
-        return await backend.cleanup()
+        # Looked up on each run so a later with_result_backend is honoured; a
+        # backend that became unusable raises its own message, which holds
+        # only type names.
+        backend = _cleanup_backend(broker)
+        try:
+            return await backend.cleanup()
+        except Exception as error:
+            detail = _describe_failure(error)
+        # Raised outside the handler so no context keeps the original message:
+        # taskiq logs this error and stores it in the result row.
+        msg = f"Cleaning up old results failed: {detail}"
+        raise RuntimeError(msg) from None
 
     return broker.register_task(
         cleanup_results,
-        task_name=task_name,
+        task_name=name,
         schedule=[schedule],
     )
