@@ -13,9 +13,14 @@ from taskiq_postgresql import PostgresqlBroker
 from taskiq_postgresql import broker as broker_module
 from taskiq_postgresql.abc import query as sql_builders
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
+from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
 from tests.helpers import NOTIFY_DELIVERS_WITHIN
 
 pytestmark = pytest.mark.anyio
+
+# The deadline of a claim in the test of a row with no channel; the wait for
+# its delivery adds what the abort is given.
+QUERY_TIMEOUT = 2.0
 
 
 # A string, so that this module still imports on a release without
@@ -149,14 +154,24 @@ async def started_broker(
     channel_name: str,
     driver: str,
     poll_interval: float = 1.0,
+    query_timeout: Optional[float] = None,
 ) -> AsyncIterator[PostgresqlBroker]:
-    """Start one more broker on ``table_name``, without migrations."""
+    """
+    Start one more broker on ``table_name``, without migrations.
+
+    ``query_timeout`` is passed only when given, so the broker keeps its own
+    default for the callers that do not set it.
+    """
+    options: dict[str, Any] = {}
+    if query_timeout is not None:
+        options["query_timeout"] = query_timeout
     other = PostgresqlBroker(
         dsn=dsn,
         channel_name=channel_name,
         table_name=table_name,
         driver=driver,
         poll_interval=poll_interval,
+        **options,
     )
     await other.startup()
     try:
@@ -325,17 +340,33 @@ async def test_when_two_channels_share_a_table__then_each_worker_gets_its_own(
 
 async def test_when_a_row_has_no_channel__then_only_a_notify_of_its_id_delivers_it(
     broker: PostgresqlBroker,
+    postgresql_dsn: str,
+    driver: str,
 ) -> None:
     """The sweep leaves a 0.4.x row alone; a NOTIFY of its id still delivers it."""
     row_id = await insert_row(broker, b"legacy", channel=None)
-    worker_task = asyncio.create_task(get_first_task(broker))
+    # Its own broker, so the claim has a deadline of QUERY_TIMEOUT plus the wait
+    # an abort is given instead of the default 30 s.
+    async with started_broker(
+        postgresql_dsn,
+        broker.table_name,
+        broker.channel_name,
+        driver,
+        query_timeout=QUERY_TIMEOUT,
+    ) as worker:
+        worker_task = asyncio.create_task(get_first_task(worker))
+        try:
+            # Over one poll_interval, so the sweep ran and left the row.
+            done, _ = await asyncio.wait({worker_task}, timeout=1.5)
+            assert not done
 
-    # Over one poll_interval, so the sweep ran and left the row.
-    done, _ = await asyncio.wait({worker_task}, timeout=1.5)
-    assert not done
-
-    await broker.driver.execute(f"NOTIFY {broker.channel_name}, '{row_id}'")
-    received = await asyncio.wait_for(worker_task, timeout=3)
+            await broker.driver.execute(f"NOTIFY {broker.channel_name}, '{row_id}'")
+            received = await asyncio.wait_for(
+                worker_task,
+                timeout=QUERY_TIMEOUT + ABORT_WAIT,
+            )
+        finally:
+            await stop([worker_task])
     assert received.data == b"legacy"
 
 
