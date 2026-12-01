@@ -19,7 +19,7 @@ from asyncio import TimeoutError as AsyncTimeoutError
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from types import TracebackType
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 from uuid import UUID
 
 from psqlpy import Connection as PsqlpyConnection
@@ -28,6 +28,7 @@ from psqlpy import Listener as PsqlpyListener
 from psqlpy.exceptions import ConnectionPoolBuildError
 from psqlpy.extra_types import JSONB
 
+from taskiq_postgresql.core.port.errors import first_listen_timeout
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
@@ -561,8 +562,14 @@ class PsqlpyPortListener:
                 native.connection.execute(self._probe),
                 self._handle.listen_probe_timeout,
             )
+        except AsyncTimeoutError:
+            # The wait of the probe is the only one with a deadline of ours.
+            return first_listen_timeout(
+                cast("float", self._handle.listen_probe_timeout),
+            )
         except Exception as error:
-            # No answer in time: the error has no text of its own to show.
+            # Whatever else failed is turned into an error that holds neither
+            # the string nor the password, which psqlpy can quote.
             return self._handle.failure(error)
         return native
 

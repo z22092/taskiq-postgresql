@@ -1,11 +1,16 @@
 """The core port's connection error: no DSN and no password, and no cause."""
 
+import asyncio
+from collections.abc import Awaitable
+from typing import Any
 from urllib.parse import quote
 
 import pytest
 
 from taskiq_postgresql.core.port.errors import (
     connection_error,
+    first_listen_timeout,
+    guarded,
     passwords,
     without_dsn,
 )
@@ -98,3 +103,57 @@ def test_when_raised_outside_the_except__then_it_has_no_cause_or_context() -> No
     assert caught[0].__cause__ is None
     assert caught[0].__context__ is None
     assert SECRET not in str(caught[0])
+
+
+async def fails_with(error: BaseException) -> None:
+    raise error
+
+
+async def returns(value: int) -> int:
+    return value
+
+
+def redact(error: Exception) -> DatabaseConnectionError:
+    return connection_error(error, URL)
+
+
+@pytest.mark.anyio
+async def test_guarded_returns_what_the_answer_returns() -> None:
+    assert await guarded(returns(7), redact) == 7  # noqa: PLR2004
+
+
+@pytest.mark.anyio
+async def test_when_the_answer_fails__then_guarded_raises_a_redacted_error_alone() -> (
+    None
+):
+    with pytest.raises(DatabaseConnectionError) as raised:
+        await guarded(fails_with(RuntimeError(f"bad {URL}")), redact)
+
+    assert str(raised.value) == "bad <connection string>"
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert SECRET not in str(raised.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", [ValueError("x"), asyncio.TimeoutError()])
+async def test_an_error_in_passthrough__propagates_as_it_is(error: Exception) -> None:
+    answer: Awaitable[Any] = fails_with(error)
+
+    with pytest.raises(type(error)) as raised:
+        await guarded(answer, redact, passthrough=(type(error),))
+
+    assert raised.value is error
+
+
+@pytest.mark.anyio
+async def test_a_cancellation_is_not_redacted() -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await guarded(fails_with(asyncio.CancelledError()), redact)
+
+
+def test_the_first_listen_timeout_names_the_deadline_and_nothing_else() -> None:
+    error = first_listen_timeout(0.05)
+
+    assert type(error) is DatabaseConnectionError
+    assert str(error) == "the first LISTEN got no answer within 0.05 s"

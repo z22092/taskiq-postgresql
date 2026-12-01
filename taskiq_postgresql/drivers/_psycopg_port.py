@@ -31,6 +31,7 @@ from psycopg_pool import AsyncConnectionPool
 from typing_extensions import LiteralString
 
 from taskiq_postgresql.core.port.deadlines import bounded
+from taskiq_postgresql.core.port.errors import first_listen_timeout, guarded
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
@@ -561,44 +562,35 @@ class PsycopgPortListener:
             return
         connection = await self._handle.connect_listener()
         try:
-            failure = await self._first_listen(connection)
+            await self._first_listen(connection)
         except BaseException:
-            # A cancelled start: nothing else holds the connection yet.
+            # A failed or cancelled start: nothing else holds the connection
+            # yet.
             await connection.close()
             raise
-        if failure is not None:
-            await connection.close()
-            raise failure
         self._connection = connection
 
-    async def _first_listen(
-        self,
-        connection: "AsyncConnection[Any]",
-    ) -> Optional[DatabaseConnectionError]:
+    async def _first_listen(self, connection: "AsyncConnection[Any]") -> None:
         async def abort() -> None:
             _shut_down(connection)
 
+        timeout = self._handle.listen_probe_timeout
+        failure: Optional[DatabaseConnectionError] = None
         try:
             # Cancelling the probe instead would make psycopg wait for the
             # server to cancel it, which a silent one never does.
-            return await bounded(
-                self._listen(connection),
-                self._handle.listen_probe_timeout,
-                abort,
-            )
-        except Exception as error:
-            # No answer in time: the error has no text of its own to show.
-            return self._handle.failure(error)
+            await bounded(self._listen(connection), timeout, abort)
+        except AsyncTimeoutError:
+            # Only the probe has a deadline, so one was set. Raised below,
+            # outside the except block, so that the error has no context.
+            failure = first_listen_timeout(cast("float", timeout))
+        if failure is not None:
+            raise failure
 
-    async def _listen(
-        self,
-        connection: "AsyncConnection[Any]",
-    ) -> Optional[DatabaseConnectionError]:
-        try:
-            await connection.execute(self._probe)
-        except Exception as error:
-            return self._handle.failure(error)
-        return None
+    async def _listen(self, connection: "AsyncConnection[Any]") -> None:
+        # Raised, not returned: an aborted probe fails, and ``bounded`` takes
+        # a value that comes in while it aborts for an answer.
+        await guarded(connection.execute(self._probe), self._handle.failure)
 
     async def stop(self, *, timeout: Optional[float]) -> None:
         """
@@ -639,9 +631,7 @@ class PsycopgPortListener:
         async def abort() -> None:
             _shut_down(connection)
 
-        failure = await bounded(self._listen(connection), timeout, abort)
-        if failure is not None:
-            raise failure
+        await bounded(self._listen(connection), timeout, abort)
 
     def _open_connection(self) -> "AsyncConnection[Any]":
         if self._connection is None:
