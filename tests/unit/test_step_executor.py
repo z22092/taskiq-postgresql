@@ -37,9 +37,11 @@ class RecordingSession:
         self.executed: Calls = []
 
     async def fetch_value(self, query: str, *values: Any) -> Any:
+        """Fail: the executor reads nothing."""
         raise AssertionError("no query is expected")
 
     async def execute(self, query: str, *values: Any) -> Any:
+        """Record the statement and its values."""
         self.executed.append((query, values))
 
 
@@ -67,17 +69,20 @@ async def run_on_port(declaration: TableDeclaration) -> Calls:
     return connection.calls
 
 
-@pytest.mark.parametrize("kind", KINDS)
-def test_a_typed_step_script_has_the_text_of_the_step_script(kind: str) -> None:
-    declaration, _ = declaration_of(kind)
+def test_a_typed_step_script_has_the_text_of_the_step_script() -> None:
+    checked = 0
+    for kind in KINDS:
+        declaration, _ = declaration_of(kind)
+        for step in declaration.steps:
+            script = declared_step_typed_script(declaration.table, step)
 
-    assert declaration.steps
-    for step in declaration.steps:
-        script = declared_step_typed_script(declaration.table, step)
+            assert isinstance(script, Script)
+            assert script.text == declared_step_script(declaration.table, step)
+            assert script.text
+            checked += 1
 
-        assert isinstance(script, Script)
-        assert script.text == declared_step_script(declaration.table, step)
-        assert script.text
+    # The broker has step 2 and the result backend steps 2 and 3.
+    assert checked == 3  # noqa: PLR2004
 
 
 def test_a_step_that_declares_nothing_is_an_empty_script() -> None:

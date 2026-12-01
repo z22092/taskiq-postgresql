@@ -22,15 +22,16 @@ from asyncpg import Connection, Pool, connect, create_pool
 from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
-from taskiq_postgresql.core.port.facade import port_facade
-from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
+from taskiq_postgresql.core.port.facade import port_facade, port_of
+from taskiq_postgresql.core.port.handle import NOT_OPEN, HandleBase
 from taskiq_postgresql.core.port.health import notifications
+from taskiq_postgresql.core.port.protocol import Driver
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     Column,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
-from taskiq_postgresql.core.stores.startup import Session, start_driver
+from taskiq_postgresql.core.stores.startup import Session, start_driver, start_port
 from taskiq_postgresql.drivers import _asyncpg_port
 from taskiq_postgresql.drivers._facade import LISTEN_NOT_OPEN, HandleHold, ListenHold
 from taskiq_postgresql.drivers._params import encode_params
@@ -144,7 +145,12 @@ class AsyncpgDriver(QueryDriver):
     ) -> None:
         """Exit the context manager."""
 
-    async def port_handle(self) -> tuple[HandleBase[Any, Any], DriverBase]:
+    @property
+    def port_lease_timeout(self) -> Optional[float]:
+        """Seconds a lend may wait: ``query_timeout``, as ``connection()`` does."""
+        return self.query_timeout
+
+    async def port_handle(self) -> tuple[HandleBase[Any, Any], Driver]:
         """
         Open the handle as entering the driver does, and return it.
 
@@ -260,7 +266,12 @@ class AsyncpgDriver(QueryDriver):
 
     async def on_startup(self) -> None:
         """Check the table, or migrate it; see ``QueryDriver.on_startup``."""
-        await start_driver(self, self._session)
+        # The port path is for the exact class: a subclass or a data method
+        # swapped in keeps going through the driver's own methods.
+        if port_of(self) is self:
+            await start_port(self)
+        else:
+            await start_driver(self, self._session)
 
     @asynccontextmanager
     async def _session(self) -> AsyncGenerator[Session, None]:

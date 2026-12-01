@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 
@@ -66,12 +67,14 @@ async def test_values_are_encoded_by_the_type_of_their_bind() -> None:
 
     await fetch_first(facade, STORE, [{"a": 1}])
 
-    assert facade.connection_.calls == [(STORE.text, ('{"a": 1}',))]
+    ((text, (bound,)),) = facade.connection_.calls
+    assert text == STORE.text
+    # JSON text for the driver, not the dict the caller gave.
+    assert isinstance(bound, str)
+    assert json.loads(bound) == {"a": 1}
 
 
-async def test_when_the_values_do_not_match_the_binds__then_it_raises_a_value_error() -> (
-    None
-):
+async def test_when_values_and_binds_differ__then_it_raises_a_value_error() -> None:
     facade = FakeFacade()
 
     with pytest.raises(ValueError, match="1 bind parameters but 2 values"):
@@ -124,7 +127,7 @@ async def test_when_there_is_no_query_timeout__then_nothing_is_aborted() -> None
     assert facade.connection_.aborts == 0
 
 
-async def test_when_giving_back_the_connection_fails_after_a_row__then_the_row_is_delivered(
+async def test_when_giving_back_fails_after_a_row__then_the_row_is_delivered(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     facade = FakeFacade()
@@ -139,7 +142,7 @@ async def test_when_giving_back_the_connection_fails_after_a_row__then_the_row_i
     assert warnings_of(caplog) == [f"{RELEASE_WARNING}{excerpt(repr(failure))})"]
 
 
-async def test_when_giving_back_the_connection_fails_after_no_row__then_none_is_delivered(
+async def test_when_giving_back_fails_after_no_row__then_none_is_delivered(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     facade = FakeFacade()
@@ -157,7 +160,10 @@ async def test_when_the_query_fails__then_the_error_propagates_without_a_warning
     facade = FakeFacade()
     facade.connection_.error = KeyError("query failed")
 
-    with caplog.at_level(logging.WARNING), pytest.raises(KeyError, match="query failed"):
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(KeyError, match="query failed"),
+    ):
         await fetch_first(facade, BY_ID, [7])
 
     assert warnings_of(caplog) == []

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -103,7 +104,7 @@ async def test_when_the_table_is_complete__then_the_check_reads_the_catalog_once
     assert facade.data_calls == []
 
 
-async def test_when_the_table_is_missing__then_the_check_raises_what_start_table_raises() -> (
+async def test_when_the_table_is_missing__then_the_check_raises_as_start_table() -> (
     None
 ):
     facade = FakeFacade("broker")
@@ -153,16 +154,139 @@ async def test_a_check_with_no_component_kind_never_opens_the_handle() -> None:
     assert facade.connection_.calls == []
 
 
+def without_index(text: str, suffix: str) -> str:
+    document = json.loads(text)
+    for table in document["tables"]:
+        table["indexes"] = [
+            index for index in table["indexes"] if not index["name"].endswith(suffix)
+        ]
+    return json.dumps(document)
+
+
+def with_column_type(text: str, column: str, type_name: str) -> str:
+    document = json.loads(text)
+    for table in document["tables"]:
+        table["columns"][column] = type_name
+    return json.dumps(document)
+
+
+async def check_on_session(facade: FakeFacade, text: str) -> None:
+    async def fetch_value(query: str) -> Any:
+        return text
+
+    await start_table(
+        TableDeclaration.of_driver(facade),
+        migrations.table_schema(facade),
+        run_migrations=False,
+        fetch_value=fetch_value,
+        session=_unused_session,
+    )
+
+
+async def test_when_an_index_is_missing__then_both_paths_warn_alike(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    facade = FakeFacade("result_backend")
+    schema = answer_catalog(facade, None)
+    text = without_index(facade.connection_.rows[0]["catalog"], "_updated_at_idx")
+    facade.connection_.rows = [{"catalog": text}]
+
+    with caplog.at_level(logging.WARNING):
+        await start_port(facade)
+        on_port = package_warnings(caplog)
+        caplog.clear()
+        await check_on_session(facade, text)
+        on_session = package_warnings(caplog)
+
+    assert on_port == on_session
+    (warning,) = on_port
+    assert f"{schema.name}: step 3 has not fully run" in warning
+
+
+async def test_when_a_column_differs__then_both_paths_warn_alike(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    facade = FakeFacade("result_backend")
+    answer_catalog(facade, None)
+    text = with_column_type(facade.connection_.rows[0]["catalog"], "task_id", "text")
+    facade.connection_.rows = [{"catalog": text}]
+
+    with caplog.at_level(logging.WARNING):
+        await start_port(facade)
+        on_port = package_warnings(caplog)
+        caplog.clear()
+        await check_on_session(facade, text)
+        on_session = package_warnings(caplog)
+
+    assert on_port == on_session
+    assert on_port
+    assert "task_id" in on_port[0]
+
+
+async def test_a_driver_with_its_own_methods_reads_the_catalog_through_fetch_row() -> (
+    None
+):
+    class Subclass(FakeFacade):
+        """Not the exact class: its startup is the driver's own."""
+
+    facade = Subclass("broker")
+    schema = migrations.table_schema(facade)
+    facade.row = {"catalog": catalog_text(schema, len(schema.steps))}
+
+    await facade.on_startup()
+
+    assert facade.data_calls == [("fetch_row", (catalog_statement(schema),), {})]
+    assert facade.handle_calls == 0
+
+
+async def test_a_migrating_session_runs_what_the_port_runs() -> None:
+    port = FakeFacade("result_backend", run_migrations=True)
+    schema = answer_catalog(port, 1)
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch_value(query: str, *values: Any) -> Any:
+        return catalog_text(schema, 1)
+
+    async def execute(query: str, *values: Any) -> Any:
+        executed.append((query, values))
+
+    @asynccontextmanager
+    async def session() -> AsyncGenerator[Session, None]:
+        yield Session(fetch_value=fetch_value, execute=execute)
+
+    await start_port(port)
+    await start_table(
+        TableDeclaration.of_driver(port),
+        schema,
+        run_migrations=True,
+        fetch_value=fetch_value,
+        session=session,
+    )
+
+    assert executed == port.connection_.calls[1:]
+
+
 # --- a start that migrates ----------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("kind", "done"),
+    [
+        ("broker", 0),
+        ("broker", 1),
+        ("result_backend", 0),
+        ("result_backend", 1),
+        ("result_backend", 2),
+        ("scheduler_source", 0),
+    ],
+)
 async def test_when_a_step_is_pending__then_the_steps_run_in_one_transaction(
     kind: str,
+    done: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     facade = FakeFacade(kind, run_migrations=True)
-    schema = answer_catalog(facade, 1)
+    schema = answer_catalog(facade, done)
 
     with caplog.at_level(logging.WARNING):
         await start_port(facade)
@@ -244,6 +368,13 @@ async def test_a_description_replaced_on_the_module_is_the_one_compared(
     await start_port(facade)
 
     assert facade.connection_.calls == [(catalog_statement(other), ())]
+
+
+async def test_a_driver_that_is_not_on_the_port_is_refused() -> None:
+    driver: Any = object()
+
+    with pytest.raises(TypeError, match="not a facade on the driver port"):
+        await start_port(driver)
 
 
 # --- the lend and the deadline ------------------------------------------------

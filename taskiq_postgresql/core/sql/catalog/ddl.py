@@ -269,6 +269,26 @@ def declared_step_script(table: Union[str, Identifier], step: DeclaredStep) -> s
     )
 
 
+def declared_step_typed_script(
+    table: Union[str, Identifier], step: DeclaredStep
+) -> Script:
+    """
+    Return the statements of a step as a typed script.
+
+    The text is the one ``declared_step_script`` returns, so the two cannot
+    differ. A step that declares nothing gives an empty script, which a caller
+    skips by its ``text``: a script is always truthy.
+
+    Args:
+        table: The table, as configured or already checked.
+        step: The step.
+
+    Returns:
+        The script, to run in one call without parameters.
+    """
+    return Script(declared_step_script(table, step))
+
+
 class RelationsExistQuery(QueryBase):
     """
     Query telling whether a table and every index it gets all exist.

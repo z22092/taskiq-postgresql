@@ -11,11 +11,11 @@ from the one callable the facade passes, when the handle opens.
 
 import asyncio
 from collections.abc import Callable
-from typing import Any, Final, Optional
+from typing import Any, Final, Optional, Protocol
 
 from taskiq_postgresql.core.port.errors import connection_error
 from taskiq_postgresql.core.port.handle import DriverBase, HandleBase
-from taskiq_postgresql.core.port.protocol import Listener
+from taskiq_postgresql.core.port.protocol import Driver, Listener
 from taskiq_postgresql.core.sql import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
@@ -23,12 +23,20 @@ from taskiq_postgresql.utils.dsn import Dsn
 LISTEN_NOT_OPEN: Final = "the LISTEN connection is not open"
 
 
+class _PortAdapter(Driver, Protocol):
+    """An adapter the core drives: it encodes and decodes, and makes handles."""
+
+    def acquire(self, dsn_source: Dsn) -> HandleBase[Any, Any]:
+        """Return the handle for ``dsn_source``."""
+        ...
+
+
 class HandleHold:
     """The handle a query facade holds, and the adapter that made it."""
 
     def __init__(
         self,
-        make_adapter: Callable[[], DriverBase],
+        make_adapter: Callable[[], _PortAdapter],
         dsn_source: Dsn,
     ) -> None:
         """
@@ -43,7 +51,7 @@ class HandleHold:
         self._make_adapter = make_adapter
         self._dsn_source = dsn_source
         self._handle: Optional[HandleBase[Any, Any]] = None
-        self._adapter: Optional[DriverBase] = None
+        self._adapter: Optional[_PortAdapter] = None
         self._lock: Optional[asyncio.Lock] = None
         self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -73,7 +81,7 @@ class HandleHold:
     async def enter(
         self,
         timeout: Optional[float],
-    ) -> tuple[HandleBase[Any, Any], DriverBase]:
+    ) -> tuple[HandleBase[Any, Any], Driver]:
         """
         Hold a handle with its native pool made; do nothing when one is held.
 
@@ -100,7 +108,7 @@ class HandleHold:
                 held = await self._open(timeout)
             return held
 
-    def _held(self) -> Optional[tuple[HandleBase[Any, Any], DriverBase]]:
+    def _held(self) -> Optional[tuple[HandleBase[Any, Any], Driver]]:
         handle, adapter = self._handle, self._adapter
         if handle is None or adapter is None:
             return None
@@ -118,7 +126,7 @@ class HandleHold:
     async def _open(
         self,
         timeout: Optional[float],
-    ) -> tuple[HandleBase[Any, Any], DriverBase]:
+    ) -> tuple[HandleBase[Any, Any], Driver]:
         adapter = self._make_adapter()
         handle = adapter.acquire(self._dsn_source)
         try:
