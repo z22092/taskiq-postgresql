@@ -297,10 +297,13 @@ class FakeFacade(QueryDriver):
         self.data_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self.session_calls: list[Call] = []
         self.row: Optional[dict[str, Any]] = None
+        self.opened_pool: Optional[object] = None
+        self.shutdowns = 0
 
     @property
-    def pool(self) -> None:
-        """Nothing is ever opened."""
+    def pool(self) -> Optional[object]:
+        """What a test says is open: ``None`` until it sets ``opened_pool``."""
+        return self.opened_pool
 
     async def port_handle(self) -> tuple[Any, Any]:
         """Count the call and return the handle and the codec."""
@@ -373,4 +376,4 @@ class FakeFacade(QueryDriver):
 
     @override
     async def on_shutdown(self) -> None:
-        return None
+        self.shutdowns += 1
