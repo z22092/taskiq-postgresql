@@ -38,10 +38,12 @@ async def bounded(
         abort: wakes the wait of ``answer`` up, without closing anything.
 
     Returns:
-        The result of ``answer``.
+        The result of ``answer``; also when it came in after ``timeout``, while
+        ``abort`` was ending the wait.
 
     Raises:
-        asyncio.TimeoutError: if no answer came within ``timeout`` seconds.
+        asyncio.TimeoutError: if no answer came within ``timeout`` seconds and
+            the wait ended with an error or was cancelled.
     """
     if timeout is None:
         return await answer
@@ -51,9 +53,21 @@ async def bounded(
     finally:
         if not task.done():
             await _give_up(task, abort)
-    if not done:
+    if not done and not _finished_well(task):
         raise AsyncTimeoutError
     return task.result()
+
+
+def _finished_well(task: Future[Any]) -> bool:
+    """
+    Tell whether ``task`` ended with a result while the wait was given up.
+
+    The reply can reach the connection in the very iteration the deadline
+    passes, so the abort lets the wait end with a value. Dropping it would
+    lose what the statement already did: a claim's ``DELETE`` has taken its
+    row.
+    """
+    return task.done() and not task.cancelled() and task.exception() is None
 
 
 async def _give_up(task: Future[Any], abort: Callable[[], Awaitable[None]]) -> None:
