@@ -517,6 +517,8 @@ def test_the_lease_timeout_is_per_facade(
     driver: Any = exact_facade(name)
     driver.query_timeout = query_timeout
 
-    # psqlpy's pool has no wait of its own: a deadline here would be new.
-    expected = None if name == "psqlpy" else query_timeout
+    # Only asyncpg bounds the wait by ``query_timeout``. psqlpy's pool has no
+    # wait of its own and psycopg's has one (its ``timeout`` option): a
+    # deadline here would be new.
+    expected = query_timeout if name == "asyncpg" else None
     assert driver.port_lease_timeout == expected

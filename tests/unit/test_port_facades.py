@@ -234,8 +234,9 @@ class Stand(NamedTuple):
     port_module: str
     port_class: str
     install: Callable[[pytest.MonkeyPatch, ModuleType], tuple[Pools, Connections]]
-    # Whether the facade bounds its wait for a connection by ``query_timeout``;
-    # psqlpy's pool has no such wait, and the facade adds none.
+    # Whether the facade bounds its wait for a connection by ``query_timeout``:
+    # asyncpg does. psqlpy's pool has no such wait, and psycopg's has its own
+    # (the ``timeout`` option of the pool), which the facade leaves alone.
     bounds_the_wait: bool = True
 
 
@@ -340,6 +341,7 @@ STANDS = [
         "taskiq_postgresql.drivers._psycopg_port",
         "PsycopgPortDriver",
         _install_psycopg,
+        bounds_the_wait=False,
     ),
     Stand(
         "psqlpy",
@@ -633,11 +635,31 @@ async def test_a_connection_is_lent_for_query_timeout(facades: Facades) -> None:
     driver.query_timeout = QUERY_TIMEOUT
     async with driver, driver.connection() as connection:
         assert connection is facades.pools.made[0].lent[0]
-        # A pool that has no such wait is asked for none: ``None``, not a
-        # deadline that would be new.
+        # A pool that has its own wait, or none, is asked for none: ``None``,
+        # not a deadline that would be new.
         assert connection.timeout == (
             QUERY_TIMEOUT if facades.bounds_the_wait else None
         )
+    await driver.on_shutdown()
+
+
+@pytest.mark.anyio
+async def test_both_paths_ask_the_pool_for_the_same_wait(facades: Facades) -> None:
+    driver = facades.query()
+    driver.query_timeout = QUERY_TIMEOUT
+    expected = QUERY_TIMEOUT if facades.bounds_the_wait else None
+
+    async with driver:
+        # The driver's own path, then the port's, with the wait the facade
+        # tells the core to lend for.
+        async with driver.connection():
+            pass
+        handle, _ = await driver.port_handle()
+        async with handle.connection(timeout=driver.port_lease_timeout):
+            pass
+
+    assert driver.port_lease_timeout == expected
+    assert [lent.timeout for lent in facades.pools.made[0].lent] == [expected] * TWICE
     await driver.on_shutdown()
 
 
