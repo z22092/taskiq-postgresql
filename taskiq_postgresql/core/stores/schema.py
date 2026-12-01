@@ -17,10 +17,10 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Optional, TypeVar, Union
 
-from taskiq_postgresql.core.port.facade import port_of
+from taskiq_postgresql.core.port.facade import PortFacade, port_of
 from taskiq_postgresql.core.sql.catalog import PrimaryKeyColumn, database_read
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
-from taskiq_postgresql.core.stores.port_calls import PortFacade, fetch_first
+from taskiq_postgresql.core.stores.port_calls import fetch_first
 from taskiq_postgresql.utils import get_db_driver
 
 if TYPE_CHECKING:

@@ -1,20 +1,21 @@
 """
 One statement on the driver port, as the stores and the startup flow send it.
 
-A facade that runs on the port hands out its handle and its codec
-(``PortFacade``); a call lends one connection, encodes the values by the types
-of the statement, runs it and decodes the rows. The module names no driver.
+A facade that runs on the port hands out its handle and its codec (the
+``PortFacade`` of ``taskiq_postgresql.core.port.facade``); a call lends one
+connection, encodes the values by the types of the statement, runs it and
+decodes the rows. The module names no driver.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Any, Optional, Protocol, runtime_checkable
+from typing import Any, Optional
 
 from taskiq_postgresql.core.port.codec import binds, rows
 from taskiq_postgresql.core.port.deadlines import bounded
-from taskiq_postgresql.core.port.handle import HandleBase
+from taskiq_postgresql.core.port.facade import PortFacade
 from taskiq_postgresql.core.port.protocol import Connection, Driver, Row
 from taskiq_postgresql.core.sql import Statement
 from taskiq_postgresql.core.sql.identifier import excerpt
@@ -23,25 +24,6 @@ logger = logging.getLogger(__name__)
 
 # What the first row is until the query has returned, None being an answer too.
 _NOT_READ: Any = object()
-
-
-@runtime_checkable
-class PortFacade(Protocol):
-    """What a facade on the port gives the core: its deadlines and its handle."""
-
-    @property
-    def query_timeout(self) -> Optional[float]:
-        """Seconds a query may take before it is aborted; ``None`` for no deadline."""
-        ...
-
-    @property
-    def port_lease_timeout(self) -> Optional[float]:
-        """Seconds the lend of a connection may wait; ``None`` for no deadline."""
-        ...
-
-    async def port_handle(self) -> tuple[HandleBase[Any, Any], Driver]:
-        """Open the handle, if it is not open, and return it with its codec."""
-        ...
 
 
 async def fetch_first(

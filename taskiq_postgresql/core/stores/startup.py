@@ -29,6 +29,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Protocol
 
 from taskiq_postgresql.core.port.codec import binds, rows
+from taskiq_postgresql.core.port.facade import PortFacade
 from taskiq_postgresql.core.sql import Script, Statement
 from taskiq_postgresql.core.sql.catalog import (
     CreateIndexQuery,
@@ -39,7 +40,7 @@ from taskiq_postgresql.core.sql.catalog import (
     declared_step_typed_script,
 )
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
-from taskiq_postgresql.core.stores.port_calls import PortFacade, fetch_first
+from taskiq_postgresql.core.stores.port_calls import fetch_first
 from taskiq_postgresql.exceptions import HOW_TO_MIGRATE, SchemaNotReadyError
 
 if TYPE_CHECKING:

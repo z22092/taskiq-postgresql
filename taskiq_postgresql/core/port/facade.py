@@ -8,7 +8,10 @@ keeps the path that calls the driver's own methods.
 """
 
 from inspect import getattr_static
-from typing import Any, Final, Optional, TypeVar
+from typing import Any, Final, Optional, Protocol, TypeVar, runtime_checkable
+
+from taskiq_postgresql.core.port.handle import HandleBase
+from taskiq_postgresql.core.port.protocol import Driver
 
 DATA_METHODS: Final = (
     "insert",
@@ -24,6 +27,26 @@ DATA_METHODS: Final = (
 
 _ORIGINALS: Final = "_port_originals"
 
+
+@runtime_checkable
+class PortFacade(Protocol):
+    """What a facade on the port gives the core: its deadlines and its handle."""
+
+    @property
+    def query_timeout(self) -> Optional[float]:
+        """Seconds a query may take before it is aborted; ``None`` for no deadline."""
+        ...
+
+    @property
+    def port_lease_timeout(self) -> Optional[float]:
+        """Seconds the lend of a connection may wait; ``None`` for no deadline."""
+        ...
+
+    async def port_handle(self) -> tuple[HandleBase[Any, Any], Driver]:
+        """Open the handle, if it is not open, and return it with its codec."""
+        ...
+
+
 C = TypeVar("C", bound=type)
 
 
@@ -32,7 +55,8 @@ def port_facade(cls: C) -> C:
     Mark ``cls`` as a facade over the port, and remember its data methods.
 
     Args:
-        cls: the driver class; subclasses are not facades.
+        cls: the driver class, which must satisfy ``PortFacade``; subclasses
+            are not facades.
 
     Returns:
         ``cls`` itself.
@@ -51,9 +75,12 @@ def port_facade(cls: C) -> C:
     return cls
 
 
-def port_of(driver: Any) -> Optional[Any]:
+def port_of(driver: Any) -> Optional[PortFacade]:
     """
     Return ``driver`` if it may be used through the port, else ``None``.
+
+    What makes a class a facade is ``port_facade``, whose argument must satisfy
+    ``PortFacade``; the structure is not checked again here.
 
     Args:
         driver: what a component holds as its driver.
