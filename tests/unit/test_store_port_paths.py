@@ -729,6 +729,35 @@ async def test_a_swapped_driver__builds_its_statements_for_its_own_table(
     assert "first_table" not in text
 
 
+async def test_a_store_with_two_builders__keeps_what_each_built_for_its_driver() -> None:
+    first, second = FakeFacade("broker", "first_table"), FakeFacade("broker", "second")
+    held = [first]
+    store = store_over(held)
+    built: list[str] = []
+
+    def one(declaration: Any) -> str:
+        built.append("one")
+        return f"one {declaration.table.name}"
+
+    def two(declaration: Any) -> str:
+        built.append("two")
+        return f"two {declaration.table.name}"
+
+    # Alternating between builders must not make either one build again.
+    assert store._prepared(one) == "one first_table"
+    assert store._prepared(two) == "two first_table"
+    assert store._prepared(one) == "one first_table"
+    assert store._prepared(two) == "two first_table"
+    assert built == ["one", "two"]
+
+    held[0] = second
+
+    # A driver of its own declares a table of its own: both build again.
+    assert store._prepared(one) == "one second"
+    assert store._prepared(two) == "two second"
+    assert built == ["one", "two", "one", "two"]
+
+
 # The errors a lend gives, per driver: the same type as the facade's own methods.
 
 
