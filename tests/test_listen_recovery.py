@@ -42,9 +42,10 @@ HEALTH_CHECK = 0.3
 # connect or a claim took over 0.5 s; short enough for a test to wait for a
 # silent connection to be given up.
 QUERY_TIMEOUT = 2.0
-# Room on top of the waits a test adds up: psycopg takes up to 1 s to wake a
-# wait it gave up, the connect or claim after a given-up one may take up to
-# QUERY_TIMEOUT on a busy machine, and that machine schedules late.
+# Room on top of the waits a test adds up: a driver that aborts gets up to
+# ABORT_WAIT (1 s) to end a wait it gave up, the connect or claim after a
+# given-up one may take up to QUERY_TIMEOUT on a busy machine, and that machine
+# schedules late.
 SLACK = QUERY_TIMEOUT + 3.0
 # A value no test waits for.
 OUT_OF_THE_WAY = 60.0
@@ -682,12 +683,13 @@ async def test_when_a_health_check_is_cancelled_twice__then_no_error_is_left_unr
                 sent = link.listen_statements
                 await eventually(lambda: link.listen_statements > sent, timeout=3)
                 reading.cancel()
-                # Lets the first cancellation run into _give_up(), so that the
-                # second one stops it there; without this both land at once.
+                # Lets the first cancellation run into the deadline's _give_up
+                # (core/port/deadlines.py), so that the second one stops it
+                # there; without this both land at once.
                 await asyncio.sleep(0)
                 reading.cancel()
                 await asyncio.gather(reading, return_exceptions=True)
-                # The probe ends on the socket shut down by the first cancellation.
+                # The probe ends on the connection the first cancellation aborted.
                 await asyncio.sleep(0.5)
                 del reading
                 # asyncio reports an unread error once the task is collected,

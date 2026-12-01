@@ -63,7 +63,8 @@ driver for `LISTEN`.
   attribute (seconds; `None`, the default, waits for as long as it takes) is
   set by the broker on its own driver. asyncpg and psycopg bound `fetch_row`
   and `on_shutdown` by it, and `fetch_row` raises `asyncio.TimeoutError` when
-  it runs out. psqlpy does not bound its claims, since it can neither cancel
+  it runs out, at most `ABORT_WAIT` (1 second, `core/port/deadlines.py`) after
+  `query_timeout`. psqlpy does not bound its claims, since it can neither cancel
   a query on the server nor drop one pooled connection; its close returns at
   once.
 - `ListenDriver` owns the connection that listens on the channel (for psqlpy,
@@ -85,6 +86,41 @@ name to a class. `drivers/__init__.py` imports a driver module only when
 `ImportError` naming `taskiq-postgresql[<driver>]`, and an unknown name raises
 `ValueError`.
 
+### The driver port
+
+`taskiq_postgresql/core/port/` is what the core needs from a driver, kept
+apart from the three drivers. `protocol.py` holds the protocols: a `Driver`
+encodes and decodes values by `ParamType` and hands out a `Handle` per
+connection source, a `Handle` lends `Connection` objects and builds
+`Listener` objects, and `Capabilities` declares what a driver can do (`abort`:
+drop one connection without waiting for the server). `handle.py` is the base
+every adapter builds on: it counts its holders, resolves the connection source
+once, builds the native pool on first use and closes it when the last holder
+lets go. `deadlines.py` bounds one answer (`bounded` wakes a stuck wait up
+with the adapter's `abort`, then gives it `ABORT_WAIT` to end), `health.py`
+holds the `LISTEN` health check (`notifications` probes a listener that fell
+idle), `errors.py` builds a connection error with neither the connection
+string nor its password in it, `codec.py` applies a driver's `encode` and
+`decode` by the types of a `Statement`, and `facade.py` tells the exact
+facade class (`port_facade`, `port_of`) from a subclass or a swapped method.
+
+`Listener.receive(*, idle)` yields each payload, and `None` after `idle`
+seconds without one, so the health loop lives in the core and not in each
+driver. The port is internal in this release; its names and signatures may
+change without notice.
+
+Each driver has an adapter, `drivers/_asyncpg_port.py`,
+`drivers/_psycopg_port.py` and `drivers/_psqlpy_port.py`, and the facade
+classes of `drivers/_asyncpg.py`, `_psycopg.py` and `_psqlpy.py` run on its
+handle, through the holds in `drivers/_facade.py`. The stores
+(`core/stores/`) have two paths. When `port_of(driver)` returns the driver, as
+it does for the exact facade class, they send each statement through
+`core/stores/port_calls.py` (`fetch_first`, `fetch_rows`,
+`execute_statement`) and run startup through `start_port`. A third-party
+driver, a subclass of a facade, or a facade with a method replaced on its
+class or instance keeps the path that calls the driver's own methods. A failed
+startup closes what it opened before it raises, on both paths.
+
 ### The three drivers
 
 | | asyncpg (`drivers/_asyncpg.py`) | psqlpy (`drivers/_psqlpy.py`) | psycopg (`drivers/_psycopg.py`) |
@@ -93,7 +129,7 @@ name to a class. `drivers/__init__.py` imports a driver module only when
 | JSONB values | dict -> JSON text (`pydantic_core.to_json`) | wrapped in `psqlpy.extra_types.JSONB` (JSON text is parsed first) | dict -> JSON text (`pydantic_core.to_json`) |
 | UUID values | `UUID` -> hex text | text -> `uuid.UUID` | `UUID` -> hex text |
 | Listen | `asyncpg.connect` + `add_listener` callback into a queue; a termination listener ends the iteration when the connection closes | pool `listener()`; `add_callback` with a no-op registers the channel, `LISTEN <channel>` on the listener's connection subscribes before `on_startup()` returns (psqlpy sends its own only on the first read), and a task iterates the listener into a queue, then queues the error that ended it | autocommit connection, `LISTEN <channel>`, then `notifies(timeout=health_check_interval)` in rounds, with no notify handler |
-| Bounded waits (`query_timeout`) | `pool.acquire(timeout=...)`, `fetchrow(timeout=...)`; a close that runs out aborts the connections (`terminate()`) | the startup `LISTEN`, the LISTEN health check and its close only | `_answered_within` shuts the socket down and closes the connection when a query runs out; `pool.close(timeout=...)` |
+| Bounded waits (`query_timeout`) | `pool.acquire(timeout=...)`; `bounded` terminates the connection when a query runs out; a close that runs out aborts the connections (`terminate()`) | the startup `LISTEN`, the LISTEN health check and its close only | `bounded` shuts the connection's socket down, through a duplicate of its descriptor, when a query runs out, and the connection is closed afterwards; `pool.close(timeout=...)` |
 
 The broker is the only place a payload is parsed: `_read_notified_ids` in
 `broker.py` reads the message id with `_parse_message_id`. A payload that is
@@ -101,11 +137,15 @@ not an integer from 1 to 2147483647, the range of the broker's `id` column,
 is logged, cut to its first 64 characters (`_payload_excerpt`) because any
 role that can connect can notify the channel, and skipped.
 
-asyncpg and psycopg shape their bind parameters with the shared
-`encode_params` in `drivers/_params.py`; psqlpy has its own
-`encode_psqlpy_params`. Both pair columns and values with
-`zip(..., strict=True)`, so a count mismatch raises `ValueError` before
-anything reaches the server.
+On the port, each adapter shapes a bind by its `ParamType` (`encode_value` and
+`decode_value` in `drivers/_params.py` for asyncpg and psycopg,
+`encode_psqlpy_value` in `drivers/_psqlpy_port.py`), and `binds` in
+`core/port/codec.py` pairs the values with the statement's parameters, so a
+count mismatch raises `ValueError` before anything reaches the server. The
+drivers' own methods, which the other path calls, shape their parameters with
+the shared `encode_params` in `drivers/_params.py` (asyncpg and psycopg) or
+`encode_psqlpy_params` (psqlpy), pairing columns and values with
+`zip(..., strict=True)`.
 
 ## SQL
 
