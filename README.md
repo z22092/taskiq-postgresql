@@ -275,6 +275,40 @@ pick what runs the cleanup:
 | **built-in timer** | `result_ttl` only (`cleanup_interval` keeps its default) | In every process that calls `broker.startup()`: workers, `taskiq scheduler` and any client that starts the broker; a lock lets one delete at a time | you run no scheduler |
 | **your own call** | `result_ttl` and `cleanup_interval=None`, and `await result_backend.cleanup()` after `startup()` | Where and when you call it | another scheduler already drives your jobs |
 
+**What every path shares.**
+
+- `result_ttl` measures the time since the row was last written, not since it
+  was created. Storing a result and storing progress both renew the clock (the
+  `updated_at` column), so a task that reports progress for an hour is not
+  deleted while it does. It applies to every row of the table, so give the
+  backend a table of its own. The broker's table is never touched.
+- A run deletes the oldest rows first, `cleanup_batch_size` at a time, and goes
+  on while a batch is full. Only one process runs a batch at a time (an
+  advisory lock, held for one statement); a process that finds another batch
+  running deletes nothing that time. Between two batches of one run another
+  process can take the lock, so the batches of two runs interleave: every row
+  is still deleted once. A row another transaction has locked is left for the
+  next run. A run that deleted rows logs how many at `INFO`, never a task id.
+- `result_ttl` needs the `DELETE` privilege ([Privileges](#privileges)).
+- A failed run is reported by the type of the error, the type of its cause when
+  it has one (psycopg and psqlpy wrap every error in their own), and a SQLSTATE
+  when the error or its cause carries one, such as `42501` for a missing
+  privilege. Never its message, which can hold a connection string or a row.
+  The timer logs it as a warning; the scheduled task raises it.
+
+Adding the `updated_at` column is step 3 of the results table. Rows written
+before it count from the moment the step ran, so nothing is deleted the day
+the release is installed: the oldest of them goes `result_ttl` after the step.
+They all carry the same time, so the first run after `result_ttl` has passed
+deletes the whole backlog at once, batch after batch with no pause between
+them: on a large table that is a burst of WAL, replication lag and vacuum work.
+A smaller `cleanup_batch_size` keeps each statement short but adds no pause. To
+choose when it happens, use `register_cleanup` with a `cron` in a quiet hour, or
+call `cleanup()` yourself then, with `cleanup_interval=None` in both cases.
+A process still on 0.5.0 does not renew `updated_at` when it
+writes: upgrade every process that writes results before relying on
+`result_ttl`.
+
 **With `taskiq scheduler` (recommended).** `register_cleanup` registers the
 cleanup as a task with a `schedule` label, which `LabelScheduleSource` reads:
 
@@ -293,6 +327,7 @@ from taskiq_postgresql import (
 
 result_backend = PostgresqlResultBackend(
     dsn=os.environ["POSTGRESQL_URL"],
+    run_migrations=True,
     result_ttl=timedelta(days=7),
     cleanup_interval=None,
 )
@@ -318,13 +353,21 @@ taskiq scheduler app:scheduler
   and `cleanup_interval=None`, and raises otherwise. The scheduled task
   replaces the built-in timer, which starts in every process that calls
   `broker.startup()` and would run beside the task in all of them.
-- `cron` is read in UTC. `cron_offset` takes a time zone name
-  (`"Europe/Lisbon"`) or a `timedelta` added to the clock. `register_cleanup`
-  does not check `cron`: `taskiq scheduler` logs a warning and never sends the
-  task for a `cron` it cannot parse.
+- `cron` is read in UTC and is checked when `register_cleanup` is called. Write
+  five fields separated by single spaces, numbers only, and Sunday as 0:
+  `*` as a whole field, `*/n`, a range such as `1-5` (ascending), `a-b/n`, or a
+  comma list of those. Anything else (day names, `7` for Sunday, a number out
+  of range, `*/0`, a range such as `5-1`, `*` inside a list) raises
+  `ValueError`. A day of month that none of the listed months has, such as `31`
+  in February, is not refused and never runs.
+- `cron_offset` takes a time zone name (`"Europe/Lisbon"`) or a `timedelta`
+  added to the clock. The name is checked with Python's `zoneinfo` when
+  `register_cleanup` runs, so that process needs a tz database: the system's,
+  or the `tzdata` package where there is none, such as Windows or Alpine. A
+  duration string such as `"PT1H"` is refused: pass a `timedelta`.
 - Run one `taskiq scheduler`: it kicks one message per tick and one worker runs
-  it. If two schedulers run, the cleanup's lock lets one delete and the other
-  returns 0.
+  it. If two schedulers run, each tick kicks two cleanups; the lock lets one
+  statement run at a time, so no row is deleted twice.
 - The task's count is stored as a result like any other, and `result_ttl`
   deletes it in time.
 - A scheduler takes several sources. With the Quickstart's
@@ -348,50 +391,23 @@ result_backend = PostgresqlResultBackend(
 )
 ```
 
-- `result_ttl` measures the time since the row was last written, not since it
-  was created. Storing a result and storing progress both renew the clock (the
-  `updated_at` column), so a task that reports progress for an hour is not
-  deleted while it does. It applies to every row of the table, so give the
-  backend a table of its own. The broker's table is never touched.
 - `startup()` starts a timer when both `result_ttl` and `cleanup_interval` are
   set, in every process that calls `broker.startup()`: workers,
   `taskiq scheduler` and any client that starts the broker. Its first run waits
   a random time of up to `cleanup_interval`, so workers started together do not
   all clean at once; after that it runs every `cleanup_interval`, and
-  `shutdown()` stops it. A failed run is logged as a warning with the type of
-  the error, the type of its cause when it has one (psycopg and psqlpy wrap
-  every error in their own), and a SQLSTATE when the error or its cause carries
-  one, such as `42501` for a missing privilege. Never its message, which can
-  hold a connection string or a row. The next run is tried.
-- A run deletes the oldest rows first, `cleanup_batch_size` at a time, and goes
-  on while a batch is full. Only one process runs a batch at a time (an
-  advisory lock, held for one statement); a process that finds another batch
-  running deletes nothing and waits for its next run. Between two batches of one
-  run another process can take the lock, so the batches of two runs interleave:
-  every row is still deleted once. A row another transaction has locked is left
-  for the next run. A run that deleted rows logs how many at `INFO`, never a
-  task id.
+  `shutdown()` stops it. A failed run is logged as a warning and the next run
+  is tried.
+
+**With your own call.** For a process that wants its own schedule (another
+scheduler that already runs your jobs):
+
 - `await result_backend.cleanup()` runs one cleanup and returns how many rows it
-  deleted, for a process that wants its own schedule (another scheduler that
-  already runs your jobs): call it after `startup()`, with
-  `cleanup_interval=None` so no timer runs too. It raises `ValueError` when
-  `result_ttl` is `None`.
-- `result_ttl` needs the `DELETE` privilege ([Privileges](#privileges)).
+  deleted: call it after `startup()`, with `cleanup_interval=None` so no timer
+  runs too. It raises `ValueError` when `result_ttl` is `None`.
 
-Adding the `updated_at` column is step 3 of the results table. Rows written
-before it count from the moment the step ran, so nothing is deleted the day
-the release is installed: the oldest of them goes `result_ttl` after the step.
-They all carry the same time, so the first run after `result_ttl` has passed
-deletes the whole backlog at once, batch after batch with no pause between
-them: on a large table that is a burst of WAL, replication lag and vacuum work.
-A smaller `cleanup_batch_size` keeps each statement short but adds no pause. To
-choose when it happens, use `register_cleanup` with a `cron` in a quiet hour, or
-call `cleanup()` yourself then, with `cleanup_interval=None` in both cases.
-A process still on 0.5.0 does not renew `updated_at` when it
-writes: upgrade every process that writes results before relying on
-`result_ttl`.
-
-Every write now also updates `updated_at`, so it is no longer a
+**Step 3 of the results table.** Every write now also updates `updated_at`, so
+it is no longer a
 [HOT update](https://www.postgresql.org/docs/current/storage-hot.html): expect
 more index writes and a little more bloat on a table with many rewrites of
 the same row.

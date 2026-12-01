@@ -363,14 +363,15 @@ All columns but the broker's `channel` and the result backend's `result` and
 `progress` are `NOT NULL`; `created_at`, `updated_at` and `not_before` default
 to `NOW()`. The results table's `updated_at` is renewed by every upsert (the
 `SET` of both lists it), so it is the time of the last write; `result_ttl` and
-`cleanup()` delete by it, and the btree index on it serves the cleanup. A row
-that existed before step 3 got the time the step ran. A row stored by 0.4.x has
+`cleanup()` delete by it, and the btree index on it serves the cleanup.
+`register_cleanup` schedules `cleanup()` as a taskiq task that
+`LabelScheduleSource` reads. A row that existed before step 3 got the time the
+step ran. A row stored by 0.4.x has
 no `channel`. A row of the results table holds a result, a progress report or
 both, each written by its own upsert; only a row with `result IS NOT NULL` is a
 ready result. `progress` is UTF-8 JSON (`TaskProgress.model_dump_json()`),
 whatever the backend's `serializer` is, and `keep_results=False` deletes the
-row, progress included, when a result is read. `register_cleanup` schedules
-`cleanup()` as a taskiq task that `LabelScheduleSource` reads.
+row, progress included, when a result is read.
 
 ### Queries by operation
 
