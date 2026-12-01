@@ -117,6 +117,46 @@ async def test_when_abort_raises__then_the_task_is_still_cancelled() -> None:
     assert task.cancelled()
 
 
+async def test_when_the_answer_lands_inside_the_abort_window__then_it_is_returned() -> (
+    None
+):
+    woken = asyncio.Event()
+
+    async def answer() -> int:
+        await woken.wait()
+        return ANSWER
+
+    async def abort() -> None:
+        # The reply was already on its way: the abort lets the wait finish
+        # with a value instead of an error.
+        woken.set()
+
+    # A claim's DELETE has taken its row once the answer is read: throwing the
+    # value away would lose the row.
+    assert await bounded(answer(), 0.05, abort) == ANSWER
+
+
+async def test_when_the_answer_fails_inside_the_abort_window__then_it_times_out() -> (
+    None
+):
+    never: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await bounded(never, 0.05, Abort(wakes=never))
+
+
+async def test_when_the_answer_is_cancelled_in_the_window__then_it_times_out() -> (
+    None
+):
+    never: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def abort() -> None:
+        never.cancel()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await bounded(never, 0.05, abort)
+
+
 def _plant_unread_error(loop: asyncio.AbstractEventLoop) -> None:
     async def fail() -> None:
         msg = "unread"
