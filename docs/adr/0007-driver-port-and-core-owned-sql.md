@@ -102,3 +102,9 @@ class Driver(Protocol):
   conformance tests; it never builds SQL.
 - A driver without `abort` cannot bound a query on the server; ADR 0009 says
   what that costs psqlpy.
+
+## Amendment
+
+- `Listener.receive(*, idle)` replaces `__aiter__`: it yields each payload, and
+  `None` after `idle` seconds without one, so the health loop lives in the
+  core (`core/port/health.py`) and not in each driver.
