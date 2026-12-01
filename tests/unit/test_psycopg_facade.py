@@ -1,0 +1,380 @@
+"""
+What only the psycopg facades do, with no database.
+
+The pool and the connections are stand-ins put where the adapter looks them
+up. ``test_port_facades.py`` covers what every facade does with its handle;
+here are the errors the query facade converts, the deadline of ``fetch_row``
+and the first ``LISTEN`` of the listen facade, which the other drivers do not
+have.
+"""
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+import pytest
+
+pytest.importorskip("psycopg")
+
+from psycopg import OperationalError
+
+from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
+from taskiq_postgresql.drivers import _psycopg, _psycopg_port
+from taskiq_postgresql.exceptions import DatabaseConnectionError
+from tests.helpers import word
+from tests.unit.test_port_facades import (
+    FakePsycopgPool,
+    _install_psycopg,
+)
+
+pytestmark = pytest.mark.anyio
+
+
+class Cursor:
+    """A cursor whose ``execute`` answers with a row, or never does."""
+
+    def __init__(self, connection: "Connection") -> None:
+        self._connection = connection
+        self.rownumber: Optional[int] = None
+
+    async def execute(self, query: str, params: Any = None) -> "Cursor":
+        """Wait until the connection is shut down, or answer with the row."""
+        if self._connection.hangs:
+            await self._connection.woken.wait()
+            msg = "the socket was shut down"
+            raise OSError(msg)
+        self.rownumber = 0
+        return self
+
+    async def fetchone(self) -> dict[str, Any]:
+        """Return the row."""
+        return {"v": "x"}
+
+
+class Connection:
+    """A borrowed connection that records what the facade does to it."""
+
+    def __init__(self, events: list[str], *, hangs: bool) -> None:
+        self.events = events
+        self.hangs = hangs
+        self.woken = asyncio.Event()
+        self.closed = False
+
+    def cursor(self, *, row_factory: Any = None) -> Cursor:
+        """Return a cursor."""
+        return Cursor(self)
+
+    async def commit(self) -> None:
+        """Commit."""
+        self.events.append("commit")
+
+    async def close(self) -> None:
+        """Close."""
+        self.closed = True
+        self.events.append("close")
+
+
+class LendingPool(FakePsycopgPool):
+    """A pool that lends one ``Connection`` and says when it takes it back."""
+
+    def __init__(self, dsn: str, options: dict[str, Any]) -> None:
+        super().__init__(dsn, options)
+        self.events: list[str] = []
+        self.hangs = False
+        self.fail: Optional[Exception] = None
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        *,
+        timeout: Optional[float] = None,
+    ) -> AsyncGenerator[Connection, None]:
+        """Lend a connection, or fail as the pool does when it cannot."""
+        if self.fail is not None:
+            raise self.fail
+        connection = Connection(self.events, hangs=self.hangs)
+        self.lent.append(connection)  # type: ignore[arg-type]
+        try:
+            yield connection
+        finally:
+            self.events.append("returned")
+
+
+class Stand:
+    """The psycopg facades on stand-ins."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.pools, self.connections = _install_psycopg(monkeypatch, _psycopg)
+        self.shut_down: list[Any] = []
+        self.hang_listen: Optional[asyncio.Event] = None
+
+        def shut_down(connection: Any) -> None:
+            self.shut_down.append(connection)
+            if isinstance(connection, Connection):
+                connection.events.append("shut_down")
+                connection.woken.set()
+            elif self.hang_listen is not None:
+                # A socket that was shut down fails the LISTEN waiting on it;
+                # it does not answer it.
+                connection.fail_listen = OSError("the socket was shut down")
+                self.hang_listen.set()
+
+        monkeypatch.setattr(_psycopg_port, "_shut_down", shut_down)
+        # The stand's pools lend ``Connection``, which records what is done.
+        self._make_pool = _psycopg_port.AsyncConnectionPool
+        monkeypatch.setattr(_psycopg_port, "AsyncConnectionPool", self._lending)
+        self.hangs = False
+        self.fail: Optional[Exception] = None
+
+    def _lending(self, dsn: str, **options: Any) -> LendingPool:
+        made = self._make_pool(dsn, **options)
+        pool = LendingPool(dsn, made.options)
+        pool.hangs, pool.fail = self.hangs, self.fail
+        self.pools.made[-1] = pool
+        return pool
+
+    def query(self, dsn: str = "postgresql://user@localhost/db") -> Any:
+        """Build the query facade."""
+        key = PrimaryKeyColumn()
+        return _psycopg.PsycopgDriver(
+            dsn,
+            "t",
+            columns=[key, Column("v", "TEXT")],
+            primary_key=key,
+        )
+
+    def listen(self, dsn: str = "postgresql://user@localhost/db") -> Any:
+        """Build the listen facade."""
+        return _psycopg.PsycopgListenDriver(dsn, "channel")
+
+
+@pytest.fixture
+def stand(monkeypatch: pytest.MonkeyPatch) -> Stand:
+    return Stand(monkeypatch)
+
+
+# The pool.
+
+
+async def test_the_pool_is_made_closed_and_opened_by_the_first_borrow(
+    stand: Stand,
+) -> None:
+    driver = stand.query()
+
+    async with driver:
+        (pool,) = stand.pools.made
+        assert pool.opened == 0
+        async with driver.connection():
+            pass
+        async with driver.connection():
+            pass
+
+    assert pool.opened == 2  # noqa: PLR2004  # once per borrow: open() is a no-op when open
+    await driver.on_shutdown()
+
+
+async def test_when_the_pool_cannot_open__then_the_borrow_fails_redacted(
+    stand: Stand,
+) -> None:
+    password = word()
+    dsn = f"postgresql://u:{password}@localhost/d"
+    driver = stand.query(dsn)
+    async with driver:
+        stand.pools.made[0].open = _failing_open(dsn, password)  # type: ignore[method-assign]
+
+        with pytest.raises(DatabaseConnectionError) as raised:
+            async with driver.connection():
+                pass
+
+    assert str(raised.value) == "no worker for <connection string> as ***"
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    await driver.on_shutdown()
+
+
+def _failing_open(dsn: str, password: str) -> Any:
+    async def open_(*args: Any, **kwargs: Any) -> None:
+        msg = f"no worker for {dsn} as {password}"
+        raise OperationalError(msg)
+
+    return open_
+
+
+# The errors raised inside the block of connection().
+
+
+async def test_an_error_inside_the_block__is_a_connection_error_without_the_string(
+    stand: Stand,
+) -> None:
+    password = word()
+    dsn = f"postgresql://u:{password}@localhost/d"
+    driver = stand.query(dsn)
+    failed = OperationalError(f"server closed the connection for {dsn} as {password}")
+
+    with pytest.raises(DatabaseConnectionError) as raised:
+        async with driver, driver.connection():
+            raise failed
+
+    error = raised.value
+    assert type(error) is DatabaseConnectionError
+    assert str(error) == "server closed the connection for <connection string> as ***"
+    # Not chained: the converted error is shown alone. The context itself is
+    # set by the generator that received the original, and hidden by ``from None``.
+    assert error.__cause__ is None
+    assert error.__suppress_context__ is True
+    for text in (str(error), repr(error), *map(str, error.args)):
+        assert password not in text
+        assert dsn not in text
+    await driver.on_shutdown()
+
+
+async def test_an_error_that_is_not_the_drivers__is_converted_the_same_way(
+    stand: Stand,
+) -> None:
+    driver = stand.query()
+
+    with pytest.raises(DatabaseConnectionError, match="not a number") as raised:
+        async with driver, driver.connection():
+            msg = "not a number"
+            raise ValueError(msg)
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__ is True
+    await driver.on_shutdown()
+
+
+async def test_a_query_that_got_no_answer__passes_through_unchanged(
+    stand: Stand,
+) -> None:
+    driver = stand.query()
+    timeout = asyncio.TimeoutError()
+
+    with pytest.raises(asyncio.TimeoutError) as raised:
+        async with driver, driver.connection():
+            raise timeout
+
+    assert raised.value is timeout
+    await driver.on_shutdown()
+
+
+async def test_an_error_that_is_already_a_connection_error__passes_through_unchanged(
+    stand: Stand,
+) -> None:
+    driver = stand.query()
+    failed = DatabaseConnectionError("already redacted")
+
+    with pytest.raises(DatabaseConnectionError) as raised:
+        async with driver, driver.connection():
+            raise failed
+
+    assert raised.value is failed
+    await driver.on_shutdown()
+
+
+async def test_when_the_pool_cannot_lend__then_the_error_is_redacted_and_not_chained(
+    stand: Stand,
+) -> None:
+    password = word()
+    dsn = f"postgresql://u:{password}@localhost/d"
+    stand.fail = OperationalError(f"timeout reaching {dsn} as {password}")
+    driver = stand.query(dsn)
+
+    with pytest.raises(DatabaseConnectionError) as raised:
+        async with driver, driver.connection():
+            pass
+
+    assert str(raised.value) == "timeout reaching <connection string> as ***"
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    await driver.on_shutdown()
+
+
+# fetch_row() and its deadline.
+
+
+async def test_when_the_query_answers__then_the_row_comes_and_nothing_is_aborted(
+    stand: Stand,
+) -> None:
+    driver = stand.query()
+    driver.query_timeout = 1.0
+
+    row = await driver.fetch_row("SELECT 1")
+
+    assert row == {"v": "x"}
+    assert stand.shut_down == []
+    assert stand.pools.made[0].events == ["commit", "returned"]
+    await driver.on_shutdown()
+
+
+async def test_when_the_query_gets_no_answer__then_the_socket_is_shut_down_first(
+    stand: Stand,
+) -> None:
+    stand.hangs = True
+    driver = stand.query()
+    driver.query_timeout = 0.05
+
+    with pytest.raises(asyncio.TimeoutError):
+        await driver.fetch_row("SELECT 1")
+
+    pool = stand.pools.made[0]
+    (connection,) = pool.lent
+    # The two phases: the shutdown wakes the wait, and the connection is
+    # closed only once the wait has ended, before the pool can lend it again.
+    assert pool.events == ["shut_down", "close", "returned"]
+    assert stand.shut_down == [connection]
+    assert connection.closed
+    await driver.on_shutdown()
+
+
+async def test_a_query_that_got_no_answer__is_not_a_connection_error(
+    stand: Stand,
+) -> None:
+    stand.hangs = True
+    driver = stand.query()
+    driver.query_timeout = 0.05
+
+    with pytest.raises(asyncio.TimeoutError) as raised:
+        await driver.fetch_row("SELECT 1")
+
+    # The query's own timeout, which callers tell from a connection error.
+    assert not isinstance(raised.value, DatabaseConnectionError)
+    await driver.on_shutdown()
+
+
+# The first LISTEN of the listen facade.
+
+
+async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time(
+    stand: Stand,
+) -> None:
+    stand.hang_listen = stand.connections.hold_listen = asyncio.Event()
+    driver = stand.listen()
+    driver.query_timeout = 0.05
+
+    with pytest.raises(DatabaseConnectionError) as raised:
+        await driver.on_startup()
+
+    (connection,) = stand.connections.made
+    assert connection.is_closed()
+    assert stand.shut_down == [connection]
+    assert driver.connection is None
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    # An error type the broker already handles, with a text that says what
+    # went wrong and holds no connection string.
+    assert str(raised.value) == "the first LISTEN got no answer within 0.05 s"
+    await driver.on_shutdown()
+
+
+async def test_when_there_is_no_query_timeout__then_the_first_listen_waits(
+    stand: Stand,
+) -> None:
+    stand.connections.hold_listen = asyncio.Event()
+    driver = stand.listen()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(driver.on_startup(), 0.1)
+
+    assert stand.shut_down == []
+    assert stand.connections.made[0].is_closed()

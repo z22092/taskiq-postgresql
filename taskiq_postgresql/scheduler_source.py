@@ -234,6 +234,8 @@ class PostgresqlSchedulerSource(ScheduleSource):
         """
         Create the table and index for the schedules.
 
+        A failed startup closes what it opened, then raises the original error.
+
         Raises:
             TypeError: if the DSN callable returns ``None`` or an empty string.
             DatabaseConnectionError: if the connection to the database fails.

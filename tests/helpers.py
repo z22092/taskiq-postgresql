@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import os
 import random
 import signal
@@ -458,3 +459,20 @@ def assert_exited_cleanly(
     ):
         return
     assert script.returncode == 0, script.stderr
+
+
+def can_abort(driver: str) -> bool:
+    """
+    Whether ``driver`` declares that it can give one connection up.
+
+    Read from the capability the adapter declares, never from the name.
+
+    Args:
+        driver: The driver's name, as the ``driver`` fixture gives it.
+
+    Returns:
+        The adapter's ``capabilities.abort``.
+    """
+    module = importlib.import_module(f"taskiq_postgresql.drivers._{driver}_port")
+    adapter = getattr(module, f"{driver.capitalize()}PortDriver")
+    return bool(adapter.capabilities.abort)

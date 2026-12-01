@@ -13,17 +13,44 @@ migration code or a driver.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Optional, TypeVar, Union
 
+from taskiq_postgresql.core.port.facade import PortFacade, port_of
 from taskiq_postgresql.core.sql.catalog import PrimaryKeyColumn, database_read
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.core.stores.port_calls import fetch_first
 from taskiq_postgresql.utils import get_db_driver
 
 if TYPE_CHECKING:
     from taskiq_postgresql.abc.driver import QueryDriver
     from taskiq_postgresql.drivers import AsyncpgDriver, PsqlpyDriver, PsycopgDriver
     from taskiq_postgresql.migrations import Component, ComponentKind, TableSchema
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+async def close_quietly(closing: Awaitable[None]) -> None:
+    """
+    Await a close that runs while another error is on its way out.
+
+    A failed close must not hide the error that made it necessary, so it is
+    logged and dropped. Only the type name is logged: the text of a driver's
+    error may carry the connection string.
+
+    Args:
+        closing: The awaitable that closes a driver.
+    """
+    try:
+        await closing
+    except Exception as error:
+        logger.warning(
+            "Closing after a failed startup failed with %s",
+            type(error).__name__,
+        )
 
 
 def build_driver(
@@ -127,8 +154,18 @@ class SchemaStore:
         self.driver.component_kind = self.kind
 
     async def start(self) -> None:
-        """Check or migrate the table, by the driver's ``on_startup``."""
-        await self.driver.on_startup()
+        """
+        Check or migrate the table, by the driver's ``on_startup``.
+
+        A failed startup closes what it opened, then raises the original error.
+        """
+        try:
+            await self.driver.on_startup()
+        except BaseException:
+            # A caller may never call shutdown() after startup() raised, so the
+            # pool the driver opened would leak.
+            await close_quietly(self.driver.on_shutdown())
+            raise
 
     async def close(self) -> None:
         """Close the driver's pool."""
@@ -168,11 +205,48 @@ class TableStore:
     def __init__(self, schema: SchemaStore) -> None:
         """Hold the store of the table."""
         self.schema = schema
+        # By builder, each with the driver it was built for.
+        self._built: dict[
+            Callable[[TableDeclaration], Any],
+            tuple[QueryDriver, Any],
+        ] = {}
 
     @property
     def driver(self) -> QueryDriver:
         """The query driver in use."""
         return self.schema.driver
+
+    def _facade(self) -> Optional[PortFacade]:
+        """Return the driver when it runs on the port, else ``None``."""
+        return port_of(self.driver)
+
+    def _prepared(self, build: Callable[[TableDeclaration], T]) -> T:
+        """
+        Return what ``build`` makes of the table, built once per driver.
+
+        The result is kept per builder, for the driver it was built for, by
+        identity, and built again when the component is given another driver,
+        which declares a table of its own. It is not keyed on the
+        declaration: after a swap that property builds a new object at every
+        read. Two builders never share a slot, so each keeps its own result.
+        The statements a store builds in ``__init__`` instead (a claim, the
+        cleanup) are built once for the driver the component was made with,
+        as the path of today builds them, and a swap does not rebuild them.
+
+        Args:
+            build: Makes what the store sends from the declaration of the
+                driver in use.
+
+        Returns:
+            What ``build`` returned for the driver in use.
+        """
+        driver = self.driver
+        # Bound methods of one object are equal though a new one is made at
+        # every read, so ``build`` finds its own slot.
+        held = self._built.get(build)
+        if held is None or held[0] is not driver:
+            held = self._built[build] = (driver, build(self.schema.declaration))
+        return held[1]
 
     def bind(self, dsn: str) -> None:
         """Point the driver at ``dsn`` and tell it which component owns the table."""
@@ -225,6 +299,10 @@ async def read_database(
     driver.connection_string = dsn
     read = database_read(catalog_tables(schemas))
     try:
+        facade = port_of(driver)
+        if facade is not None:
+            row = await fetch_first(facade, read, [])
+            return None if row is None else dict(row)
         return await driver.fetch_row(read.text)
     finally:
         await _close_opened(driver)

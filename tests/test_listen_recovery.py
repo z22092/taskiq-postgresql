@@ -12,6 +12,7 @@ import gc
 import logging
 import uuid
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from taskiq_postgresql.abc.driver import ListenDriver
 from taskiq_postgresql.broker import _ReopenWaits
 from tests.helpers import (
     NOTIFY_DELIVERS_WITHIN,
+    can_abort,
     eventually,
     fetch_on_server,
     listen_backends,
@@ -29,6 +31,7 @@ from tests.helpers import (
     with_sslmode_allow,
 )
 from tests.silent_proxy import SilentProxy
+from tests.test_port_conformance import skips_keyed_on_a_driver
 
 pytestmark = pytest.mark.anyio
 
@@ -39,9 +42,10 @@ HEALTH_CHECK = 0.3
 # connect or a claim took over 0.5 s; short enough for a test to wait for a
 # silent connection to be given up.
 QUERY_TIMEOUT = 2.0
-# Room on top of the waits a test adds up: psycopg takes up to 1 s to wake a
-# wait it gave up, the connect or claim after a given-up one may take up to
-# QUERY_TIMEOUT on a busy machine, and that machine schedules late.
+# Room on top of the waits a test adds up: a driver that aborts gets up to
+# ABORT_WAIT (1 s) to end a wait it gave up, the connect or claim after a
+# given-up one may take up to QUERY_TIMEOUT on a busy machine, and that machine
+# schedules late.
 SLACK = QUERY_TIMEOUT + 3.0
 # A value no test waits for.
 OUT_OF_THE_WAY = 60.0
@@ -290,8 +294,11 @@ async def test_when_the_pool_goes_silent__then_listen_keeps_its_pace(
     listening: list[asyncio.Task[None]],
 ) -> None:
     """A connection that stops answering, in a claim or its release, is given up."""
-    if driver == "psqlpy":
-        pytest.skip("psqlpy claims are not bounded by query_timeout, see README")
+    if not can_abort(driver):
+        pytest.skip(
+            "this driver cannot abort one connection (capabilities.abort), so its "
+            "claim has no deadline, see the README",
+        )
     loop = asyncio.get_running_loop()
     message = message_for(b"after-pool-silence")
     received: list[bytes] = []
@@ -399,8 +406,6 @@ async def test_when_listen_dies_right_after_each_reopen__then_the_waits_keep_gro
     listening: list[asyncio.Task[None]],
 ) -> None:
     """A connection that dies at once does not reset the wait to its shortest."""
-    if driver != "asyncpg":
-        pytest.skip("the waits are the broker's, alike for every driver")
     async with SilentProxy(postgresql_dsn) as proxy:
         worker = recovering_broker(
             proxy.dsn,
@@ -508,8 +513,6 @@ async def test_when_shutdown_meets_a_reopen_in_progress__then_it_cancels_it(
     driver: str,
 ) -> None:
     """shutdown() cancels an on_startup() that would never return on its own."""
-    if driver != "asyncpg":
-        pytest.skip("the reopen is the broker's, alike for every driver")
     loop = asyncio.get_running_loop()
     # Out of the way, so that only shutdown() can end the reopen.
     worker = recovering_broker(
@@ -555,8 +558,6 @@ async def test_when_a_reopen_hangs__then_it_is_given_up_after_query_timeout(
     listening: list[asyncio.Task[None]],
 ) -> None:
     """An on_startup() that never returns counts as a failed attempt."""
-    if driver != "asyncpg":
-        pytest.skip("the reopen is the broker's, alike for every driver")
     worker = recovering_broker(
         postgresql_dsn,
         postgres_table,
@@ -650,8 +651,11 @@ async def test_when_a_health_check_is_cancelled_twice__then_no_error_is_left_unr
     shutdown() cancels the reader, and the end of listen() cancels it again,
     often while it still waits for the probe it gave up.
     """
-    if driver != "psycopg":
-        pytest.skip("only psycopg waits for its probe in a task of its own")
+    if not can_abort(driver):
+        pytest.skip(
+            "only a driver that can abort waits for its probe in a task of its own "
+            "(capabilities.abort)",
+        )
     loop = asyncio.get_running_loop()
     unread: list[str] = []
     previous = loop.get_exception_handler()
@@ -679,12 +683,13 @@ async def test_when_a_health_check_is_cancelled_twice__then_no_error_is_left_unr
                 sent = link.listen_statements
                 await eventually(lambda: link.listen_statements > sent, timeout=3)
                 reading.cancel()
-                # Lets the first cancellation run into _give_up(), so that the
-                # second one stops it there; without this both land at once.
+                # Lets the first cancellation run into the deadline's _give_up
+                # (core/port/deadlines.py), so that the second one stops it
+                # there; without this both land at once.
                 await asyncio.sleep(0)
                 reading.cancel()
                 await asyncio.gather(reading, return_exceptions=True)
-                # The probe ends on the socket shut down by the first cancellation.
+                # The probe ends on the connection the first cancellation aborted.
                 await asyncio.sleep(0.5)
                 del reading
                 # asyncio reports an unread error once the task is collected,
@@ -696,3 +701,9 @@ async def test_when_a_health_check_is_cancelled_twice__then_no_error_is_left_unr
         loop.set_exception_handler(previous)
 
     assert unread == []
+
+
+def test_no_skip_of_this_module_is_keyed_on_a_driver() -> None:
+    source = Path(__file__).read_text(encoding="utf-8")
+
+    assert skips_keyed_on_a_driver(source) == []
