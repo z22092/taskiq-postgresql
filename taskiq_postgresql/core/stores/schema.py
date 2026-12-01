@@ -205,7 +205,11 @@ class TableStore:
     def __init__(self, schema: SchemaStore) -> None:
         """Hold the store of the table."""
         self.schema = schema
-        self._built: Optional[tuple[QueryDriver, Any]] = None
+        # By builder, each with the driver it was built for.
+        self._built: dict[
+            Callable[[TableDeclaration], Any],
+            tuple[QueryDriver, Any],
+        ] = {}
 
     @property
     def driver(self) -> QueryDriver:
@@ -220,10 +224,14 @@ class TableStore:
         """
         Return what ``build`` makes of the table, built once per driver.
 
-        The result is kept for the driver it was built for, by identity, and
-        built again when the component is given another driver, which
-        declares a table of its own. It is not keyed on the declaration:
-        after a swap that property builds a new object at every read.
+        The result is kept per builder, for the driver it was built for, by
+        identity, and built again when the component is given another driver,
+        which declares a table of its own. It is not keyed on the
+        declaration: after a swap that property builds a new object at every
+        read. Two builders never share a slot, so each keeps its own result.
+        The statements a store builds in ``__init__`` instead (a claim, the
+        cleanup) are built once for the driver the component was made with,
+        as the path of today builds them, and a swap does not rebuild them.
 
         Args:
             build: Makes what the store sends from the declaration of the
@@ -233,9 +241,11 @@ class TableStore:
             What ``build`` returned for the driver in use.
         """
         driver = self.driver
-        held = self._built
+        # Bound methods of one object are equal though a new one is made at
+        # every read, so ``build`` finds its own slot.
+        held = self._built.get(build)
         if held is None or held[0] is not driver:
-            held = self._built = (driver, build(self.schema.declaration))
+            held = self._built[build] = (driver, build(self.schema.declaration))
         return held[1]
 
     def bind(self, dsn: str) -> None:

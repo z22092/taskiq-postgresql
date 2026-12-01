@@ -42,6 +42,10 @@ class MessageStore(TableStore):
         """
         Build the claim statements of the table.
 
+        They are built once, here, for the driver the component was made with,
+        as the path of today builds them; a swapped driver does not rebuild
+        them (see ``TableStore._prepared`` for what is built per driver).
+
         Args:
             schema: The store of the table.
             table: The columns of the broker's table.

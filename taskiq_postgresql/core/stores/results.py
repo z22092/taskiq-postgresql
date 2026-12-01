@@ -63,6 +63,11 @@ class ResultStore(TableStore):
         """
         Hold the store of the table and its columns.
 
+        The cleanup statement is built once, here, for the driver the
+        component was made with, as the path of today builds it; a swapped
+        driver does not rebuild it (see ``TableStore._prepared`` for what is
+        built per driver).
+
         Args:
             schema: The store of the table.
             table: The columns of the result backend's table.
