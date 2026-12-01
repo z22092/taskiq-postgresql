@@ -247,7 +247,8 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
     ) -> None:
         # No ``_terminate_pool``: close() marks the pool closed and tells its
         # workers to stop before it waits, and it gives up that wait by itself
-        # after ``timeout``, so cutting it short leaves nothing to force.
+        # after ``timeout`` (5 s when there is none) and discards a connection
+        # that broke, so cutting it short leaves nothing to force.
         if timeout is None:
             await pool.close()
         else:

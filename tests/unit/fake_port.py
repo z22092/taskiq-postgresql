@@ -19,8 +19,7 @@ from typing import Any, Optional, Union, cast
 
 from typing_extensions import override
 
-from taskiq_postgresql.abc.driver import QueryDriver
-from taskiq_postgresql.core.port.facade import port_facade, port_of
+from taskiq_postgresql.core.port.facade import port_facade
 from taskiq_postgresql.core.port.protocol import Capabilities, Row
 from taskiq_postgresql.core.sql import ParamType, Script, Statement
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
@@ -28,7 +27,8 @@ from taskiq_postgresql.core.stores.messages import MessageStore
 from taskiq_postgresql.core.stores.results import ResultStore
 from taskiq_postgresql.core.stores.schedules import ScheduleStore
 from taskiq_postgresql.core.stores.schema import SchemaStore
-from taskiq_postgresql.core.stores.startup import Session, start_driver, start_port
+from taskiq_postgresql.core.stores.startup import Session
+from taskiq_postgresql.drivers._facade import PortQueryFacade
 from taskiq_postgresql.drivers._params import decode_value, encode_value
 from taskiq_postgresql.migrations import ColumnSchema, ComponentKind, TableSchema
 from tests.helpers import build_component
@@ -256,7 +256,7 @@ class FakePort:
 
 
 @port_facade
-class FakeFacade(QueryDriver):
+class FakeFacade(PortQueryFacade[Any]):
     """A query driver on the port whose own data methods only record."""
 
     def __init__(
@@ -286,7 +286,7 @@ class FakeFacade(QueryDriver):
         self.kind = kind
         self.component_kind = cast("ComponentKind", kind) if with_kind else None
         self.query_timeout = query_timeout
-        self.port_lease_timeout = lease_timeout
+        self._lease_timeout = lease_timeout
         self.events: list[str] = []
         self.port = FakePort(abort=abort, events=self.events)
         self.connection_: FakeConnection = FakeConnection()
@@ -299,6 +299,15 @@ class FakeFacade(QueryDriver):
         self.row: Optional[dict[str, Any]] = None
         self.opened_pool: Optional[object] = None
         self.shutdowns = 0
+
+    def _new_port(self) -> Any:
+        """Never used: ``port_handle`` hands out the stand-in handle."""
+        raise NotImplementedError
+
+    @property
+    def port_lease_timeout(self) -> Optional[float]:
+        """The wait a lend is given, which a test sets apart from the query's."""
+        return self._lease_timeout
 
     @property
     def pool(self) -> Optional[object]:
@@ -355,14 +364,6 @@ class FakeFacade(QueryDriver):
     @override
     async def execute(self, *args: Any, **kwargs: Any) -> Any:
         self._data("execute", args, kwargs)
-
-    @override
-    async def on_startup(self) -> None:
-        # What the three real facades do.
-        if port_of(self) is self:
-            await start_port(self)
-        else:
-            await start_driver(self, self._session)
 
     @asynccontextmanager
     async def _session(self) -> AsyncGenerator[Session, None]:

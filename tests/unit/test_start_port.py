@@ -431,7 +431,7 @@ def exact_facade(name: str) -> QueryDriver:
 
 @pytest.fixture
 def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
-    """Replace ``start_port`` and ``start_driver`` of every facade module."""
+    """Replace the ``start_port`` and ``start_driver`` the facades call."""
     calls: list[tuple[str, Any]] = []
 
     async def port(facade: Any) -> None:
@@ -440,10 +440,10 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
     async def driver(driver_: Any, session: Any) -> None:
         calls.append(("driver", driver_))
 
-    for module_name, _ in FACADES.values():
-        module = importlib.import_module(module_name)
-        monkeypatch.setattr(module, "start_port", port)
-        monkeypatch.setattr(module, "start_driver", driver)
+    # One dispatch, in the base the facades share.
+    module = importlib.import_module("taskiq_postgresql.drivers._facade")
+    monkeypatch.setattr(module, "start_port", port)
+    monkeypatch.setattr(module, "start_driver", driver)
     return calls
 
 

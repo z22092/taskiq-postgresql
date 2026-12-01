@@ -4,37 +4,28 @@ The asyncpg facades: a query driver and a listen driver on the port handle.
 Both are thin: the pool, the dedicated ``LISTEN`` connection and every error
 that names the connection string come from the adapter in
 ``taskiq_postgresql.drivers._asyncpg_port``, through the handle of the port
-(``taskiq_postgresql.core.port.handle``). What stays here is the surface the
-components and the tests use: ``async with driver``, ``driver.pool``,
-``driver.connection()`` over the native connection, the query methods and the
-listen driver's iterator.
+(``taskiq_postgresql.core.port.handle``). What every driver shares
+(``async with driver``, ``driver.pool``, the startup flow, the listen driver's
+iterator) comes from ``taskiq_postgresql.drivers._facade``; what stays here is
+``driver.connection()`` over the native connection and the query methods.
 """
 
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from math import inf
-from types import TracebackType
 from typing import Any, Optional, Sequence, Union
 
 from asyncpg import Connection, Pool, connect, create_pool
-from typing_extensions import Self
 
-from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
-from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
-from taskiq_postgresql.core.port.facade import port_facade, port_of
-from taskiq_postgresql.core.port.handle import NOT_OPEN, HandleBase
-from taskiq_postgresql.core.port.health import notifications
-from taskiq_postgresql.core.port.protocol import Driver
+from taskiq_postgresql.core.port.facade import port_facade
+from taskiq_postgresql.core.port.handle import NOT_OPEN
 from taskiq_postgresql.core.sql.catalog import (
-    AddedIndex,
     Column,
 )
-from taskiq_postgresql.core.sql.identifier import Identifier
-from taskiq_postgresql.core.stores.startup import Session, start_driver, start_port
+from taskiq_postgresql.core.stores.startup import Session
 from taskiq_postgresql.drivers import _asyncpg_port
-from taskiq_postgresql.drivers._facade import HandleHold, ListenHold
+from taskiq_postgresql.drivers._facade import PortListenFacade, PortQueryFacade
 from taskiq_postgresql.drivers._params import encode_params
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 
@@ -50,61 +41,12 @@ _NOT_FETCHED: Any = object()
 
 
 @port_facade
-class AsyncpgDriver(QueryDriver):
+class AsyncpgDriver(PortQueryFacade[Pool]):
     """Asyncpg backend."""
-
-    def __init__(
-        self,
-        connection_string: str,
-        table_name: Union[str, Identifier],
-        columns: Sequence[Column],
-        primary_key: Column,
-        created_at: Optional[Column] = None,
-        index_columns: Optional[Sequence[Column]] = None,
-        run_migrations: bool = False,
-        added_columns: Sequence[Column] = (),
-        added_indexes: Sequence[AddedIndex] = (),
-        **connection_kwargs: Any,
-    ) -> None:
-        """Initialize the backend."""
-        super().__init__(
-            connection_string,
-            table_name,
-            columns,
-            primary_key,
-            created_at,
-            index_columns,
-            run_migrations,
-            added_columns,
-            added_indexes,
-            **connection_kwargs,
-        )
-        # Kept once: a bound method is a new object at every read, and a
-        # handle tells two sources apart by identity.
-        self._dsn_source = self._read_connection_string
-        self._hold = HandleHold(self._new_port, self._dsn_source)
-
-    def _read_connection_string(self) -> str:
-        """Return the connection string; the handle reads it when it opens."""
-        return self.connection_string
 
     def _new_port(self) -> _asyncpg_port.AsyncpgPortDriver:
         # The options as they are now, not as they were when the driver was built.
         return _asyncpg_port.AsyncpgPortDriver(**self.connection_kwargs)
-
-    @property
-    def pool(self) -> Optional[Pool]:
-        """The asyncpg pool, or ``None`` while the driver holds none."""
-        return self._hold.current_pool()
-
-    @pool.setter
-    def pool(self, value: Optional[Pool]) -> None:
-        # Only to let go of the pool without closing it, as the tests do after
-        # they replaced the pool's factory with a stand-in.
-        if value is not None:
-            msg = "pool can only be set to None, which forgets it"
-            raise TypeError(msg)
-        self._hold.forget()
 
     @asynccontextmanager
     async def connection(self) -> AsyncGenerator[Connection, None]:
@@ -133,32 +75,10 @@ class AsyncpgDriver(QueryDriver):
         async with handle.borrow(timeout=self.query_timeout) as connection:
             yield connection
 
-    async def __aenter__(self) -> Self:
-        """Enter the context manager; the first entry opens the pool."""
-        await self._hold.enter(self.query_timeout)
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: Optional[type[BaseException]],
-        exc_value: Optional[BaseException],
-        traceback: Optional[TracebackType],
-    ) -> None:
-        """Exit the context manager."""
-
     @property
     def port_lease_timeout(self) -> Optional[float]:
         """Seconds a lend may wait: ``query_timeout``, as ``connection()`` does."""
         return self.query_timeout
-
-    async def port_handle(self) -> tuple[HandleBase[Any, Any], Driver]:
-        """
-        Open the handle as entering the driver does, and return it.
-
-        Returns:
-            The handle and the adapter that made it, which a store drives.
-        """
-        return await self._hold.enter(self.query_timeout)
 
     async def insert(
         self,
@@ -265,29 +185,11 @@ class AsyncpgDriver(QueryDriver):
                 to_date,
             )
 
-    async def on_startup(self) -> None:
-        """Check the table, or migrate it; see ``QueryDriver.on_startup``."""
-        # The port path is for the exact class: a subclass or a data method
-        # swapped in keeps going through the driver's own methods.
-        if port_of(self) is self:
-            await start_port(self)
-        else:
-            await start_driver(self, self._session)
-
     @asynccontextmanager
     async def _session(self) -> AsyncGenerator[Session, None]:
         """One pooled connection in one transaction, for ``start_driver``."""
         async with self, self.connection() as connection, connection.transaction():
             yield Session(fetch_value=connection.fetchval, execute=connection.execute)
-
-    async def on_shutdown(self) -> None:
-        """
-        Close the pool; by force once ``query_timeout`` runs out.
-
-        Nothing to close when no query created the pool yet, or after a
-        previous shutdown.
-        """
-        await self._hold.release(self.query_timeout)
 
     async def execute(self, query: str, *values: Any) -> list[Any]:
         """Execute a query."""
@@ -295,26 +197,8 @@ class AsyncpgDriver(QueryDriver):
             return await connection.fetch(query, *values)
 
 
-class AsyncpgListenDriver(ListenDriver):
+class AsyncpgListenDriver(PortListenFacade):
     """Asyncpg listen driver."""
-
-    def __init__(
-        self,
-        connection_string: str,
-        channel_name: Union[str, Identifier],
-        **connection_kwargs: Any,
-    ) -> None:
-        """Initialize the listen driver."""
-        # The base class folds the name: LISTEN is sent with the folded one, so
-        # only that one receives the NOTIFY.
-        super().__init__(connection_string, channel_name, **connection_kwargs)
-        # Kept once, see AsyncpgDriver.
-        self._dsn_source = self._read_connection_string
-        self._hold = ListenHold(self._new_port, self._dsn_source)
-
-    def _read_connection_string(self) -> str:
-        """Return the connection string; the handle reads it when it opens."""
-        return self.connection_string
 
     def _new_port(self) -> _asyncpg_port.AsyncpgPortDriver:
         # The options as they are now, not as they were when the driver was built.
@@ -326,37 +210,3 @@ class AsyncpgListenDriver(ListenDriver):
     def connection(self) -> Optional[Connection]:
         """The asyncpg connection that listens, or ``None`` while it is not open."""
         return self._hold.native_connection()
-
-    async def on_startup(self) -> None:
-        """Connect and ``LISTEN``; see ``ListenDriver.on_startup``."""
-        await self._hold.start(self.channel, self.query_timeout)
-
-    async def on_shutdown(self) -> None:
-        """
-        Close the connection; by force once ``query_timeout`` runs out.
-
-        Nothing to do when it never opened or is already closed. Closing ends
-        the LISTEN on the server, so there is no UNLISTEN round trip first.
-        """
-        await self._hold.stop(self.query_timeout)
-
-    async def __aiter__(self) -> AsyncGenerator[str, None]:
-        """
-        Yield each payload until the connection closes or fails a health check.
-
-        Raises:
-            DatabaseConnectionError: if the connection is not open, was closed,
-                or does not answer the health check, run after
-                ``health_check_interval`` seconds without a NOTIFY.
-        """
-        listener = self._hold.listener
-        if listener is None:
-            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
-        # None never checks; an interval that never ends says so to the listener.
-        interval = self.health_check_interval
-        async for payload in notifications(
-            listener,
-            interval=inf if interval is None else interval,
-            timeout=self.query_timeout,
-        ):
-            yield payload
