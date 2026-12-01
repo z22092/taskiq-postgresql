@@ -152,7 +152,9 @@ class PsycopgDriver(QueryDriver):
         handle = self._handle()
         failure: Optional[DatabaseConnectionError] = None
         try:
-            async with handle.borrow(timeout=self.query_timeout) as connection:
+            # No wait of the facade's own: the pool's ``timeout`` option
+            # (30 s by default) bounds it, as it always did.
+            async with handle.borrow(timeout=None) as connection:
                 yield connection
         except (AsyncTimeoutError, DatabaseConnectionError):
             # A query that got no answer, see fetch_row(); or an error that
@@ -181,8 +183,13 @@ class PsycopgDriver(QueryDriver):
 
     @property
     def port_lease_timeout(self) -> Optional[float]:
-        """Seconds a lend may wait: ``query_timeout``, as ``connection()`` does."""
-        return self.query_timeout
+        """
+        Seconds a lend may wait: none, as ``connection()`` asks for none.
+
+        The pool's own ``timeout`` option applies; ``query_timeout`` bounds
+        only the close and the queries.
+        """
+        return None
 
     async def port_handle(self) -> tuple[HandleBase[Any, Any], Driver]:
         """
