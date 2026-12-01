@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, TypeVar, Union
 from taskiq_postgresql.core.port.facade import port_of
 from taskiq_postgresql.core.sql.catalog import PrimaryKeyColumn, database_read
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
-from taskiq_postgresql.core.stores.port_calls import PortFacade
+from taskiq_postgresql.core.stores.port_calls import PortFacade, fetch_first
 from taskiq_postgresql.utils import get_db_driver
 
 if TYPE_CHECKING:
@@ -289,6 +289,10 @@ async def read_database(
     driver.connection_string = dsn
     read = database_read(catalog_tables(schemas))
     try:
+        facade = port_of(driver)
+        if facade is not None:
+            row = await fetch_first(facade, read, [])
+            return None if row is None else dict(row)
         return await driver.fetch_row(read.text)
     finally:
         await _close_opened(driver)
