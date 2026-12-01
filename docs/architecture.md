@@ -100,7 +100,9 @@ lets go. `deadlines.py` bounds one answer (`bounded` wakes a stuck wait up
 with the adapter's `abort`, then gives it `ABORT_WAIT` to end), `health.py`
 holds the `LISTEN` health check (`notifications` probes a listener that fell
 idle), `errors.py` builds a connection error with neither the connection
-string nor its password in it, `codec.py` applies a driver's `encode` and
+string nor its password in it and raises it outside the `except` block that
+caught the driver's error (`guarded` for one call, `redacting` for a block),
+`codec.py` applies a driver's `encode` and
 `decode` by the types of a `Statement`, and `facade.py` tells the exact
 facade class (`port_facade`, `port_of`) from a subclass or a swapped method.
 
@@ -112,7 +114,8 @@ change without notice.
 Each driver has an adapter, `drivers/_asyncpg_port.py`,
 `drivers/_psycopg_port.py` and `drivers/_psqlpy_port.py`, and the facade
 classes of `drivers/_asyncpg.py`, `_psycopg.py` and `_psqlpy.py` run on its
-handle, through the holds in `drivers/_facade.py`. The stores
+handle, through the holds and the two base classes of `drivers/_facade.py`
+(`PortQueryFacade` and `PortListenFacade`). The stores
 (`core/stores/`) have two paths. When `port_of(driver)` returns the driver, as
 it does for the exact facade class, they send each statement through
 `core/stores/port_calls.py` (`fetch_first`, `fetch_rows`,
