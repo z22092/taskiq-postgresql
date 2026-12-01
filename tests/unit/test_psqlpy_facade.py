@@ -470,6 +470,64 @@ async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time
     await driver.on_shutdown()
 
 
+def record_listeners(stand: Stand) -> list[FakePsqlpyListener]:
+    """Make every pool of the stand keep the listeners it builds."""
+    made: list[FakePsqlpyListener] = []
+    build = FakePsqlpyPool.listener
+
+    def listener(self: FakePsqlpyPool) -> FakePsqlpyListener:
+        native = build(self)
+        made.append(native)
+        return native
+
+    stand.monkeypatch.setattr(FakePsqlpyPool, "listener", listener)
+    return made
+
+
+async def test_when_the_first_listen_fails__then_the_started_listener_is_shut_down(
+    stand: Stand,
+) -> None:
+    made = record_listeners(stand)
+    driver = stand.listen()
+
+    async def execute(self: FakePsqlpyListener, text: str) -> None:
+        msg = "the probe failed"
+        raise ConnectionExecuteError(msg)
+
+    stand.monkeypatch.setattr(FakePsqlpyListener, "execute", execute)
+
+    with pytest.raises(DatabaseConnectionError, match="the probe failed"):
+        await driver.on_startup()
+
+    # Its connection is not the pool's to close: a listener left running keeps
+    # it open until it is collected.
+    (native,) = made
+    assert native.shut_down
+    assert stand.connections.made[0].is_closed()
+    assert driver.listener is None
+
+
+async def test_when_the_start_is_cancelled__then_the_started_listener_is_shut_down(
+    stand: Stand,
+) -> None:
+    made = record_listeners(stand)
+    driver = stand.listen()
+    never = asyncio.Event()
+
+    async def execute(self: FakePsqlpyListener, text: str) -> None:
+        await never.wait()
+
+    stand.monkeypatch.setattr(FakePsqlpyListener, "execute", execute)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(driver.on_startup(), 0.05)
+
+    (native,) = made
+    assert native.shut_down
+    assert stand.connections.made[0].is_closed()
+    assert driver.listener is None
+
+
 async def test_when_there_is_no_query_timeout__then_the_first_listen_waits(
     stand: Stand,
 ) -> None:
