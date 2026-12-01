@@ -16,7 +16,7 @@ pytestmark = pytest.mark.anyio
 # Made up at run time: no secret-looking literal sits in the repository.
 SECRET = word()
 # A string psqlpy cannot parse; the password in it must never be shown.
-UNPARSEABLE = f"postgresql://user:{SECRET}@localhost:not-a-port/db"
+UNPARSABLE = f"postgresql://user:{SECRET}@localhost:not-a-port/db"
 # A string it reads; nothing ever connects to it in these tests.
 READABLE = "postgresql://user@localhost:1/db"
 
@@ -36,7 +36,7 @@ async def test_abort_says_it_is_not_implemented() -> None:
 
 
 async def test_an_unreadable_string_is_refused_without_the_string_or_a_cause() -> None:
-    handle = PsqlpyPortDriver(max_db_pool_size=2).acquire(UNPARSEABLE)
+    handle = PsqlpyPortDriver(max_db_pool_size=2).acquire(UNPARSABLE)
 
     with pytest.raises(DatabaseConnectionError) as raised:
         await handle.open()
