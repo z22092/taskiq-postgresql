@@ -23,6 +23,11 @@ from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.core.port.facade import port_facade, port_of
 from taskiq_postgresql.core.port.protocol import Capabilities, Row
 from taskiq_postgresql.core.sql import ParamType, Script, Statement
+from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.core.stores.messages import MessageStore
+from taskiq_postgresql.core.stores.results import ResultStore
+from taskiq_postgresql.core.stores.schedules import ScheduleStore
+from taskiq_postgresql.core.stores.schema import SchemaStore
 from taskiq_postgresql.core.stores.startup import Session, start_driver, start_port
 from taskiq_postgresql.drivers._params import decode_value, encode_value
 from taskiq_postgresql.migrations import ColumnSchema, ComponentKind, TableSchema
@@ -50,6 +55,30 @@ _CATALOG_TYPES = {
 def _catalog_type(column: ColumnSchema) -> str:
     spelling = _CATALOG_TYPES[column.type_name]
     return spelling if column.length is None else f"{spelling}({column.length})"
+
+
+def store_over(held: list[FakeFacade]) -> Any:
+    """
+    Build the store of the component ``held[0]`` stands for, over the driver in use.
+
+    The driver is read from ``held`` at each use, as a component does, so a test
+    swaps it by replacing ``held[0]``.
+
+    Args:
+        held: One facade; a test replaces it to swap the driver.
+
+    Returns:
+        The message, result or schedule store of the facade's kind.
+    """
+    stores = {
+        "broker": MessageStore,
+        "result_backend": ResultStore,
+        "scheduler_source": ScheduleStore,
+    }
+    facade = held[0]
+    kind = cast("ComponentKind", facade.kind)
+    schema = SchemaStore(kind, TableDeclaration.of_driver(facade), lambda: held[0])
+    return stores[kind](schema, facade.component_table)
 
 
 def catalog_text(schema: TableSchema, steps: int) -> str:
@@ -163,9 +192,16 @@ class FakeConnection:
 class FakeHandle:
     """What lends the connection; it records the wait of each lend."""
 
-    def __init__(self, connection: FakeConnection) -> None:
+    def __init__(
+        self,
+        connection: FakeConnection,
+        events: Optional[list[str]] = None,
+    ) -> None:
         self.lent = connection
         self.timeouts: list[Optional[float]] = []
+        # What the codec and the lend did, in order, to tell a value encoded
+        # before the lend from one encoded inside it.
+        self.events: list[str] = [] if events is None else events
         self.enter_error: Optional[BaseException] = None
         self.exit_error: Optional[BaseException] = None
 
@@ -179,7 +215,11 @@ class FakeHandle:
         self.timeouts.append(timeout)
         if self.enter_error is not None:
             raise self.enter_error
-        yield self.lent
+        self.events.append("lend")
+        try:
+            yield self.lent
+        finally:
+            self.events.append("release")
         if self.exit_error is not None:
             raise self.exit_error
 
@@ -189,11 +229,21 @@ class FakePort:
 
     name = "fake"
 
-    def __init__(self, *, abort: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        abort: bool = True,
+        events: Optional[list[str]] = None,
+    ) -> None:
         self.capabilities = Capabilities(abort=abort)
+        self.events: list[str] = [] if events is None else events
+        self.encode_error: Optional[BaseException] = None
 
     def encode(self, value: object, type_: ParamType) -> object:
-        """Encode as the asyncpg and psycopg adapters do."""
+        """Encode as the asyncpg and psycopg adapters do, or fail when told."""
+        self.events.append("encode")
+        if self.encode_error is not None:
+            raise self.encode_error
         return encode_value(value, type_)
 
     def decode(self, value: object, type_: ParamType) -> object:
@@ -221,7 +271,8 @@ class FakeFacade(QueryDriver):
         lease_timeout: Optional[float] = LEASE_TIMEOUT,
     ) -> None:
         # The declaration a component of this kind hands its driver.
-        real = build_component(kind, table_name=table_name).driver
+        component = build_component(kind, table_name=table_name)
+        real = component.driver
         super().__init__(
             real.connection_string,
             real.table,
@@ -232,12 +283,16 @@ class FakeFacade(QueryDriver):
             run_migrations,
         )
         self.steps = real.steps
+        self.kind = kind
         self.component_kind = cast("ComponentKind", kind) if with_kind else None
         self.query_timeout = query_timeout
         self.port_lease_timeout = lease_timeout
-        self.port = FakePort(abort=abort)
+        self.events: list[str] = []
+        self.port = FakePort(abort=abort, events=self.events)
         self.connection_: FakeConnection = FakeConnection()
-        self.handle = FakeHandle(self.connection_)
+        self.handle = FakeHandle(self.connection_, self.events)
+        # The columns the component of this kind hands its store.
+        self.component_table: Any = component.columns
         self.handle_calls = 0
         self.data_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self.session_calls: list[Call] = []
