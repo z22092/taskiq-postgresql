@@ -191,3 +191,70 @@ async def test_an_error_already_redacted_or_in_passthrough__propagates_as_it_is(
             raise error
 
     assert raised.value is error
+
+
+@pytest.mark.parametrize("error", [asyncio.TimeoutError(), OSError(), ValueError("  ")])
+def test_when_the_driver_gives_no_text__then_the_error_names_its_type(
+    error: Exception,
+) -> None:
+    result = connection_error(error, URL)
+
+    assert str(result) == f"{type(error).__name__} with no message"
+    assert SECRET not in str(result)
+    assert URL not in str(result)
+    assert result.__cause__ is None
+    assert result.__context__ is None
+
+
+def test_when_the_text_is_only_the_dsn__then_the_redacted_text_stays() -> None:
+    # Once the DSN is replaced the text is not empty, so it is kept as it is.
+    result = connection_error(RuntimeError(URL), URL)
+
+    assert str(result) == "<connection string>"
+
+
+@pytest.mark.anyio
+async def test_when_the_answer_times_out_without_text__then_guarded_names_the_type() -> (
+    None
+):
+    with pytest.raises(DatabaseConnectionError) as raised:
+        await guarded(fails_with(asyncio.TimeoutError()), redact)
+
+    assert str(raised.value) == "TimeoutError with no message"
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("side", ["listen", "query"])
+async def test_when_asyncpg_times_out_without_text__then_the_error_names_the_type(
+    side: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("asyncpg")
+    from taskiq_postgresql.abc.query import PrimaryKeyColumn  # noqa: PLC0415
+    from taskiq_postgresql.drivers import _asyncpg  # noqa: PLC0415
+
+    async def timing_out(*_: object, **__: object) -> None:
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(_asyncpg, "connect", timing_out)
+    monkeypatch.setattr(_asyncpg, "create_pool", timing_out)
+
+    with pytest.raises(DatabaseConnectionError) as raised:
+        if side == "listen":
+            await _asyncpg.AsyncpgListenDriver(URL, "chan").on_startup()
+        else:
+            driver = _asyncpg.AsyncpgDriver(
+                URL,
+                "tbl",
+                columns=[],
+                primary_key=PrimaryKeyColumn(),
+            )
+            async with driver:
+                pass
+
+    assert str(raised.value) == "TimeoutError with no message"
+    assert SECRET not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
