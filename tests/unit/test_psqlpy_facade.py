@@ -528,6 +528,52 @@ async def test_when_the_start_is_cancelled__then_the_started_listener_is_shut_do
     assert driver.listener is None
 
 
+async def test_when_the_native_startup_fails__then_the_listener_is_shut_down(
+    stand: Stand,
+) -> None:
+    made = record_listeners(stand)
+    driver = stand.listen()
+
+    async def startup(self: FakePsqlpyListener) -> None:
+        msg = "the startup failed"
+        raise ConnectionExecuteError(msg)
+
+    stand.monkeypatch.setattr(FakePsqlpyListener, "startup", startup)
+
+    with pytest.raises(DatabaseConnectionError, match="the startup failed") as raised:
+        await driver.on_startup()
+
+    # The listener exists before its startup returns: a failure in between
+    # must not leave it to be collected with its connection open.
+    (native,) = made
+    assert native.shut_down
+    assert type(raised.value) is DatabaseConnectionError
+    assert raised.value.__context__ is None
+    assert stand.connections.made[0].is_closed()
+    assert driver.listener is None
+
+
+async def test_when_the_native_startup_is_cancelled__then_the_listener_is_shut_down(
+    stand: Stand,
+) -> None:
+    made = record_listeners(stand)
+    driver = stand.listen()
+    never = asyncio.Event()
+
+    async def startup(self: FakePsqlpyListener) -> None:
+        await never.wait()
+
+    stand.monkeypatch.setattr(FakePsqlpyListener, "startup", startup)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(driver.on_startup(), 0.05)
+
+    (native,) = made
+    assert native.shut_down
+    assert stand.connections.made[0].is_closed()
+    assert driver.listener is None
+
+
 async def test_when_there_is_no_query_timeout__then_the_first_listen_waits(
     stand: Stand,
 ) -> None:
