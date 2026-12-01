@@ -55,6 +55,23 @@ def decode_value(value: object, type_: ParamType) -> object:
     return value
 
 
+class DefaultCodec:
+    """
+    The codec of the drivers that bind and read values as they are.
+
+    asyncpg and psycopg take a ``dict`` as JSON text and a ``UUID`` as its hex
+    text, and return a column as ``encode_value`` and ``decode_value`` say.
+    """
+
+    def encode(self, value: object, type_: ParamType) -> object:
+        """Return ``value`` as the driver binds a parameter of ``type_``."""
+        return encode_value(value, type_)
+
+    def decode(self, value: object, type_: ParamType) -> object:
+        """Return a column of ``type_`` as the core reads it."""
+        return decode_value(value, type_)
+
+
 def column_bind_type(column: Column) -> Optional[ParamType]:
     """Return the bind type of ``column``, or ``None`` for a type with none."""
     try:

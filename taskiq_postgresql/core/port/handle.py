@@ -34,6 +34,29 @@ N = TypeVar("N")
 NOT_OPEN = "The pool is not open: enter `async with driver` first."
 
 
+class LoopLock:
+    """
+    An ``asyncio.Lock`` made for the event loop that is running.
+
+    A lock made in another loop fails on Python 3.10, and the same handle or
+    facade can be used again from a new loop, so the lock is made again when
+    the loop changes.
+    """
+
+    def __init__(self) -> None:
+        """Build a holder with no lock yet."""
+        self._lock: Optional[asyncio.Lock] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def get(self) -> asyncio.Lock:
+        """Return the lock of the running loop; call it from a coroutine."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._loop is not loop:
+            self._lock = asyncio.Lock()
+            self._loop = loop
+        return self._lock
+
+
 class HandleBase(ABC, Generic[P, N]):
     """
     What a driver keeps open for one connection source.
@@ -59,8 +82,7 @@ class HandleBase(ABC, Generic[P, N]):
         self._holders = 0
         self._asked = False
         self._kept: Optional[float] = None
-        self._lock: Optional[asyncio.Lock] = None
-        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._creation = LoopLock()
 
     def __repr__(self) -> str:
         """Show the class and the state, never the string or its source."""
@@ -160,19 +182,10 @@ class HandleBase(ABC, Generic[P, N]):
         pool = self._pool
         if pool is not None:
             return pool
-        async with self._creation_lock():
+        async with self._creation.get():
             if self._pool is None:
                 self._pool = await self._build()
             return self._pool
-
-    def _creation_lock(self) -> asyncio.Lock:
-        # A lock made in another loop fails on Python 3.10, and the same
-        # handle can be used again from a new loop.
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = loop
-        return self._lock
 
     async def _build(self) -> P:
         if not self._opened:

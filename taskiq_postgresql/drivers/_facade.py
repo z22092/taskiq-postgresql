@@ -9,12 +9,11 @@ and not when the facade was built. The connection string is read by the handle,
 from the one callable the facade passes, when the handle opens.
 """
 
-import asyncio
 from collections.abc import Callable
 from typing import Any, Optional, Protocol
 
 from taskiq_postgresql.core.port.errors import connection_error
-from taskiq_postgresql.core.port.handle import DriverBase, HandleBase
+from taskiq_postgresql.core.port.handle import DriverBase, HandleBase, LoopLock
 from taskiq_postgresql.core.port.protocol import Driver, Listener
 from taskiq_postgresql.core.sql import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
@@ -50,8 +49,7 @@ class HandleHold:
         self._dsn_source = dsn_source
         self._handle: Optional[HandleBase[Any, Any]] = None
         self._adapter: Optional[_PortAdapter] = None
-        self._lock: Optional[asyncio.Lock] = None
-        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._opening = LoopLock()
 
     @property
     def handle(self) -> Optional[HandleBase[Any, Any]]:
@@ -100,7 +98,7 @@ class HandleHold:
         held = self._held()
         if held is not None:
             return held
-        async with self._opening():
+        async with self._opening.get():
             held = self._held()
             if held is None:
                 held = await self._open(timeout)
@@ -111,15 +109,6 @@ class HandleHold:
         if handle is None or adapter is None:
             return None
         return handle, adapter
-
-    def _opening(self) -> asyncio.Lock:
-        # A lock made in another loop fails on Python 3.10, and the same
-        # facade can be entered again from a new loop.
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = loop
-        return self._lock
 
     async def _open(
         self,

@@ -39,10 +39,10 @@ from taskiq_postgresql.core.port.errors import (
 )
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
-from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
+from taskiq_postgresql.core.sql import Identifier, Script, Statement
 from taskiq_postgresql.core.sql.catalog import listen_script
 from taskiq_postgresql.core.sql.identifier import excerpt
-from taskiq_postgresql.drivers._params import decode_value, encode_value
+from taskiq_postgresql.drivers._params import DefaultCodec
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn, is_ambiguous_uri
 
@@ -109,7 +109,7 @@ def _shut_down(connection: AsyncConnection[Any]) -> None:
         duplicate.shutdown(socket.SHUT_RDWR)
 
 
-class PsycopgPortDriver(DriverBase):
+class PsycopgPortDriver(DefaultCodec, DriverBase):
     """
     The psycopg driver of the port.
 
@@ -143,14 +143,6 @@ class PsycopgPortDriver(DriverBase):
         self._pool_options = pool_options
         self._listen_options = {} if listen_options is None else listen_options
         self._listen_probe_timeout = listen_probe_timeout
-
-    def encode(self, value: object, type_: ParamType) -> object:
-        """Return ``value`` as psycopg binds a parameter of ``type_``."""
-        return encode_value(value, type_)
-
-    def decode(self, value: object, type_: ParamType) -> object:
-        """Return a column of ``type_`` as the core reads it."""
-        return decode_value(value, type_)
 
     def _new_handle(self, dsn_source: Dsn) -> "PsycopgHandle":
         return PsycopgHandle(
