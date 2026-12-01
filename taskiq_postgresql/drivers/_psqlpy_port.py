@@ -16,8 +16,8 @@ import logging
 from asyncio import Queue as AsyncQueue
 from asyncio import Task, create_task, gather, wait_for
 from asyncio import TimeoutError as AsyncTimeoutError
-from collections.abc import AsyncIterator, Sequence
-from contextlib import AbstractAsyncContextManager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from types import TracebackType
 from typing import Any, Optional, Union
 from uuid import UUID
@@ -198,6 +198,41 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
 
     def _wrap(self, native: PsqlpyConnection) -> Connection:
         return PsqlpyPortConnection(native, self)
+
+    @asynccontextmanager
+    async def connection(
+        self, *, timeout: Optional[float]
+    ) -> AsyncGenerator[Connection, None]:
+        """
+        Lend one connection; every error of the block is a connection error.
+
+        As the facade's own ``connection()`` does, so that a store on the port
+        raises the type its driver's methods raise: what the block holds
+        besides the adapter's calls (shaping a bind, reading a row) is
+        converted too. An error that is already a connection error passes
+        through as it is.
+
+        Args:
+            timeout: seconds to wait for one, or ``None`` for no deadline.
+
+        Yields:
+            The adapter's ``Connection``.
+
+        Raises:
+            DatabaseConnectionError: for an error of the block, with the
+                connection string and its password left out of the text.
+        """
+        failure: Optional[DatabaseConnectionError] = None
+        try:
+            async with super().connection(timeout=timeout) as connection:
+                yield connection
+        except DatabaseConnectionError:
+            raise
+        except Exception as error:
+            failure = self.failure(error)
+        # Raised outside the except block: see PsycopgHandle.connection.
+        if failure is not None:
+            raise failure from None
 
     async def _close_pool(
         self,

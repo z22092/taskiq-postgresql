@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, TypeVar, Union
 
+from taskiq_postgresql.core.port.facade import port_of
 from taskiq_postgresql.core.sql.catalog import PrimaryKeyColumn, database_read
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.core.stores.port_calls import PortFacade
 from taskiq_postgresql.utils import get_db_driver
 
 if TYPE_CHECKING:
@@ -27,6 +29,8 @@ if TYPE_CHECKING:
     from taskiq_postgresql.migrations import Component, ComponentKind, TableSchema
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 async def close_quietly(closing: Awaitable[None]) -> None:
@@ -201,11 +205,38 @@ class TableStore:
     def __init__(self, schema: SchemaStore) -> None:
         """Hold the store of the table."""
         self.schema = schema
+        self._built: Optional[tuple[QueryDriver, Any]] = None
 
     @property
     def driver(self) -> QueryDriver:
         """The query driver in use."""
         return self.schema.driver
+
+    def _facade(self) -> Optional[PortFacade]:
+        """Return the driver when it runs on the port, else ``None``."""
+        return port_of(self.driver)
+
+    def _prepared(self, build: Callable[[TableDeclaration], T]) -> T:
+        """
+        Return what ``build`` makes of the table, built once per driver.
+
+        The result is kept for the driver it was built for, by identity, and
+        built again when the component is given another driver, which
+        declares a table of its own. It is not keyed on the declaration:
+        after a swap that property builds a new object at every read.
+
+        Args:
+            build: Makes what the store sends from the declaration of the
+                driver in use.
+
+        Returns:
+            What ``build`` returned for the driver in use.
+        """
+        driver = self.driver
+        held = self._built
+        if held is None or held[0] is not driver:
+            held = self._built = (driver, build(self.schema.declaration))
+        return held[1]
 
     def bind(self, dsn: str) -> None:
         """Point the driver at ``dsn`` and tell it which component owns the table."""

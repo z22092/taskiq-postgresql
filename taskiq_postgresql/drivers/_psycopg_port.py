@@ -15,9 +15,10 @@ one never connects.
 import logging
 import os
 import socket
+from asyncio import TimeoutError as AsyncTimeoutError
 from asyncio import wait_for
-from collections.abc import AsyncIterator, Sequence
-from contextlib import AbstractAsyncContextManager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from types import TracebackType
 from typing import Any, Optional, Union, cast
 from weakref import WeakSet
@@ -213,6 +214,44 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
 
     def _wrap(self, native: "AsyncConnection[Any]") -> Connection:
         return PsycopgPortConnection(native, self)
+
+    @asynccontextmanager
+    async def connection(
+        self, *, timeout: Optional[float]
+    ) -> AsyncGenerator[Connection, None]:
+        """
+        Lend one connection; every error of the block is a connection error.
+
+        As the facade's own ``connection()`` does, so that a store on the port
+        raises the type its driver's methods raise: what the block holds
+        besides the adapter's calls (shaping a bind, reading a row) is
+        converted too. A query that got no answer in time and an error that is
+        already a connection error pass through as they are.
+
+        Args:
+            timeout: seconds to wait for one, or ``None`` for no deadline.
+
+        Yields:
+            The adapter's ``Connection``.
+
+        Raises:
+            DatabaseConnectionError: for an error of the block, with the
+                connection string and its password left out of the text.
+            asyncio.TimeoutError: if a bounded query got no answer in time.
+        """
+        failure: Optional[DatabaseConnectionError] = None
+        try:
+            async with super().connection(timeout=timeout) as connection:
+                yield connection
+        except (AsyncTimeoutError, DatabaseConnectionError):
+            raise
+        except Exception as error:
+            failure = self.failure(error)
+        # Raised outside the except block. An error thrown into a generator
+        # context manager is its context wherever it is raised, so the
+        # converted error also drops it from its display.
+        if failure is not None:
+            raise failure from None
 
     async def _close_pool(
         self,

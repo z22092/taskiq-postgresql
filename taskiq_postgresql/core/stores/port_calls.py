@@ -95,6 +95,62 @@ async def fetch_first(
     return first
 
 
+async def fetch_rows(
+    facade: PortFacade,
+    statement: Statement,
+    values: Sequence[object],
+    *,
+    encode_before_lend: bool = False,
+    decode: bool = True,
+) -> list[Row]:
+    """
+    Run ``statement`` on one lent connection and return every row, with no deadline.
+
+    Args:
+        facade: The driver, on the port.
+        statement: The statement of the catalog.
+        values: The values to bind, in the order of ``statement.params``.
+        encode_before_lend: Encode the values before the connection is lent, so
+            that an error they raise is not the one the lend gives. A read that
+            a driver's own ``select`` encodes ahead of its lend asks for it.
+        decode: Decode each column by its type; ``False`` returns the rows as
+            the adapter read them.
+
+    Returns:
+        The rows, in the order the statement returned them.
+
+    Raises:
+        ValueError: if ``values`` do not match the binds of ``statement``.
+    """
+    handle, port = await facade.port_handle()
+    early = binds(port, statement, values) if encode_before_lend else None
+    async with handle.connection(timeout=facade.port_lease_timeout) as connection:
+        args = binds(port, statement, values) if early is None else early
+        found = await connection.fetch(statement, args)
+        return rows(port, statement, found) if decode else found
+
+
+async def execute_statement(
+    facade: PortFacade,
+    statement: Statement,
+    values: Sequence[object],
+) -> None:
+    """
+    Run ``statement`` on one lent connection and discard its rows, with no deadline.
+
+    Args:
+        facade: The driver, on the port.
+        statement: The statement of the catalog.
+        values: The values to bind, in the order of ``statement.params``.
+
+    Raises:
+        ValueError: if ``values`` do not match the binds of ``statement``.
+    """
+    handle, port = await facade.port_handle()
+    async with handle.connection(timeout=facade.port_lease_timeout) as connection:
+        await connection.execute(statement, binds(port, statement, values))
+
+
 async def _fetch(
     facade: PortFacade,
     port: Driver,
