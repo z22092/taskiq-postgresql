@@ -145,9 +145,7 @@ async def test_when_the_answer_fails_inside_the_abort_window__then_it_times_out(
         await bounded(never, 0.05, Abort(wakes=never))
 
 
-async def test_when_the_answer_is_cancelled_in_the_window__then_it_times_out() -> (
-    None
-):
+async def test_when_the_answer_is_cancelled_in_the_window__then_it_times_out() -> None:
     never: asyncio.Future[int] = asyncio.get_running_loop().create_future()
 
     async def abort() -> None:
