@@ -35,6 +35,7 @@ from taskiq_postgresql.core.port.errors import (
     LISTEN_NOT_OPEN,
     first_listen_timeout,
     guarded,
+    redacting,
 )
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
@@ -241,19 +242,11 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
                 connection string and its password left out of the text.
             asyncio.TimeoutError: if a bounded query got no answer in time.
         """
-        failure: Optional[DatabaseConnectionError] = None
-        try:
-            async with super().connection(timeout=timeout) as connection:
-                yield connection
-        except (AsyncTimeoutError, DatabaseConnectionError):
-            raise
-        except Exception as error:
-            failure = self.redacted(error)
-        # Raised outside the except block. An error thrown into a generator
-        # context manager is its context wherever it is raised, so the
-        # converted error also drops it from its display.
-        if failure is not None:
-            raise failure from None
+        async with (
+            redacting(self.redacted, (AsyncTimeoutError,)),
+            super().connection(timeout=timeout) as connection,
+        ):
+            yield connection
 
     async def _close_pool(
         self,

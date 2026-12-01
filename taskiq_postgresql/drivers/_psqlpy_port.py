@@ -33,6 +33,7 @@ from taskiq_postgresql.core.port.errors import (
     LISTEN_NOT_OPEN,
     first_listen_timeout,
     guarded,
+    redacting,
 )
 from taskiq_postgresql.core.port.handle import NOT_OPEN, DriverBase, HandleBase
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener, Row
@@ -226,17 +227,11 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
             DatabaseConnectionError: for an error of the block, with the
                 connection string and its password left out of the text.
         """
-        failure: Optional[DatabaseConnectionError] = None
-        try:
-            async with super().connection(timeout=timeout) as connection:
-                yield connection
-        except DatabaseConnectionError:
-            raise
-        except Exception as error:
-            failure = self.redacted(error)
-        # Raised outside the except block: see PsycopgHandle.connection.
-        if failure is not None:
-            raise failure from None
+        async with (
+            redacting(self.redacted),
+            super().connection(timeout=timeout) as connection,
+        ):
+            yield connection
 
     async def _close_pool(
         self,

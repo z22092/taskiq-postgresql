@@ -12,6 +12,7 @@ from taskiq_postgresql.core.port.errors import (
     first_listen_timeout,
     guarded,
     passwords,
+    redacting,
     without_dsn,
 )
 from taskiq_postgresql.exceptions import DatabaseConnectionError
@@ -157,3 +158,36 @@ def test_the_first_listen_timeout_names_the_deadline_and_nothing_else() -> None:
 
     assert type(error) is DatabaseConnectionError
     assert str(error) == "the first LISTEN got no answer within 0.05 s"
+
+
+@pytest.mark.anyio
+async def test_an_error_of_the_block__is_redacted_and_its_context_is_hidden() -> None:
+    with pytest.raises(DatabaseConnectionError) as raised:
+        async with redacting(redact):
+            raise RuntimeError(f"bad {URL}")
+
+    assert str(raised.value) == "bad <connection string>"
+    assert raised.value.__cause__ is None
+    # Set by the generator that received the original, and hidden.
+    assert raised.value.__suppress_context__ is True
+    assert SECRET not in str(raised.value)
+
+
+@pytest.mark.anyio
+async def test_a_block_that_ends_well__is_left_alone() -> None:
+    async with redacting(redact):
+        done = True
+
+    assert done
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", [DatabaseConnectionError("redacted"), TimeoutError()])
+async def test_an_error_already_redacted_or_in_passthrough__propagates_as_it_is(
+    error: Exception,
+) -> None:
+    with pytest.raises(type(error)) as raised:
+        async with redacting(redact, passthrough=(TimeoutError,)):
+            raise error
+
+    assert raised.value is error

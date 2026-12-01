@@ -199,7 +199,7 @@ class HandleBase(ABC, Generic[P, N]):
 
         The string is read here, in a frame that returns, so the caller keeps
         it in no local. The result has no cause; ``guarded`` and ``redacting``
-        raise it where it carries no context either.
+        raise it (see ``taskiq_postgresql.core.port.errors``).
         """
         return connection_error(error, self._dsn or "")
 

@@ -26,7 +26,7 @@ from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
 from taskiq_postgresql.core.port.deadlines import bounded
-from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
+from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN, redacting
 from taskiq_postgresql.core.port.facade import port_facade, port_of
 from taskiq_postgresql.core.port.handle import NOT_OPEN, HandleBase
 from taskiq_postgresql.core.port.health import notifications
@@ -151,23 +151,14 @@ class PsycopgDriver(QueryDriver):
                 ``query_timeout``, see ``fetch_row``.
         """
         handle = self._handle()
-        failure: Optional[DatabaseConnectionError] = None
-        try:
-            # No wait of the facade's own: the pool's ``timeout`` option
-            # (30 s by default) bounds it, as it always did.
-            async with handle.borrow(timeout=None) as connection:
-                yield connection
-        except (AsyncTimeoutError, DatabaseConnectionError):
-            # A query that got no answer, see fetch_row(); or an error that
-            # is already one of ours, and redacted.
-            raise
-        except Exception as error:
-            failure = self._hold.redacted(error)
-        # Raised outside the except block. An error thrown into a generator
-        # context manager is its context wherever it is raised, so the
-        # converted error also drops it from its display.
-        if failure is not None:
-            raise failure from None
+        # No wait of the facade's own: the pool's ``timeout`` option
+        # (30 s by default) bounds it, as it always did. A query that got no
+        # answer, see fetch_row(), is no failure of the connection.
+        async with (
+            redacting(self._hold.redacted, (AsyncTimeoutError,)),
+            handle.borrow(timeout=None) as connection,
+        ):
+            yield connection
 
     async def __aenter__(self) -> Self:
         """Enter the context manager; the first entry makes the pool."""

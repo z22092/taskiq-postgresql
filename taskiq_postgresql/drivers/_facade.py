@@ -68,8 +68,8 @@ class HandleHold:
         Return ``error`` as a connection error without the string or password.
 
         The string is read from the handle, in a frame that returns, so the
-        caller keeps it in no local. The result has no cause; the caller
-        raises it outside its ``except`` block.
+        caller keeps it in no local. The result has no cause; ``guarded`` and
+        ``redacting`` raise it (see ``taskiq_postgresql.core.port.errors``).
         """
         handle = self._handle
         if handle is None:

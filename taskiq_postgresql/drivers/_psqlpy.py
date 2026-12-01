@@ -22,7 +22,7 @@ from psqlpy import Connection, ConnectionPool, Listener, Transaction
 from typing_extensions import Self
 
 from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
-from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
+from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN, redacting
 from taskiq_postgresql.core.port.facade import port_facade, port_of
 from taskiq_postgresql.core.port.handle import NOT_OPEN, HandleBase
 from taskiq_postgresql.core.port.health import notifications
@@ -176,22 +176,13 @@ class PsqlpyDriver(QueryDriver):
         handle = self._hold.handle
         if handle is None:
             raise DatabaseConnectionError(NOT_OPEN)
-        failure: Optional[DatabaseConnectionError] = None
-        try:
-            # No deadline on the wait for a free connection: psqlpy's acquire
-            # has none, and that is what this driver always did.
-            async with handle.borrow(timeout=None) as connection:
-                yield connection
-        except DatabaseConnectionError:
-            # Already one of ours, and redacted.
-            raise
-        except Exception as error:
-            failure = self._hold.redacted(error)
-        # Raised outside the except block. An error thrown into a generator
-        # context manager is its context wherever it is raised, so the
-        # converted error also drops it from its display.
-        if failure is not None:
-            raise failure from None
+        # No deadline on the wait for a free connection: psqlpy's acquire has
+        # none, and that is what this driver always did.
+        async with (
+            redacting(self._hold.redacted),
+            handle.borrow(timeout=None) as connection,
+        ):
+            yield connection
 
     async def __aenter__(self) -> Self:
         """Enter the context manager; the first entry makes the pool."""
