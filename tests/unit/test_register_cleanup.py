@@ -7,12 +7,14 @@ inside the tests: the file collects, and each test fails on its own, where
 ``register_cleanup`` does not exist yet.
 """
 
+import asyncio
 from datetime import timedelta
 from typing import Any
 
 import pytest
 from taskiq import InMemoryBroker
 from taskiq.abc.broker import AsyncBroker
+from taskiq.result_backends.dummy import DummyResultBackend
 from taskiq.schedule_sources import LabelScheduleSource
 
 from taskiq_postgresql.broker import PostgresqlBroker
@@ -228,6 +230,13 @@ def test_register_when_the_name_is_empty__then_it_raises_value_error(name: str) 
     assert_refused(make_broker(), ValueError, "task_name", cron=CRON, task_name=name)
 
 
+@pytest.mark.parametrize("name", [5, None, b"app:purge"])
+def test_register_when_the_name_is_not_a_string__then_it_raises_type_error(
+    name: Any,
+) -> None:
+    assert_refused(make_broker(), TypeError, "task_name", cron=CRON, task_name=name)
+
+
 def test_register_when_it_is_called_twice__then_the_second_call_is_refused() -> None:
     broker = make_broker()
     first = register(broker, cron=CRON)
@@ -248,3 +257,152 @@ def test_register_when_the_name_belongs_to_another_task__then_it_is_refused() ->
     assert_refused(broker, ValueError, "task_name", cron=CRON, task_name="taken")
 
     assert broker.find_task("taken") is taken
+
+
+@pytest.mark.parametrize("offset", ["Europe/Lisbn", "PT1H", "01:00:00"])
+def test_register_when_the_offset_names_no_time_zone__then_it_raises_value_error(
+    offset: str,
+) -> None:
+    # A duration string reads as a timedelta on taskiq 0.13 and as a zone name
+    # on 0.11.7, where the unknown name stops the scheduler.
+    caught = assert_refused(
+        make_broker(), ValueError, "cron_offset", cron=CRON, cron_offset=offset
+    )
+
+    assert "timedelta" in str(caught.value)
+
+
+@pytest.mark.parametrize("offset", ["Europe/Lisbon", timedelta(hours=1), None])
+def test_register_when_the_offset_is_usable__then_it_registers(offset: Any) -> None:
+    broker = make_broker()
+
+    task = register(broker, cron=CRON, cron_offset=offset)
+
+    assert broker.find_task(DEFAULT_NAME) is task
+
+
+@pytest.mark.parametrize(
+    "cron",
+    [
+        "0 3 * * *",
+        "*/15 * * * *",
+        "0 0-6/2 * * 1-5",
+        "0,30 * * * *",
+        "0 3 * * 0",
+    ],
+)
+def test_register_when_cron_is_one_the_scheduler_reads__then_it_registers(
+    cron: str,
+) -> None:
+    broker = make_broker()
+
+    task = register(broker, cron=cron)
+
+    assert task.labels == {"schedule": [{"cron": cron}]}
+
+
+@pytest.mark.parametrize(
+    "cron",
+    [
+        "*/0 * * * *",
+        "0 3 * * 7",
+        "60 * * * *",
+        "abc * * * *",
+        "0 3 * *",
+        "0  3 * * *",
+        "0 3 * * mon",
+        "0 5-1 * * *",
+        "0 3 * * 5-1",
+        "*,5 * * * *",
+    ],
+)
+def test_register_when_cron_is_one_the_scheduler_cannot_use__then_value_error(
+    cron: str,
+) -> None:
+    # Each is a ValueError at registration: the scheduler would crash on a zero
+    # step, never fire on a value out of range, or read the form as something
+    # else (a name, a range that wraps, `*` inside a list).
+    assert_refused(make_broker(), ValueError, "cron", cron=cron)
+
+
+def test_register_when_sunday_is_seven__then_the_error_says_it_is_zero() -> None:
+    caught = assert_refused(make_broker(), ValueError, "cron", cron="0 3 * * 7")
+
+    assert "Sunday is 0" in str(caught.value)
+
+
+@pytest.mark.anyio
+async def test_the_task_when_the_backend_is_swapped__then_it_cleans_the_new_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = make_backend(), make_backend()
+    calls: list[str] = []
+
+    def counting(name: str) -> Any:
+        async def cleanup() -> int:
+            calls.append(name)
+            return COUNT
+
+        return cleanup
+
+    monkeypatch.setattr(first, "cleanup", counting("first"))
+    monkeypatch.setattr(second, "cleanup", counting("second"))
+    broker = InMemoryBroker().with_result_backend(first)
+    task = register(broker, cron=CRON)
+    broker.with_result_backend(second)
+
+    assert await task.original_func() == COUNT
+    assert calls == ["second"]
+
+
+@pytest.mark.anyio
+async def test_the_task_when_the_backend_is_unusable__then_it_raises_type_error() -> (
+    None
+):
+    broker = make_broker()
+    task = register(broker, cron=CRON)
+    broker.with_result_backend(DummyResultBackend())
+
+    with pytest.raises(TypeError, match="result_backend"):
+        await task.original_func()
+
+
+@pytest.mark.anyio
+async def test_the_task_when_cleanup_fails__then_the_error_leaks_no_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = make_backend()
+    broker = InMemoryBroker().with_result_backend(backend)
+
+    async def failing() -> int:
+        msg = "row value 42 must not leak"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(backend, "cleanup", failing)
+    task = register(broker, cron=CRON)
+
+    with pytest.raises(RuntimeError, match="Cleaning up old results failed") as caught:
+        await task.original_func()
+
+    assert "must not leak" not in str(caught.value)
+    assert "RuntimeError" in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.anyio
+async def test_the_task_when_it_is_cancelled__then_the_cancellation_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = make_backend()
+    broker = InMemoryBroker().with_result_backend(backend)
+
+    async def cancelled() -> int:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(backend, "cleanup", cancelled)
+    task = register(broker, cron=CRON)
+
+    with pytest.raises(asyncio.CancelledError):
+        await task.original_func()
