@@ -45,9 +45,8 @@ from taskiq_postgresql.exceptions import HOW_TO_MIGRATE, SchemaNotReadyError
 
 if TYPE_CHECKING:
     from taskiq_postgresql.abc.driver import QueryDriver
-    from taskiq_postgresql.core.port.protocol import Codec, Connection
+    from taskiq_postgresql.core.port.protocol import Codec, Connection, Row
     from taskiq_postgresql.migrations import (
-        CatalogState,
         PendingStep,
         SchemaProblem,
         TableSchema,
@@ -188,28 +187,29 @@ async def _migrate(declaration: TableDeclaration, connection: Session) -> None:
 class _Runner(Protocol):
     """What the startup flow needs of one connection in one transaction."""
 
-    async def lock(self, statement: Statement, params: Sequence[str]) -> None:
-        """Take the migration lock."""
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
+        """Run a statement with its values bound; the rows are discarded."""
         ...
 
     async def script(self, script: Script) -> None:
         """Run a script of DDL."""
         ...
 
-    async def catalog(self, schema: TableSchema) -> CatalogState:
-        """Read what the database holds for ``schema``'s table."""
-        ...
-
-    async def probe(self, declaration: TableDeclaration) -> bool:
-        """Tell whether every relation of the declared table exists."""
+    async def value(self, statement: Statement, params: Sequence[object]) -> Any:
+        """Return the first column of the first row, or ``None`` for no row."""
         ...
 
 
 class _Flow(Protocol):
     """What the startup flow needs of a driver: a check, and a transaction."""
 
-    async def read_catalog(self, schema: TableSchema) -> CatalogState:
-        """Read the catalog on the driver's own pool, with no transaction."""
+    async def read(self, statement: Statement) -> Any:
+        """
+        Run a read on the driver's own pool, with no transaction.
+
+        Returns:
+            The first column of the first row, or ``None`` for no row.
+        """
         ...
 
     def transaction(self) -> AbstractAsyncContextManager[_Runner]:
@@ -224,12 +224,17 @@ async def _start(
     run_migrations: bool,
     flow: _Flow,
 ) -> None:
-    from taskiq_postgresql.migrations import plan_migration  # noqa: PLC0415
+    from taskiq_postgresql.migrations import (  # noqa: PLC0415
+        catalog_state,
+        plan_migration,
+    )
 
     if not run_migrations:
         if schema is None:
             return
-        plan = plan_migration([schema], await flow.read_catalog(schema))
+        # catalog_state refuses a missing row with its own error.
+        state = catalog_state(await flow.read(_catalog_statement(schema)))
+        plan = plan_migration([schema], state)
         if not plan.is_ready:
             raise SchemaNotReadyError(schema.name, plan.pending, plan.problems)
         # Ready: a step still pending lacks indexes only.
@@ -240,9 +245,10 @@ async def _start(
         if schema is None:
             # Nothing to compare with: the probe of releases before the
             # comparison, which skips the lock once every relation exists.
-            current = await runner.probe(declaration)
+            current = bool(await runner.value(*_probe(declaration)))
         else:
-            plan = plan_migration([schema], await runner.catalog(schema))
+            state = catalog_state(await runner.value(_catalog_statement(schema), ()))
+            plan = plan_migration([schema], state)
             current, problems = plan.is_current, plan.problems
         if not current:
             await _run_steps(declaration, runner)
@@ -257,7 +263,7 @@ async def _run_steps(declaration: TableDeclaration, runner: _Runner) -> None:
     lock = MigrationLockQuery(table)
     # A concurrent startup waits here for the commit; its IF NOT EXISTS then
     # finds the objects instead of failing on a duplicate catalog entry.
-    await runner.lock(lock.statement(), lock.params())
+    await runner.execute(lock.statement(), lock.params())
     await runner.script(CreateTableQuery(table, declaration.table_columns).script())
     if declaration.index_columns is not None:
         await runner.script(CreateIndexQuery(table).script(declaration.index_columns))
@@ -269,6 +275,18 @@ async def _run_steps(declaration: TableDeclaration, runner: _Runner) -> None:
         # A step that declares nothing has no statement to run.
         if script.text:
             await runner.script(script)
+
+
+def _catalog_statement(schema: TableSchema) -> Statement:
+    """Return the read-only catalog query of one table."""
+    from taskiq_postgresql.migrations import catalog_tables  # noqa: PLC0415
+
+    return catalog_read(catalog_tables([schema]))
+
+
+def _first_column(statement: Statement, row: Optional[Row]) -> Any:
+    """Return the first column of ``row``, or ``None`` when there is no row."""
+    return None if row is None else row[statement.columns[0][0]]
 
 
 def _probe(declaration: TableDeclaration) -> tuple[Statement, list[str]]:
@@ -290,20 +308,14 @@ class _SessionRunner:
     def __init__(self, session: Session) -> None:
         self._session = session
 
-    async def lock(self, statement: Statement, params: Sequence[str]) -> None:
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
         await self._session.execute(statement.text, *params)
 
     async def script(self, script: Script) -> None:
         await self._session.execute(script.text)
 
-    async def catalog(self, schema: TableSchema) -> CatalogState:
-        from taskiq_postgresql.migrations import read_catalog  # noqa: PLC0415
-
-        return await read_catalog([schema], self._session.fetch_value)
-
-    async def probe(self, declaration: TableDeclaration) -> bool:
-        statement, params = _probe(declaration)
-        return bool(await self._session.fetch_value(statement.text, *params))
+    async def value(self, statement: Statement, params: Sequence[object]) -> Any:
+        return await self._session.fetch_value(statement.text, *params)
 
 
 class _SessionFlow:
@@ -317,10 +329,8 @@ class _SessionFlow:
         self._fetch_value = fetch_value
         self._session = session
 
-    async def read_catalog(self, schema: TableSchema) -> CatalogState:
-        from taskiq_postgresql.migrations import read_catalog  # noqa: PLC0415
-
-        return await read_catalog([schema], self._fetch_value)
+    async def read(self, statement: Statement) -> Any:
+        return await self._fetch_value(statement.text)
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[_Runner, None]:
@@ -335,25 +345,13 @@ class _PortRunner:
         self._port = port
         self._connection = connection
 
-    async def lock(self, statement: Statement, params: Sequence[str]) -> None:
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
         await self._connection.execute(statement, binds(self._port, statement, params))
 
     async def script(self, script: Script) -> None:
         await self._connection.run_script(script)
 
-    async def catalog(self, schema: TableSchema) -> CatalogState:
-        from taskiq_postgresql.migrations import (  # noqa: PLC0415
-            catalog_state,
-            catalog_tables,
-        )
-
-        statement = catalog_read(catalog_tables([schema]))
-        found = rows(self._port, statement, await self._connection.fetch(statement, []))
-        # catalog_state refuses a missing row with its own error.
-        return catalog_state(found[0]["catalog"] if found else None)
-
-    async def probe(self, declaration: TableDeclaration) -> bool:
-        statement, params = _probe(declaration)
+    async def value(self, statement: Statement, params: Sequence[object]) -> Any:
         found = rows(
             self._port,
             statement,
@@ -361,7 +359,7 @@ class _PortRunner:
                 statement, binds(self._port, statement, params)
             ),
         )
-        return bool(found and found[0]["?column?"])
+        return _first_column(statement, found[0] if found else None)
 
 
 class _PortFlow:
@@ -370,18 +368,8 @@ class _PortFlow:
     def __init__(self, facade: PortFacade) -> None:
         self._facade = facade
 
-    async def read_catalog(self, schema: TableSchema) -> CatalogState:
-        from taskiq_postgresql.migrations import (  # noqa: PLC0415
-            catalog_state,
-            catalog_tables,
-        )
-
-        row = await fetch_first(
-            self._facade,
-            catalog_read(catalog_tables([schema])),
-            [],
-        )
-        return catalog_state(None if row is None else row["catalog"])
+    async def read(self, statement: Statement) -> Any:
+        return _first_column(statement, await fetch_first(self._facade, statement, []))
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[_Runner, None]:
