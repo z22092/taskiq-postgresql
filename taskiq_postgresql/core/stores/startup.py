@@ -2,12 +2,18 @@
 The startup flow the bundled query drivers run.
 
 ``start_table`` checks or migrates the table; a driver lends it only its own
-primitives, a ``Session`` on one connection in one transaction. With the
-component's kind, one read-only catalog query (``read_catalog``), compared with
-the table's description (``plan_migration``), tells what the table lacks. A
-driver that migrates skips the lock and the DDL when no step is pending; one
-that does not migrate refuses to start without the table or one of its
-columns. Both log what only slows the component down or needs a person.
+primitives, a ``Session`` on one connection in one transaction. ``start_port``
+is the same flow on the driver port, for a facade that runs on it. With the
+component's kind, one read-only catalog query, compared with the table's
+description (``plan_migration``), tells what the table lacks. A driver that
+migrates skips the lock and the DDL when no step is pending; one that does not
+migrate refuses to start without the table or one of its columns. Both log what
+only slows the component down or needs a person.
+
+Both paths run one flow (``_start``) and one list of steps (``_run_steps``);
+what differs is only how a statement reaches the server (``_SessionRunner`` or
+``_PortRunner``), so a step added to a table later runs on both with no other
+change.
 
 ``taskiq_postgresql.migrations`` is imported inside the functions that use it:
 the components import the stores, and importing a component must not load the
@@ -17,23 +23,29 @@ migration code or a driver; the drivers import this module, so it names none.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Protocol
 
+from taskiq_postgresql.core.port.codec import binds, rows
+from taskiq_postgresql.core.port.facade import PortFacade
+from taskiq_postgresql.core.sql import Script, Statement
 from taskiq_postgresql.core.sql.catalog import (
     CreateIndexQuery,
     CreateTableQuery,
     MigrationLockQuery,
     RelationsExistQuery,
-    declared_step_script,
+    catalog_read,
+    declared_step_typed_script,
 )
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.core.stores.port_calls import fetch_first
 from taskiq_postgresql.exceptions import HOW_TO_MIGRATE, SchemaNotReadyError
 
 if TYPE_CHECKING:
     from taskiq_postgresql.abc.driver import QueryDriver
+    from taskiq_postgresql.core.port.protocol import Codec, Connection, Row
     from taskiq_postgresql.migrations import (
         PendingStep,
         SchemaProblem,
@@ -86,50 +98,41 @@ async def start_table(
             column is missing, or a problem no step fixes keeps the component
             from working.
     """
-    from taskiq_postgresql.migrations import (  # noqa: PLC0415
-        plan_migration,
-        read_catalog,
+    await _start(
+        declaration,
+        schema,
+        run_migrations=run_migrations,
+        flow=_SessionFlow(fetch_value, session),
     )
 
-    if not run_migrations:
-        if schema is None:
-            return
-        plan = plan_migration([schema], await read_catalog([schema], fetch_value))
-        if not plan.is_ready:
-            raise SchemaNotReadyError(schema.name, plan.pending, plan.problems)
-        # Ready: a step still pending lacks indexes only.
-        _warn(schema.name, plan.pending, plan.problems)
-        return
-    problems: Sequence[SchemaProblem] = ()
-    async with session() as connection:
-        if schema is None:
-            # Nothing to compare with: the probe of releases before the
-            # comparison, which skips the lock once every relation exists.
-            probe = RelationsExistQuery(declaration.table)
-            current = bool(
-                await connection.fetch_value(
-                    probe.make_query(
-                        declaration.index_columns,
-                        added_columns=declaration.added_columns,
-                        added_indexes=declaration.added_indexes,
-                    ),
-                    *probe.params(
-                        declaration.index_columns,
-                        added_columns=declaration.added_columns,
-                        added_indexes=declaration.added_indexes,
-                    ),
-                ),
-            )
-        else:
-            plan = plan_migration(
-                [schema],
-                await read_catalog([schema], connection.fetch_value),
-            )
-            current, problems = plan.is_current, plan.problems
-        if not current:
-            await _migrate(declaration, connection)
-    # The DDL ran every pending step; IF NOT EXISTS skipped what no step fixes.
-    _warn(declaration.table.configured, (), problems)
+
+async def start_port(facade: QueryDriver) -> None:
+    """
+    Check the table of ``facade``, or migrate it, on the driver port.
+
+    The same flow as ``start_table``, with the statements of the catalog sent
+    to a connection of the facade's handle. The handle is opened when the
+    flow first needs a connection: a driver that no component owns and that
+    does not migrate has nothing to check and opens none.
+
+    Args:
+        facade: The query driver of a component, on the port.
+
+    Raises:
+        SchemaNotReadyError: without ``run_migrations``, when the table or a
+            column is missing, or a problem no step fixes keeps the component
+            from working.
+        TypeError: if ``facade`` does not run on the port.
+    """
+    if not isinstance(facade, PortFacade):
+        msg = f"{type(facade).__name__} is not a facade on the driver port"
+        raise TypeError(msg)
+    await _start(
+        TableDeclaration.of_driver(facade),
+        described_table(facade),
+        run_migrations=facade.run_migrations,
+        flow=_PortFlow(facade),
+    )
 
 
 async def start_driver(
@@ -178,26 +181,206 @@ async def _first_value(driver: QueryDriver, query: str) -> Any:
 
 
 async def _migrate(declaration: TableDeclaration, connection: Session) -> None:
+    await _run_steps(declaration, _SessionRunner(connection))
+
+
+class _Runner(Protocol):
+    """What the startup flow needs of one connection in one transaction."""
+
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
+        """Run a statement with its values bound; the rows are discarded."""
+        ...
+
+    async def script(self, script: Script) -> None:
+        """Run a script of DDL."""
+        ...
+
+    async def value(self, statement: Statement, params: Sequence[object]) -> Any:
+        """Return the first column of the first row, or ``None`` for no row."""
+        ...
+
+
+class _Flow(Protocol):
+    """What the startup flow needs of a driver: a check, and a transaction."""
+
+    async def read(self, statement: Statement) -> Any:
+        """
+        Run a read on the driver's own pool, with no transaction.
+
+        Returns:
+            The first column of the first row, or ``None`` for no row.
+        """
+        ...
+
+    def transaction(self) -> AbstractAsyncContextManager[_Runner]:
+        """Open the driver's pool and one transaction on one connection."""
+        ...
+
+
+async def _start(
+    declaration: TableDeclaration,
+    schema: Optional[TableSchema],
+    *,
+    run_migrations: bool,
+    flow: _Flow,
+) -> None:
+    from taskiq_postgresql.migrations import (  # noqa: PLC0415
+        catalog_state,
+        plan_migration,
+    )
+
+    if not run_migrations:
+        if schema is None:
+            return
+        # catalog_state refuses a missing row with its own error.
+        state = catalog_state(await flow.read(_catalog_statement(schema)))
+        plan = plan_migration([schema], state)
+        if not plan.is_ready:
+            raise SchemaNotReadyError(schema.name, plan.pending, plan.problems)
+        # Ready: a step still pending lacks indexes only.
+        _warn(schema.name, plan.pending, plan.problems)
+        return
+    problems: Sequence[SchemaProblem] = ()
+    async with flow.transaction() as runner:
+        if schema is None:
+            # Nothing to compare with: the probe of releases before the
+            # comparison, which skips the lock once every relation exists.
+            current = bool(await runner.value(*_probe(declaration)))
+        else:
+            state = catalog_state(await runner.value(_catalog_statement(schema), ()))
+            plan = plan_migration([schema], state)
+            current, problems = plan.is_current, plan.problems
+        if not current:
+            await _run_steps(declaration, runner)
+    # The DDL ran every pending step; IF NOT EXISTS skipped what no step fixes.
+    _warn(declaration.table.configured, (), problems)
+
+
+async def _run_steps(declaration: TableDeclaration, runner: _Runner) -> None:
+    # The one place that runs a table's steps, for every runner: a step a
+    # release adds to the declaration runs on the session and on the port.
     table = declaration.table
     lock = MigrationLockQuery(table)
     # A concurrent startup waits here for the commit; its IF NOT EXISTS then
     # finds the objects instead of failing on a duplicate catalog entry.
-    await connection.execute(lock.make_query(), *lock.params())
-    await connection.execute(
-        CreateTableQuery(table, declaration.table_columns).make_query(),
-    )
+    await runner.execute(lock.statement(), lock.params())
+    await runner.script(CreateTableQuery(table, declaration.table_columns).script())
     if declaration.index_columns is not None:
-        await connection.execute(
-            CreateIndexQuery(table).make_query(declaration.index_columns),
-        )
+        await runner.script(CreateIndexQuery(table).script(declaration.index_columns))
     # Last, one script per step in the order they are declared, so a table an
     # older release created gets them too. The statements are the ones the
     # migration description holds for the step (declared_step_statements).
     for step in declaration.steps:
-        script = declared_step_script(table, step)
+        script = declared_step_typed_script(table, step)
         # A step that declares nothing has no statement to run.
-        if script:
-            await connection.execute(script)
+        if script.text:
+            await runner.script(script)
+
+
+def _catalog_statement(schema: TableSchema) -> Statement:
+    """Return the read-only catalog query of one table."""
+    from taskiq_postgresql.migrations import catalog_tables  # noqa: PLC0415
+
+    return catalog_read(catalog_tables([schema]))
+
+
+def _first_column(statement: Statement, row: Optional[Row]) -> Any:
+    """Return the first column of ``row``, or ``None`` when there is no row."""
+    return None if row is None else row[statement.columns[0][0]]
+
+
+def _probe(declaration: TableDeclaration) -> tuple[Statement, list[str]]:
+    """Return the relations probe of a table and its arguments."""
+    probe = RelationsExistQuery(declaration.table)
+    options = {
+        "added_columns": declaration.added_columns,
+        "added_indexes": declaration.added_indexes,
+    }
+    return (
+        probe.statement(declaration.index_columns, **options),
+        probe.params(declaration.index_columns, **options),
+    )
+
+
+class _SessionRunner:
+    """Runs the flow's statements on a driver's own ``Session``."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
+        await self._session.execute(statement.text, *params)
+
+    async def script(self, script: Script) -> None:
+        await self._session.execute(script.text)
+
+    async def value(self, statement: Statement, params: Sequence[object]) -> Any:
+        return await self._session.fetch_value(statement.text, *params)
+
+
+class _SessionFlow:
+    """The flow over a driver that lends a ``Session``."""
+
+    def __init__(
+        self,
+        fetch_value: Callable[[str], Awaitable[Any]],
+        session: Callable[[], AbstractAsyncContextManager[Session]],
+    ) -> None:
+        self._fetch_value = fetch_value
+        self._session = session
+
+    async def read(self, statement: Statement) -> Any:
+        return await self._fetch_value(statement.text)
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[_Runner, None]:
+        async with self._session() as connection:
+            yield _SessionRunner(connection)
+
+
+class _PortRunner:
+    """Runs the flow's statements on one connection of the port."""
+
+    def __init__(self, port: Codec, connection: Connection) -> None:
+        self._port = port
+        self._connection = connection
+
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
+        await self._connection.execute(statement, binds(self._port, statement, params))
+
+    async def script(self, script: Script) -> None:
+        await self._connection.run_script(script)
+
+    async def value(self, statement: Statement, params: Sequence[object]) -> Any:
+        found = rows(
+            self._port,
+            statement,
+            await self._connection.fetch(
+                statement, binds(self._port, statement, params)
+            ),
+        )
+        return _first_column(statement, found[0] if found else None)
+
+
+class _PortFlow:
+    """The flow over a facade that runs on the port."""
+
+    def __init__(self, facade: PortFacade) -> None:
+        self._facade = facade
+
+    async def read(self, statement: Statement) -> Any:
+        return _first_column(statement, await fetch_first(self._facade, statement, []))
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[_Runner, None]:
+        # The handle is opened here, when a transaction is needed, and not by
+        # start_port: a start that checks nothing opens no pool.
+        handle, port = await self._facade.port_handle()
+        async with (
+            handle.connection(timeout=self._facade.port_lease_timeout) as connection,
+            connection.transaction() as inner,
+        ):
+            yield _PortRunner(port, inner)
 
 
 def _warn(

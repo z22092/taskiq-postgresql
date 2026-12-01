@@ -28,9 +28,10 @@ from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
 from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.core.sql.catalog import Column, notify_statement
 from taskiq_postgresql.drivers._asyncpg import AsyncpgDriver
-from taskiq_postgresql.exceptions import ResultIsMissingError
+from taskiq_postgresql.exceptions import ResultIsMissingError, SchemaNotReadyError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
+from tests.helpers import word
 
 DSN = "postgresql://u@localhost/db"
 
@@ -348,7 +349,7 @@ async def test_when_the_driver_is_deleted_and_assigned__then_the_operation_goes_
     [make_broker, make_result_backend, make_scheduler_source],
     ids=["broker", "result-backend", "scheduler-source"],
 )
-async def test_when_on_startup_raises__then_startup_raises_it_and_nothing_closes(
+async def test_when_on_startup_raises__then_startup_raises_it_and_the_driver_closes(
     make: Callable[[], tuple[Any, ...]],
 ) -> None:
     component, driver, *_ = make()
@@ -359,7 +360,90 @@ async def test_when_on_startup_raises__then_startup_raises_it_and_nothing_closes
         await component.startup()
 
     assert raised.value is error
-    assert [call[0] for call in driver.calls] == ["on_startup"]
+    assert [call[0] for call in driver.calls] == ["on_startup", "on_shutdown"]
+
+
+# Not a real server: the shape of one, so a leak of it would show. The
+# password is made up at run time, so no literal looks like a credential.
+LEAKY_PASSWORD = word()
+LEAKY_DSN = f"postgresql://svc:{LEAKY_PASSWORD}@db.internal:5432/app"
+
+
+class LeakyCloseError(Exception):
+    """A closing error whose text carries a DSN with a password."""
+
+
+def failed_close_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """The warnings the library logged, from any of its loggers."""
+    return [
+        record
+        for record in caplog.records
+        if record.name.startswith("taskiq_postgresql.")
+        and record.levelno == logging.WARNING
+    ]
+
+
+def assert_logged_by_type_only(record: logging.LogRecord) -> None:
+    """The record names the closing error's type, never its text or the DSN."""
+    shown = f"{record.getMessage()} {record.args} {record.exc_text}"
+    assert "LeakyCloseError" in record.getMessage()
+    assert LEAKY_PASSWORD not in shown
+    assert LEAKY_DSN not in shown
+    assert record.exc_info is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "make",
+    [make_broker, make_result_backend, make_scheduler_source],
+    ids=["broker", "result-backend", "scheduler-source"],
+)
+async def test_when_the_close_after_startup_fails__then_the_error_is_logged_by_type(
+    make: Callable[[], tuple[Any, ...]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    component, driver, *_ = make()
+    error = SchemaNotReadyError("the table is missing")
+    driver.on_startup_raises = error
+
+    async def failing_close() -> None:
+        raise LeakyCloseError(f"could not close {LEAKY_DSN}")
+
+    driver.on_shutdown = failing_close  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING), pytest.raises(SchemaNotReadyError) as raised:
+        await component.startup()
+
+    assert raised.value is error
+    warnings_logged = failed_close_warnings(caplog)
+    assert len(warnings_logged) == 1
+    assert_logged_by_type_only(warnings_logged[0])
+
+
+@pytest.mark.anyio
+async def test_broker_when_the_listen_start_fails__then_the_close_error_is_typed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broker, driver, _ = make_broker()
+    error = SchemaNotReadyError("listen failed")
+
+    async def failing_listen_start() -> None:
+        raise error
+
+    async def failing_listen_close() -> None:
+        raise LeakyCloseError(f"could not close {LEAKY_DSN}")
+
+    broker.listen_driver.on_startup = failing_listen_start  # type: ignore[method-assign]
+    broker.listen_driver.on_shutdown = failing_listen_close  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING), pytest.raises(SchemaNotReadyError) as raised:
+        await broker.startup()
+
+    assert raised.value is error
+    assert [call[0] for call in driver.calls] == ["on_startup", "on_shutdown"]
+    warnings_logged = failed_close_warnings(caplog)
+    assert len(warnings_logged) == 1
+    assert_logged_by_type_only(warnings_logged[0])
 
 
 """The calls of the broker."""

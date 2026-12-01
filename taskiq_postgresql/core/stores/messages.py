@@ -8,7 +8,13 @@ from taskiq_postgresql.core.sql.catalog import (
     ClaimByIdQuery,
     ClaimColumns,
     ClaimDueQuery,
+    InsertQuery,
     notify_statement,
+)
+from taskiq_postgresql.core.stores.port_calls import (
+    execute_statement,
+    fetch_first,
+    fetch_rows,
 )
 from taskiq_postgresql.core.stores.schema import TableStore
 
@@ -16,7 +22,10 @@ if TYPE_CHECKING:
     from taskiq import BrokerMessage
 
     from taskiq_postgresql.broker import Table
+    from taskiq_postgresql.core.sql import Statement
+    from taskiq_postgresql.core.sql.catalog import Column
     from taskiq_postgresql.core.sql.identifier import Identifier
+    from taskiq_postgresql.core.stores.declaration import TableDeclaration
     from taskiq_postgresql.core.stores.schema import SchemaStore
 
 
@@ -32,6 +41,10 @@ class MessageStore(TableStore):
     def __init__(self, schema: SchemaStore, table: Table) -> None:
         """
         Build the claim statements of the table.
+
+        They are built once, here, for the driver the component was made with,
+        as the path of today builds them; a swapped driver does not rebuild
+        them (see ``TableStore._prepared`` for what is built per driver).
 
         Args:
             schema: The store of the table.
@@ -65,6 +78,24 @@ class MessageStore(TableStore):
         """
         self.driver.query_timeout = query_timeout
 
+    def _insert_columns(self) -> list[Column]:
+        """The columns an insert writes, in the order of its values."""
+        columns = self._table
+        return [
+            columns.task_id,
+            columns.task_name,
+            columns.message,
+            columns.labels,
+            columns.channel,
+            columns.not_before,
+        ]
+
+    def _insert_statement(self, declaration: TableDeclaration) -> Statement:
+        return InsertQuery(declaration.table).statement(
+            self._insert_columns(),
+            [self._table.primary_key],
+        )
+
     async def insert(
         self,
         message: BrokerMessage,
@@ -83,23 +114,25 @@ class MessageStore(TableStore):
             The id of the new row.
         """
         columns = self._table
+        values = [
+            message.task_id,
+            message.task_name,
+            message.message,
+            message.labels,
+            channel,
+            delay_seconds,
+        ]
+        facade = self._facade()
+        if facade is not None:
+            rows = await fetch_rows(
+                facade,
+                self._prepared(self._insert_statement),
+                values,
+            )
+            return rows[0][columns.primary_key.name] if rows else None
         return await self.driver.insert(
-            [
-                columns.task_id,
-                columns.task_name,
-                columns.message,
-                columns.labels,
-                columns.channel,
-                columns.not_before,
-            ],
-            [
-                message.task_id,
-                message.task_name,
-                message.message,
-                message.labels,
-                channel,
-                delay_seconds,
-            ],
+            self._insert_columns(),
+            values,
             [columns.primary_key],
         )
 
@@ -111,6 +144,14 @@ class MessageStore(TableStore):
             channel: The channel to notify.
             message_id: The id of the stored message, sent as the payload.
         """
+        facade = self._facade()
+        if facade is not None:
+            await execute_statement(
+                facade,
+                notify_statement(),
+                [channel.name, str(message_id)],
+            )
+            return
         await self.driver.execute(
             notify_statement().text,
             channel.name,
@@ -127,6 +168,9 @@ class MessageStore(TableStore):
         Returns:
             The row, or ``None`` when no message is due.
         """
+        facade = self._facade()
+        if facade is not None:
+            return await fetch_first(facade, self.claim_due_statement, [channel])
         return await self.driver.fetch_row(self.claim_due_statement.text, channel)
 
     async def claim_by_id(
@@ -144,6 +188,13 @@ class MessageStore(TableStore):
         Returns:
             The row, or ``None`` when that message is not due or is gone.
         """
+        facade = self._facade()
+        if facade is not None:
+            return await fetch_first(
+                facade,
+                self.claim_by_id_statement,
+                [channel, message_id],
+            )
         return await self.driver.fetch_row(
             self.claim_by_id_statement.text,
             channel,

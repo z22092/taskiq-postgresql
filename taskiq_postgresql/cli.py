@@ -14,9 +14,8 @@ import argparse
 import asyncio
 import inspect
 import json
-import re
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -25,9 +24,10 @@ from typing import (
     NamedTuple,
     Sequence,
 )
-from urllib.parse import unquote, urlsplit
 
 from taskiq.abc.cmd import TaskiqCMD
+
+from taskiq_postgresql.core.port.errors import without_dsn
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -58,11 +58,6 @@ _CHECK_EXIT_STATUS = (
 )
 _BEHIND: Final = 3
 _NEEDS_A_PERSON: Final = 4
-# libpq's password option: a word of the key=value form, quoted or not, or a
-# parameter of a URL's query.
-_PASSWORD_OPTION: Final = re.compile(
-    r"(?:^|[\s?&])password\s*=\s*(?:'((?:[^'\\]|\\.)*)'|([^\s&]+))",
-)
 
 
 class PostgresqlCMD(TaskiqCMD):
@@ -115,7 +110,7 @@ class _ConnectionStringError(Exception):
     def __init__(self, error: Exception, dsn: str) -> None:
         # Only the scrubbed text is kept: an attribute holding the string
         # would reach an error tracker that captures locals or attributes.
-        super().__init__(f"{type(error).__name__}: {_without_dsn(str(error), dsn)}")
+        super().__init__(f"{type(error).__name__}: {without_dsn(str(error), dsn)}")
 
     def __str__(self) -> str:
         """The driver's error, without the connection string or its password."""
@@ -717,32 +712,6 @@ async def _connecting(dsn: str) -> AsyncGenerator[None, None]:
         yield
     except Exception as error:
         raise _ConnectionStringError(error, dsn) from error
-
-
-def _without_dsn(text: str, dsn: str) -> str:
-    """Return ``text`` without ``dsn`` and without the password in it."""
-    if dsn:
-        text = text.replace(dsn, "<connection string>")
-    # The longest first, so a password that holds another goes whole.
-    for password in sorted(_passwords(dsn), key=len, reverse=True):
-        text = text.replace(password, "***")
-    return text
-
-
-def _passwords(dsn: str) -> set[str]:
-    """Return the password in ``dsn``, as written and percent-decoded."""
-    written: list[str | None] = []
-    with suppress(ValueError):
-        # urllib refuses a URL with a malformed IPv6 address.
-        written.append(urlsplit(dsn).password)
-    for quoted, bare in _PASSWORD_OPTION.findall(dsn):
-        written.append(re.sub(r"\\(.)", r"\1", quoted) or bare)
-    return {
-        form
-        for password in written
-        if password
-        for form in (password, unquote(password))
-    }
 
 
 def _fail(error: Exception) -> int:

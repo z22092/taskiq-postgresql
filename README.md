@@ -476,11 +476,11 @@ sessions sooner.
 
 With asyncpg and psycopg, a claim that gets no answer within `query_timeout`
 seconds is given up and logged as an error, a connection that does not answer
-is dropped from the pool, and the sweep tries again. asyncpg first gives the
-server up to `query_timeout` more to cancel the query, so it may take about
-twice `query_timeout` to give a claim up. A pool gets over silent connections
-one claim at a time, so with several of them the sweep delivers again after
-each has timed out once. A claim given up after its `DELETE` was done loses
+is dropped from the pool, and the sweep tries again. The connection is then
+aborted, which gets one more second at most to end the wait, so a claim is
+given up within `query_timeout` plus that second. A pool gets over silent
+connections one claim at a time, so with several of them the sweep delivers
+again after each has timed out once. A claim given up after its `DELETE` was done loses
 that message, as any lost answer to a claim does under at-most-once delivery.
 
 `shutdown()` gives a connection that does not answer `query_timeout` seconds
