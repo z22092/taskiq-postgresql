@@ -269,6 +269,7 @@ class FakeFacade(PortQueryFacade[Any]):
         abort: bool = True,
         query_timeout: Optional[float] = QUERY_TIMEOUT,
         lease_timeout: Optional[float] = LEASE_TIMEOUT,
+        encode_before_lend: bool = True,
     ) -> None:
         # The declaration a component of this kind hands its driver.
         component = build_component(kind, table_name=table_name)
@@ -287,6 +288,7 @@ class FakeFacade(PortQueryFacade[Any]):
         self.component_kind = cast("ComponentKind", kind) if with_kind else None
         self.query_timeout = query_timeout
         self._lease_timeout = lease_timeout
+        self._encode_before_lend = encode_before_lend
         self.events: list[str] = []
         self.port = FakePort(abort=abort, events=self.events)
         self.connection_: FakeConnection = FakeConnection()
@@ -308,6 +310,11 @@ class FakeFacade(PortQueryFacade[Any]):
     def port_lease_timeout(self) -> Optional[float]:
         """The wait a lend is given, which a test sets apart from the query's."""
         return self._lease_timeout
+
+    @property
+    def port_encodes_before_lend(self) -> bool:
+        """Whether this facade's own ``select`` shapes its values before the lend."""
+        return self._encode_before_lend
 
     @property
     def pool(self) -> Optional[object]:

@@ -482,6 +482,38 @@ async def test_a_value_that_cannot_be_encoded__fails_where_the_driver_fails(
     assert facade.connection_.calls == []
 
 
+SELECTS = [case for case in WITH_BINDS if case.encode_first]
+
+
+@by_name(SELECTS)
+async def test_a_facade_that_does_not_shape_before_the_lend__encodes_inside_it(
+    case: Case,
+) -> None:
+    # asyncpg's and psycopg's own ``select`` encode inside the lend, where
+    # psycopg converts the error; the facade says so, and a select follows.
+    facade = FakeFacade(case.kind, encode_before_lend=False)
+    store = store_over([facade])
+    facade.connection_.rows = [dict(row) for row in case.rows]
+
+    await case.call(store)
+
+    assert facade.events[:2] == ["lend", "encode"]
+
+
+@by_name(SELECTS)
+async def test_a_facade_that_does_not_shape_before_the_lend__fails_inside_it(
+    case: Case,
+) -> None:
+    facade = FakeFacade(case.kind, encode_before_lend=False)
+    store = store_over([facade])
+    facade.port.encode_error = ValueError("not a value")
+
+    with pytest.raises(ValueError, match="not a value"):
+        await case.call(store)
+
+    assert facade.events == ["lend", "encode", "release"]
+
+
 # The claims and the cleanup batch are bounded like today's fetch_row.
 
 CLAIMS = {
