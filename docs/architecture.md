@@ -363,8 +363,10 @@ All columns but the broker's `channel` and the result backend's `result` and
 `progress` are `NOT NULL`; `created_at`, `updated_at` and `not_before` default
 to `NOW()`. The results table's `updated_at` is renewed by every upsert (the
 `SET` of both lists it), so it is the time of the last write; `result_ttl` and
-`cleanup()` delete by it, and the btree index on it serves the cleanup. A row
-that existed before step 3 got the time the step ran. A row stored by 0.4.x has
+`cleanup()` delete by it, and the btree index on it serves the cleanup.
+`register_cleanup` schedules `cleanup()` as a taskiq task that
+`LabelScheduleSource` reads. A row that existed before step 3 got the time the
+step ran. A row stored by 0.4.x has
 no `channel`. A row of the results table holds a result, a progress report or
 both, each written by its own upsert; only a row with `result IS NOT NULL` is a
 ready result. `progress` is UTF-8 JSON (`TaskProgress.model_dump_json()`),
@@ -382,7 +384,7 @@ row, progress included, when a result is read.
 | `is_result_ready` | `ExistsQuery` | `SELECT 1 FROM ... WHERE task_id = $1 AND result IS NOT NULL` |
 | `get_result` | `SelectQuery`, then `DeleteQuery` unless `keep_results` | `SELECT result ... WHERE task_id = $1 AND result IS NOT NULL`; a row without a result raises `ResultIsMissingError` before any `DELETE` |
 | `set_progress` (nothing when `store_progress` is `False`) | `InsertOrUpdateQuery` | `INSERT (task_id, progress) ... ON CONFLICT (task_id) DO UPDATE SET progress = EXCLUDED.progress, updated_at = EXCLUDED.updated_at` |
-| `PostgresqlResultBackend.cleanup`, and the timer `startup()` starts with `result_ttl` | `CleanupQuery`, run by `fetch_row`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time runs a batch against a table |
+| `PostgresqlResultBackend.cleanup`, the timer `startup()` starts with `result_ttl`, and the task `register_cleanup` registers | `CleanupQuery`, run by `fetch_row`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time runs a batch against a table |
 | `get_progress` | `SelectQuery` | `SELECT progress ... WHERE task_id = $1`; `None` without a row or with a `NULL` |
 | `delete_by_date` | `DeleteByDateQuery` | `DELETE ... WHERE created_at >= $1 AND ($2::... IS NULL OR created_at <= $2)`, so a `NULL` `to_date` means no upper bound |
 | `PostgresqlSchedulerSource.get_schedules` | `SelectQuery` | `SELECT id, schedule FROM ...` |
