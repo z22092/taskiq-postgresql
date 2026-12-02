@@ -486,7 +486,7 @@ async def test_when_the_broker_shuts_down_while_reopening__then_nothing_is_left(
 class StuckListener:
     """A listener that never starts and whose iteration ends at once."""
 
-    def __init__(self, driver: "StuckListenDriver") -> None:
+    def __init__(self, driver: "StuckListenPort") -> None:
         self._driver = driver
 
     async def start(self) -> None:
@@ -513,7 +513,7 @@ class StuckListener:
 class StuckHandle:
     """The handle of the driver it stands for, with a listener that is stuck."""
 
-    def __init__(self, driver: "StuckListenDriver", real: Any) -> None:
+    def __init__(self, driver: "StuckListenPort", real: Any) -> None:
         self._driver = driver
         self._real = real
 
@@ -530,7 +530,7 @@ class StuckHandle:
         await self._real.release(timeout=timeout)
 
 
-class StuckListenDriver:
+class StuckListenPort:
     """A driver that delegates to a real one and whose listener never reopens."""
 
     def __init__(self, real: Any) -> None:
@@ -575,7 +575,7 @@ async def test_when_shutdown_meets_a_reopen_in_progress__then_it_cancels_it(
     try:
         await worker.kick(message_for(b"held"))
         await worker._store.listen_stop()
-        stuck = StuckListenDriver(worker._listen_driver)
+        stuck = StuckListenPort(worker._listen_driver)
         worker._listen_driver = stuck
         await asyncio.wait_for(deliveries.__anext__(), timeout=3)
         await asyncio.wait_for(stuck.reopening.wait(), timeout=3)
@@ -614,7 +614,7 @@ async def test_when_a_reopen_hangs__then_it_is_given_up_after_query_timeout(
     await worker.startup()
     try:
         await worker._store.listen_stop()
-        stuck = StuckListenDriver(worker._listen_driver)
+        stuck = StuckListenPort(worker._listen_driver)
         worker._listen_driver = stuck
         listening.append(collect(worker, []))
         await eventually(

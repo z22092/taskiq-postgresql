@@ -743,9 +743,9 @@ class FakeListener:
 
 
 class FakeListenHandle:
-    """What a ``FakeListenDriver`` hands out; it counts its holders."""
+    """What a ``FakeListenPort`` hands out; it counts its holders."""
 
-    def __init__(self, driver: "FakeListenDriver") -> None:
+    def __init__(self, driver: "FakeListenPort") -> None:
         self.driver = driver
         self.holders = 1
         self.opened = 0
@@ -766,7 +766,7 @@ class FakeListenHandle:
         self.holders -= 1
 
 
-class FakeListenDriver:
+class FakeListenPort:
     """A driver of the port whose handles only make ``FakeListener`` objects."""
 
     name = "fake"

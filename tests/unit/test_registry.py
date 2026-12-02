@@ -16,6 +16,7 @@ from taskiq_postgresql.core.registry import (
     driver_registry,
 )
 from taskiq_postgresql.exceptions import AmbiguousDriverError, UnknownDriverError
+from tests.helpers import block
 
 PLANTED_MODULE = "tests.unit.planted_plugin"
 MAX_MESSAGE = 250
@@ -172,6 +173,26 @@ def test_a_driver_whose_import_fails_names_the_extra_to_install() -> None:
     assert "Driver 'acme' is not installed" in str(missing.value)
     assert "pip install 'taskiq-postgresql[acme]'" in str(missing.value)
     assert isinstance(missing.value.__cause__, ModuleNotFoundError)
+
+
+@pytest.mark.parametrize("name", ["asyncpg", "psqlpy", "psycopg"])
+def test_a_bundled_driver_whose_package_is_missing_names_its_extra(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A bundled name has no entry point to read the extra from: the extra is
+    # the driver's own name, and the package is this one.
+    adapter = f"taskiq_postgresql.drivers._{name}_port"
+    monkeypatch.delitem(sys.modules, adapter, raising=False)
+    block(monkeypatch, name)
+    block(monkeypatch, "psycopg_pool")
+
+    with pytest.raises(ImportError) as missing:
+        driver_registry(never_looked_up).load(name)
+
+    assert f"Driver {name!r} is not installed" in str(missing.value)
+    assert f"pip install 'taskiq-postgresql[{name}]'" in str(missing.value)
+    assert isinstance(missing.value.__cause__, ImportError)
 
 
 def test_listing_the_drivers_loads_none() -> None:

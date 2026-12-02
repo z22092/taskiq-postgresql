@@ -32,7 +32,7 @@ from taskiq_postgresql.drivers._asyncpg import AsyncpgDriver
 from taskiq_postgresql.exceptions import ResultIsMissingError, SchemaNotReadyError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from tests.helpers import FakeListenDriver, word
+from tests.helpers import FakeListenPort, word
 
 DSN = "postgresql://u@localhost/db"
 
@@ -199,7 +199,7 @@ def make_broker() -> tuple[PostgresqlBroker, RecordingDriver, list[str]]:
     driver = recording_like(broker.driver)
     events: list[str] = []
     broker.driver = driver
-    broker._listen_driver = FakeListenDriver(events)
+    broker._listen_driver = FakeListenPort(events)
     return broker, driver, events
 
 
@@ -660,9 +660,22 @@ async def test_broker_when_it_shuts_down__then_both_drivers_are_closed() -> None
 
 
 @pytest.mark.anyio
+async def test_broker_when_it_shuts_down_without_startup__then_the_driver_closes() -> (
+    None
+):
+    broker, driver, events = make_broker()
+
+    await broker.shutdown()
+
+    assert driver.calls == [("on_shutdown", (), {})]
+    # Nothing listened, so there is no connection to stop.
+    assert events == []
+
+
+@pytest.mark.anyio
 async def test_the_broker_listens_through_its_store() -> None:
     broker, _, _ = make_broker()
-    port = FakeListenDriver()
+    port = FakeListenPort()
     broker._listen_driver = port
     store = broker._store
     store.bind(DSN)
