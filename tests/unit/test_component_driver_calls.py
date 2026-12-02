@@ -1290,3 +1290,19 @@ async def test_cleanup_when_it_deleted_nothing__then_it_logs_nothing(
         assert await backend.cleanup() == 0
 
     assert [r for r in caplog.records if r.name == RESULTS_LOGGER] == []
+
+
+@pytest.mark.parametrize("driver", ["asyncpg", "psqlpy", "psycopg"])
+@pytest.mark.parametrize(
+    "build",
+    [PostgresqlBroker, PostgresqlResultBackend, PostgresqlSchedulerSource],
+    ids=["broker", "result-backend", "scheduler-source"],
+)
+def test_a_component_holds_the_port_driver_of_its_name(
+    build: Callable[..., Any],
+    driver: str,
+) -> None:
+    component = build(DSN, driver=driver)
+
+    assert callable(getattr(component.driver, "acquire", None))
+    assert component.driver.name == driver

@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Optional, Union, cast
 
 from typing_extensions import override
 
 from taskiq_postgresql.core.port.facade import port_facade
+from taskiq_postgresql.core.port.handle import NOT_OPEN
 from taskiq_postgresql.core.port.protocol import Capabilities, Row
 from taskiq_postgresql.core.sql import ParamType, Script, Statement
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
@@ -30,6 +31,7 @@ from taskiq_postgresql.core.stores.schema import SchemaStore
 from taskiq_postgresql.core.stores.startup import Session
 from taskiq_postgresql.drivers._facade import PortQueryFacade
 from taskiq_postgresql.drivers._params import decode_value, encode_value
+from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.migrations import ColumnSchema, ComponentKind, TableSchema
 from tests.helpers import build_component
 
@@ -189,8 +191,46 @@ class FakeConnection:
             self._woken.set()
 
 
+class FakeListener:
+    """A listener that records its start and stop in a shared log."""
+
+    def __init__(self, events: list[str], channel: Any, handle: FakeHandle) -> None:
+        self.events = events
+        self.channel = channel
+        self.handle = handle
+        self.fail_start: Optional[BaseException] = None
+        self.stopped = 0
+
+    async def start(self) -> None:
+        """Record the start, or fail as told or because the handle was let go."""
+        self.events.append("listen.on_startup")
+        if self.fail_start is not None:
+            raise self.fail_start
+        if self.handle.holders == 0:
+            # What a real listener says of a handle that was forgotten.
+            raise DatabaseConnectionError(NOT_OPEN)
+
+    async def stop(self, *, timeout: Optional[float]) -> None:
+        """Record the stop."""
+        self.stopped += 1
+        self.events.append("listen.on_shutdown")
+
+    async def ping(self, *, timeout: Optional[float]) -> None:
+        """Answer the probe."""
+
+    async def receive(self, *, idle: float) -> AsyncIterator[Optional[str]]:
+        """Never used: no test of the fake reads a payload."""
+        raise NotImplementedError
+        yield None
+
+
 class FakeHandle:
-    """What lends the connection; it records the wait of each lend."""
+    """
+    What lends the connection; it records the wait of each lend.
+
+    It counts its holders as a real handle does: the pool is closed when the
+    last one lets go, which the log records as ``pool.closed``.
+    """
 
     def __init__(
         self,
@@ -204,6 +244,29 @@ class FakeHandle:
         self.events: list[str] = [] if events is None else events
         self.enter_error: Optional[BaseException] = None
         self.exit_error: Optional[BaseException] = None
+        self.holders = 0
+        self.opened = 0
+        self.releases: list[Optional[float]] = []
+        self.listeners: list[FakeListener] = []
+        self.listen_error: Optional[BaseException] = None
+
+    async def open(self) -> None:
+        """Count an open."""
+        self.opened += 1
+
+    def listener(self, channel: Any) -> FakeListener:
+        """Build the listener of ``channel``, which fails as ``listen_error`` says."""
+        listener = FakeListener(self.events, channel, self)
+        listener.fail_start = self.listen_error
+        self.listeners.append(listener)
+        return listener
+
+    async def release(self, *, timeout: Optional[float]) -> None:
+        """Give one holder back; the last one closes the pool."""
+        self.releases.append(timeout)
+        self.holders -= 1
+        if self.holders == 0:
+            self.events.append("pool.closed")
 
     @asynccontextmanager
     async def connection(
@@ -225,7 +288,16 @@ class FakeHandle:
 
 
 class FakePort:
-    """The codec of the asyncpg and psycopg adapters, with a settable ``abort``."""
+    """
+    A driver of the port with one handle that lends one connection.
+
+    It encodes and decodes as the asyncpg and psycopg adapters do, and its
+    ``abort`` is settable.
+
+    ``lease_follows_query_timeout`` and ``encodes_before_lend`` are the two
+    internal traits the stores read of a driver, as an adapter's class
+    attributes; a test sets them on the instance.
+    """
 
     name = "fake"
 
@@ -234,10 +306,17 @@ class FakePort:
         *,
         abort: bool = True,
         events: Optional[list[str]] = None,
+        **options: Any,
     ) -> None:
         self.capabilities = Capabilities(abort=abort)
+        self.options = options
         self.events: list[str] = [] if events is None else events
         self.encode_error: Optional[BaseException] = None
+        self.connection_: FakeConnection = FakeConnection()
+        self.handle = FakeHandle(self.connection_, self.events)
+        self.acquired: list[Any] = []
+        self.lease_follows_query_timeout = False
+        self.encodes_before_lend = False
 
     def encode(self, value: object, type_: ParamType) -> object:
         """Encode as the asyncpg and psycopg adapters do, or fail when told."""
@@ -250,9 +329,11 @@ class FakePort:
         """Decode as the asyncpg and psycopg adapters do."""
         return decode_value(value, type_)
 
-    def acquire(self, dsn_source: Union[str, Callable[[], str]]) -> Any:
-        """Never used: the facade hands out its handle itself."""
-        raise NotImplementedError
+    def acquire(self, dsn_source: Union[str, Callable[[], str]]) -> FakeHandle:
+        """Record the source and give the one handle, with one more holder."""
+        self.acquired.append(dsn_source)
+        self.handle.holders += 1
+        return self.handle
 
 
 @port_facade

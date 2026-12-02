@@ -8,6 +8,7 @@ from importlib.metadata import EntryPoint, distribution
 from typing import Any, Callable, Optional
 
 import pytest
+from taskiq import TaskiqResult
 
 from taskiq_postgresql.core.registry import (
     BUNDLED,
@@ -16,7 +17,10 @@ from taskiq_postgresql.core.registry import (
     driver_registry,
 )
 from taskiq_postgresql.exceptions import AmbiguousDriverError, UnknownDriverError
+from taskiq_postgresql.migrations import table_schema
+from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from tests.helpers import block
+from tests.unit.fake_port import FakePort, catalog_text
 
 PLANTED_MODULE = "tests.unit.planted_plugin"
 MAX_MESSAGE = 250
@@ -201,3 +205,45 @@ def test_listing_the_drivers_loads_none() -> None:
     )
 
     assert registry.names() == ["asyncpg", "lazy", "psqlpy", "psycopg"]
+
+
+@pytest.mark.anyio
+async def test_a_third_party_driver_named_by_an_entry_point_serves_a_component(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = FakePort()
+    built: list[dict[str, Any]] = []
+
+    def factory(**options: Any) -> FakePort:
+        built.append(options)
+        return port
+
+    plugin = FakeEntryPoint("acme", lambda: factory, dist=FakeDistribution("acme"))
+    monkeypatch.setattr(
+        "taskiq_postgresql.core.registry.entry_points",
+        lambda *, group: [plugin],
+    )
+
+    backend: PostgresqlResultBackend[Any] = PostgresqlResultBackend(
+        "postgresql://u@localhost/db",
+        driver="acme",  # ty: ignore[invalid-argument-type]  # a name the types do not list
+        max_size=3,
+    )
+    schema = table_schema(backend)
+    port.connection_.rows = [{"catalog": catalog_text(schema, len(schema.steps))}]
+    await backend.startup()
+    await backend.set_result(
+        "task-1",
+        TaskiqResult(is_err=False, log=None, return_value=1, execution_time=0.1),
+    )
+    held = port.handle.holders
+    await backend.shutdown()
+
+    assert backend.driver is port
+    assert built == [{"max_size": 3}]
+    assert port.acquired == ["postgresql://u@localhost/db"]
+    text, binds = port.connection_.calls[-1]
+    assert text.startswith("INSERT INTO taskiq_results")
+    assert binds[0] == "task-1"
+    assert held == 1
+    assert port.handle.holders == 0
