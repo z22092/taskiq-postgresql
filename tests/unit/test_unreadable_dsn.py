@@ -145,12 +145,12 @@ def build_listen(driver_class: Any, dsn: str) -> Any:
 
 # (extra, class, how to build it, the method that reads the string, side).
 SIDES = [
-    ("asyncpg", "AsyncpgPortDriver", build_query, "on_startup", "query"),
-    ("asyncpg", "AsyncpgPortDriver", build_listen, "on_startup", "listen"),
-    ("psycopg", "PsycopgPortDriver", build_query, "on_startup", "query"),
-    ("psycopg", "PsycopgPortDriver", build_listen, "on_startup", "listen"),
-    ("psqlpy", "PsqlpyPortDriver", build_query, "on_startup", "query"),
-    ("psqlpy", "PsqlpyPortDriver", build_listen, "on_startup", "listen"),
+    ("asyncpg", "AsyncpgDriver", build_query, "on_startup", "query"),
+    ("asyncpg", "AsyncpgDriver", build_listen, "on_startup", "listen"),
+    ("psycopg", "PsycopgDriver", build_query, "on_startup", "query"),
+    ("psycopg", "PsycopgDriver", build_listen, "on_startup", "listen"),
+    ("psqlpy", "PsqlpyDriver", build_query, "on_startup", "query"),
+    ("psqlpy", "PsqlpyDriver", build_listen, "on_startup", "listen"),
 ]
 
 # What each parser refuses on top of the shared check: asyncpg reads URLs
@@ -264,14 +264,14 @@ async def test_when_the_string_is_valid__then_the_query_drivers_build_their_pool
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dsn = {**READABLE, **KEY_VALUE}[name]
-    psycopg_handle = import_driver("psycopg").PsycopgPortDriver().acquire(dsn)
+    psycopg_handle = import_driver("psycopg").PsycopgDriver().acquire(dsn)
     await psycopg_handle.open()
     # open=False stays: making the pool never connects.
     psycopg_pool = await psycopg_handle.native_pool()
     assert psycopg_pool.closed
     await psycopg_handle.release(timeout=None)
 
-    psqlpy_handle = import_driver("psqlpy").PsqlpyPortDriver().acquire(dsn)
+    psqlpy_handle = import_driver("psqlpy").PsqlpyDriver().acquire(dsn)
     await psqlpy_handle.open()
     assert await psqlpy_handle.native_pool() is not None
     await psqlpy_handle.release(timeout=None)
@@ -279,15 +279,15 @@ async def test_when_the_string_is_valid__then_the_query_drivers_build_their_pool
     if name in KEY_VALUE:
         return  # asyncpg reads URLs only
     # The adapter looks the pool factory up on this module when it makes a pool.
-    asyncpg_facade = importlib.import_module("taskiq_postgresql.drivers._asyncpg")
+    asyncpg_module = importlib.import_module("taskiq_postgresql.drivers._asyncpg")
     seen: list[str] = []
 
     async def create_pool(connection_string: str, **_: object) -> object:
         seen.append(connection_string)
         return object()
 
-    monkeypatch.setattr(asyncpg_facade, "create_pool", create_pool)
-    asyncpg_handle = import_driver("asyncpg").AsyncpgPortDriver().acquire(dsn)
+    monkeypatch.setattr(asyncpg_module, "create_pool", create_pool)
+    asyncpg_handle = import_driver("asyncpg").AsyncpgDriver().acquire(dsn)
     await asyncpg_handle.open()
     await asyncpg_handle.native_pool()
 
@@ -332,7 +332,7 @@ async def test_when_a_connection_option_is_wrong__then_its_own_error_is_kept() -
     # about the string, so it must not read as an unreadable one.
     handle = (
         import_driver("asyncpg")
-        .AsyncpgPortDriver(min_size=5, max_size=1)
+        .AsyncpgDriver(min_size=5, max_size=1)
         .acquire("postgresql://u@localhost/d")
     )
     await handle.open()
@@ -348,7 +348,7 @@ async def test_when_a_connection_option_is_wrong__then_its_own_error_is_kept() -
 async def test_when_psqlpy_rejects_a_setting__then_its_own_error_is_kept() -> None:
     handle = (
         import_driver("psqlpy")
-        .PsqlpyPortDriver(max_db_pool_size=0)
+        .PsqlpyDriver(max_db_pool_size=0)
         .acquire("postgresql://u@localhost/d")
     )
     await handle.open()

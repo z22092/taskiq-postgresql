@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import uuid
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 
@@ -31,20 +30,11 @@ TASK_ID = uuid.uuid4()
 
 def _psqlpy_encode() -> Callable[[object, ParamType], object]:
     pytest.importorskip("psqlpy")
-    from taskiq_postgresql.drivers._psqlpy import (  # noqa: PLC0415
+    from taskiq_postgresql.drivers._psqlpy_port import (  # noqa: PLC0415
         encode_psqlpy_value,
     )
 
     return encode_psqlpy_value
-
-
-def _psqlpy_params() -> Callable[..., Any]:
-    pytest.importorskip("psqlpy")
-    from taskiq_postgresql.drivers._psqlpy import (  # noqa: PLC0415
-        encode_psqlpy_params,
-    )
-
-    return encode_psqlpy_params
 
 
 @pytest.mark.parametrize(
@@ -104,28 +94,6 @@ def test_psqlpy_wraps_json_in_jsonb() -> None:
 
 def test_psqlpy_uuid_is_a_uuid() -> None:
     assert _psqlpy_encode()(str(TASK_ID), ParamType.UUID) == TASK_ID
-
-
-@pytest.mark.parametrize(
-    ("type_", "value"),
-    [
-        (ParamType.JSONB, {"a": 1}),
-        (ParamType.JSONB, '{"a": 1}'),
-        (ParamType.UUID, str(TASK_ID)),
-        (ParamType.TEXT, "x"),
-    ],
-)
-def test_psqlpy_encode_equals_what_encode_psqlpy_params_does(
-    type_: ParamType,
-    value: object,
-) -> None:
-    column = Column("c", SQL_TYPE[type_])
-    expected = _psqlpy_params()([column], [value])[0]
-    got = _psqlpy_encode()(value, type_)
-
-    assert type(got) is type(expected)
-    if type_ is not ParamType.JSONB:
-        assert got == expected
 
 
 @pytest.mark.parametrize("raw", [b"ab", memoryview(b"ab"), bytearray(b"ab")])

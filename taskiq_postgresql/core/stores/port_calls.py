@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from typing import Any, Optional, Protocol
+from typing import Any, Optional
 
 from taskiq_postgresql.core.port.codec import binds, rows
 from taskiq_postgresql.core.port.deadlines import bounded
@@ -31,33 +31,6 @@ NO_DSN_YET = (
 
 # What the first row is until the query has returned, None being an answer too.
 _NOT_READ: Any = object()
-
-
-class Lender(Protocol):
-    """What a call needs to lend a connection: the deadlines and the handle."""
-
-    @property
-    def query_timeout(self) -> Optional[float]:
-        """Seconds a query may take before it is aborted; ``None`` for no deadline."""
-        ...
-
-    @property
-    def port_lease_timeout(self) -> Optional[float]:
-        """Seconds the lend of a connection may wait; ``None`` for no deadline."""
-        ...
-
-    @property
-    def port_encodes_before_lend(self) -> bool:
-        """
-        Whether a read's values are encoded before the lend.
-
-        When they are, an error they raise is not the one the lend gives.
-        """
-        ...
-
-    async def port_handle(self) -> tuple[Handle, Driver]:
-        """Open the handle, if it is not open, and return it with its codec."""
-        ...
 
 
 class PortLink:
@@ -167,7 +140,7 @@ class PortLink:
 
 
 async def fetch_first(
-    lender: Lender,
+    link: PortLink,
     statement: Statement,
     values: Sequence[object],
 ) -> Optional[Row]:
@@ -182,7 +155,7 @@ async def fetch_first(
     the row it returned.
 
     Args:
-        lender: The store's link to its driver, which lends the connection.
+        link: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
 
@@ -194,12 +167,12 @@ async def fetch_first(
             ``query_timeout``.
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
-    handle, port = await lender.port_handle()
+    handle, port = await link.port_handle()
     first: Any = _NOT_READ
     try:
-        async with handle.connection(timeout=lender.port_lease_timeout) as connection:
+        async with handle.connection(timeout=link.port_lease_timeout) as connection:
             found = await _fetch(
-                lender,
+                link,
                 port,
                 connection,
                 statement,
@@ -218,7 +191,7 @@ async def fetch_first(
 
 
 async def fetch_rows(
-    lender: Lender,
+    link: PortLink,
     statement: Statement,
     values: Sequence[object],
 ) -> list[Row]:
@@ -229,7 +202,7 @@ async def fetch_rows(
     does.
 
     Args:
-        lender: The store's link to its driver, which lends the connection.
+        link: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
 
@@ -239,11 +212,11 @@ async def fetch_rows(
     Raises:
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
-    return await _fetch_rows(lender, statement, values, early=False, decode=True)
+    return await _fetch_rows(link, statement, values, early=False, decode=True)
 
 
 async def select_rows(
-    lender: Lender,
+    link: PortLink,
     statement: Statement,
     values: Sequence[object],
     *,
@@ -252,11 +225,11 @@ async def select_rows(
     """
     Run a ``SELECT`` on one lent connection and return every row, with no deadline.
 
-    Where the values are encoded is the lender's to say (``port_encodes_before_lend``):
+    Where the values are encoded is the link's to say (``port_encodes_before_lend``):
     ahead of the lend or inside it, as the driver's own binding wants.
 
     Args:
-        lender: The store's link to its driver, which lends the connection.
+        link: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
         decode: Decode each column by its type; ``False`` returns the driver's
@@ -270,32 +243,32 @@ async def select_rows(
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
     return await _fetch_rows(
-        lender,
+        link,
         statement,
         values,
-        early=lender.port_encodes_before_lend,
+        early=link.port_encodes_before_lend,
         decode=decode,
     )
 
 
 async def _fetch_rows(
-    lender: Lender,
+    link: PortLink,
     statement: Statement,
     values: Sequence[object],
     *,
     early: bool,
     decode: bool,
 ) -> list[Row]:
-    handle, port = await lender.port_handle()
+    handle, port = await link.port_handle()
     ahead = binds(port, statement, values) if early else None
-    async with handle.connection(timeout=lender.port_lease_timeout) as connection:
+    async with handle.connection(timeout=link.port_lease_timeout) as connection:
         args = binds(port, statement, values) if ahead is None else ahead
         found = await connection.fetch(statement, args)
         return rows(port, statement, found) if decode else found
 
 
 async def execute_statement(
-    lender: Lender,
+    link: PortLink,
     statement: Statement,
     values: Sequence[object],
 ) -> None:
@@ -303,20 +276,20 @@ async def execute_statement(
     Run ``statement`` on one lent connection and discard its rows, with no deadline.
 
     Args:
-        lender: The store's link to its driver, which lends the connection.
+        link: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
 
     Raises:
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
-    handle, port = await lender.port_handle()
-    async with handle.connection(timeout=lender.port_lease_timeout) as connection:
+    handle, port = await link.port_handle()
+    async with handle.connection(timeout=link.port_lease_timeout) as connection:
         await connection.execute(statement, binds(port, statement, values))
 
 
 async def _fetch(
-    lender: Lender,
+    link: PortLink,
     port: Driver,
     connection: Connection,
     statement: Statement,
@@ -325,4 +298,4 @@ async def _fetch(
     answer = connection.fetch(statement, args)
     if not port.capabilities.abort:
         return await answer
-    return await bounded(answer, lender.query_timeout, connection.abort)
+    return await bounded(answer, link.query_timeout, connection.abort)

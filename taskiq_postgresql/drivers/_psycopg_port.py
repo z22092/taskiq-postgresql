@@ -1,7 +1,7 @@
 """
 The psycopg adapter of the driver port.
 
-``PsycopgPortDriver`` hands out one ``PsycopgHandle`` per connection source.
+``PsycopgDriver`` hands out one ``PsycopgHandle`` per connection source.
 The handle owns a psycopg connection pool; the connections it lends and the
 listener it builds speak to the server only through the core's ``Statement``
 and ``Script`` objects, with values the core encoded by type.
@@ -109,7 +109,7 @@ def _shut_down(connection: AsyncConnection[Any]) -> None:
         duplicate.shutdown(socket.SHUT_RDWR)
 
 
-class PsycopgPortDriver(DefaultCodec, DriverBase):
+class PsycopgDriver(DefaultCodec, DriverBase):
     """
     The psycopg driver of the port.
 
@@ -159,7 +159,7 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
 
     def __init__(
         self,
-        driver: PsycopgPortDriver,
+        driver: PsycopgDriver,
         dsn_source: Dsn,
         pool_options: dict[str, Any],
         listen_options: dict[str, Any],
@@ -217,11 +217,10 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
         """
         Lend one connection; every error of the block is a connection error.
 
-        As the facade's own ``connection()`` does, so that a store on the port
-        raises the type its driver's methods raise: what the block holds
-        besides the adapter's calls (shaping a bind, reading a row) is
-        converted too. A query that got no answer in time and an error that is
-        already a connection error pass through as they are.
+        So that a store on the port raises one error type whatever the driver:
+        what the block holds besides the adapter's calls (shaping a bind,
+        reading a row) is converted too. A query that got no answer in time and
+        an error that is already a connection error pass through as they are.
 
         Args:
             timeout: seconds to wait for one, or ``None`` for no deadline.
@@ -488,8 +487,8 @@ class PsycopgPortListener:
     @property
     def native_connection(self) -> "Optional[AsyncConnection[Any]]":
         """The psycopg connection that listens, or ``None`` while stopped."""
-        # Outside the Listener protocol: the facade shows it as its
-        # ``connection``, and tests read it to tell a closed listener.
+        # Outside the Listener protocol: tests read it to tell a closed
+        # listener.
         return self._connection
 
     async def start(self) -> None:

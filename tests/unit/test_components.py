@@ -8,14 +8,11 @@ from typing import Any, Optional, Union
 
 import pytest
 
-from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
 from taskiq_postgresql.broker import PostgresqlBroker, _parse_message_id
 from taskiq_postgresql.core.sql.catalog import CreateIndexQuery, CreateTableQuery
 from taskiq_postgresql.core.stores.schema import schema_store
-from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from taskiq_postgresql.utils import get_db_driver
 
 DSN = "postgresql://postgres@localhost:5432/postgres"
 TIMESTAMP = "TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()"
@@ -88,40 +85,6 @@ def test_default_schema(
     assert create_index.script(index_columns).text == indexes
 
 
-def never_connected(driver: str) -> Any:
-    """Return a query driver of ``driver`` that has not opened its pool."""
-    return get_db_driver(driver)(
-        DSN,
-        "messages",
-        columns=[Column("name", "VARCHAR")],
-        primary_key=PrimaryKeyColumn(),
-    )
-
-
-@pytest.mark.anyio
-async def test_when_driver_never_connected__then_shutdown_succeeds(
-    driver: str,
-) -> None:
-    instance = never_connected(driver)
-
-    await instance.on_shutdown()
-
-    assert instance.pool is None
-
-
-@pytest.mark.anyio
-async def test_when_no_component_owns_the_driver__then_startup_checks_nothing(
-    driver: str,
-) -> None:
-    # Only a component can tell the driver what kind of table it holds, so
-    # a driver built alone and not migrating sends no query at startup.
-    instance = never_connected(driver)
-
-    await instance.on_startup()
-
-    assert instance.pool is None
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "component",
@@ -139,17 +102,6 @@ async def test_when_a_component_never_started__then_shutdown_succeeds_twice(
     await instance.shutdown()
 
     assert getattr(instance.driver, "pool", None) is None
-
-
-@pytest.mark.anyio
-async def test_when_connection_is_used_outside_the_driver_context__then_it_fails(
-    driver: str,
-) -> None:
-    instance = never_connected(driver)
-
-    with pytest.raises(DatabaseConnectionError):
-        async with instance.connection():
-            pass
 
 
 @pytest.mark.parametrize(

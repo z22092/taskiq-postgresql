@@ -18,13 +18,7 @@ from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
 from taskiq_postgresql.core.sql.catalog import database_read
 from taskiq_postgresql.core.stores.schema import read_database
 from taskiq_postgresql.exceptions import DatabaseConnectionError
-from tests.unit.fake_port import (
-    LEASE_TIMEOUT,
-    FakeFacade,
-    FakePort,
-    port_store,
-    store_over,
-)
+from tests.unit.fake_port import LEASE_TIMEOUT, FakePort, port_store
 
 pytestmark = pytest.mark.anyio
 
@@ -35,11 +29,6 @@ QUERY_TIMEOUT = 0.2
 
 SCHEMAS = [migrations.table_schema("result_backend")]
 READ = database_read(migrations.catalog_tables(SCHEMAS))
-
-
-async def read(facade: FakeFacade) -> Any:
-    """Read the database of ``DSN`` through the store of ``facade``."""
-    return await read_database(DSN, SCHEMAS, store_over([facade]).schema)
 
 
 def built(
@@ -63,7 +52,7 @@ async def read_store(store: Any) -> Any:
     return await read_database(DSN, SCHEMAS, store.schema)
 
 
-async def test_on_the_exact_facade__one_fetch_of_the_database_read_is_sent() -> None:
+async def test_on_the_port__one_fetch_of_the_database_read_is_sent() -> None:
     port, store = built()
     port.connection_.rows = [dict(ROW)]
 
@@ -77,7 +66,7 @@ async def test_on_the_exact_facade__one_fetch_of_the_database_read_is_sent() -> 
     assert store.link.dsn == DSN
 
 
-async def test_the_read_is_lent_with_the_wait_of_the_facade() -> None:
+async def test_the_read_is_lent_with_the_wait_of_the_link() -> None:
     port, store = built()
 
     await read_store(store)

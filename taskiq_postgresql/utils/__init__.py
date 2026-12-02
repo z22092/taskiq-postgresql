@@ -5,13 +5,11 @@ from taskiq_postgresql.utils.dsn import (
     resolve_dsn,
 )
 from taskiq_postgresql.utils.durations import parse_seconds
-from taskiq_postgresql.utils.get_db_driver import get_db_driver
 from taskiq_postgresql.utils.libs_available import is_asyncpg_available
 
 __all__ = [
     "Dsn",
     "dsn_before_startup",
-    "get_db_driver",
     "is_asyncpg_available",
     "parse_seconds",
     "require_dsn",

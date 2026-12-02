@@ -42,7 +42,6 @@ from typing import (
     get_args,
 )
 
-from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.core.registry import BUNDLED, FORMATS_GROUP, Registry
 from taskiq_postgresql.core.sql.catalog import (
     CatalogTable,
@@ -485,25 +484,22 @@ class TableSchema:
 
 
 def table_schema(
-    component: Union[Component, QueryDriver, ComponentKind],
+    component: Union[Component, ComponentKind],
     *,
     table_name: Optional[str] = None,
     field_for_task_id: Optional[TaskIdType] = None,
 ) -> TableSchema:
     """
-    Describe the table of a component, of its query driver, or of a kind.
+    Describe the table of a component, or of a kind.
 
-    Given a component, the description comes from the columns its driver
-    uses. Given that query driver, it comes from the driver's declaration,
-    under the ``component_kind`` the component set on it, so a driver can
-    describe its own table. Given a kind, it needs no instance, no DSN and no
-    driver: the component's defaults apply unless ``table_name`` or
-    ``field_for_task_id`` say otherwise.
+    Given a component, the description comes from the declaration of its
+    table. Given a kind, it needs no instance, no DSN and no driver: the
+    component's defaults apply unless ``table_name`` or ``field_for_task_id``
+    say otherwise.
 
     Args:
         component: A ``PostgresqlBroker``, ``PostgresqlResultBackend`` or
-            ``PostgresqlSchedulerSource``, the ``QueryDriver`` of one, or one
-            of ``COMPONENT_KINDS``.
+            ``PostgresqlSchedulerSource``, or one of ``COMPONENT_KINDS``.
         table_name: With a kind, the table name; the component's default
             otherwise.
         field_for_task_id: With the ``broker`` or ``result_backend`` kind, the
@@ -513,10 +509,8 @@ def table_schema(
         The table's description.
 
     Raises:
-        TypeError: if ``component`` is neither a component, a query driver
-            nor a kind, if a query driver has no ``component_kind``, or if
-            ``table_name`` or ``field_for_task_id`` come with a component or
-            a driver.
+        TypeError: if ``component`` is neither a component nor a kind, or if
+            ``table_name`` or ``field_for_task_id`` come with a component.
         ValueError: if the kind is unknown, ``field_for_task_id`` is not one
             of ``TASK_ID_TYPES`` or is given for the scheduler source, the
             table name cannot be written in a script, or a column type has no
@@ -528,16 +522,6 @@ def table_schema(
         raise TypeError(
             "table_name and field_for_task_id describe a component kind; "
             "a component already has its own",
-        )
-    if isinstance(component, QueryDriver):
-        if component.component_kind is None:
-            raise TypeError(
-                "this query driver has no component_kind, so it cannot tell "
-                "which table it holds: describe the component that owns it",
-            )
-        return declared_schema(
-            component.component_kind,
-            TableDeclaration.of_driver(component),
         )
     # The kind first, so that what is not a component is refused here.
     kind = _kind_of(component)

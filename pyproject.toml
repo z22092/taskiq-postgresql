@@ -99,9 +99,9 @@ django = "taskiq_postgresql.contrib.django_format:django_format"
 # The drivers `driver=` can name; other packages add theirs to the same group.
 # A driver's optional dependencies are the extra named after it.
 [project.entry-points."taskiq_postgresql.drivers"]
-asyncpg = "taskiq_postgresql.drivers._asyncpg_port:AsyncpgPortDriver"
-psqlpy = "taskiq_postgresql.drivers._psqlpy_port:PsqlpyPortDriver"
-psycopg = "taskiq_postgresql.drivers._psycopg_port:PsycopgPortDriver"
+asyncpg = "taskiq_postgresql.drivers._asyncpg_port:AsyncpgDriver"
+psqlpy = "taskiq_postgresql.drivers._psqlpy_port:PsqlpyDriver"
+psycopg = "taskiq_postgresql.drivers._psycopg_port:PsycopgDriver"
 
 
 [build-system]

@@ -4,8 +4,8 @@ import pytest
 from psqlpy.exceptions import ConnectionPoolConfigurationError
 
 from taskiq_postgresql.drivers._psqlpy_port import (
+    PsqlpyDriver,
     PsqlpyPortConnection,
-    PsqlpyPortDriver,
 )
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import UNREADABLE_DSN
@@ -22,11 +22,11 @@ READABLE = "postgresql://user@localhost:1/db"
 
 
 def test_psqlpy_declares_that_it_cannot_abort_one_connection() -> None:
-    assert PsqlpyPortDriver.capabilities.abort is False
+    assert PsqlpyDriver.capabilities.abort is False
 
 
 async def test_abort_says_it_is_not_implemented() -> None:
-    handle = PsqlpyPortDriver(max_db_pool_size=2).acquire(READABLE)
+    handle = PsqlpyDriver(max_db_pool_size=2).acquire(READABLE)
     # No connection is used: abort() refuses before it touches one.
     connection = PsqlpyPortConnection(cast(Any, object()), handle)
 
@@ -36,7 +36,7 @@ async def test_abort_says_it_is_not_implemented() -> None:
 
 
 async def test_an_unreadable_string_is_refused_without_the_string_or_a_cause() -> None:
-    handle = PsqlpyPortDriver(max_db_pool_size=2).acquire(UNPARSABLE)
+    handle = PsqlpyDriver(max_db_pool_size=2).acquire(UNPARSABLE)
 
     with pytest.raises(DatabaseConnectionError) as raised:
         await handle.open()
@@ -48,7 +48,7 @@ async def test_an_unreadable_string_is_refused_without_the_string_or_a_cause() -
 
 
 async def test_an_option_psqlpy_refuses_passes_through_as_it_is() -> None:
-    handle = PsqlpyPortDriver(max_db_pool_size=1).acquire(READABLE)
+    handle = PsqlpyDriver(max_db_pool_size=1).acquire(READABLE)
 
     try:
         await handle.open()

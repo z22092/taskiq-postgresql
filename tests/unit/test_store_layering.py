@@ -25,7 +25,8 @@ SOURCES = (*COMPONENT_SOURCES, "cli.py", "migrations.py")
 COMPONENT_CLASSES = frozenset(
     {"PostgresqlBroker", "PostgresqlResultBackend", "PostgresqlSchedulerSource"},
 )
-CLI_FORBIDDEN_NAMES = frozenset({"QueryDriver", "get_db_driver"})
+# The CLI reads the catalog through the core; it never loads a driver itself.
+CLI_FORBIDDEN_NAMES = frozenset({"driver_registry", "resolve_driver"})
 LISTEN_DRIVER_NAMES = frozenset({"listen_driver", "_listen_driver"})
 
 

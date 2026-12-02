@@ -1,8 +1,9 @@
 """
 Unit tests for how the drivers shape bind parameters before a query.
 
-asyncpg and psycopg share ``encode_params``; psqlpy has its own helper. Both
-are plain functions, so these tests need no database.
+asyncpg and psycopg share ``encode_params``; psqlpy's adapter has its own
+``encode_psqlpy_value``. Both are plain functions, so these tests need no
+database.
 """
 
 import uuid
@@ -10,6 +11,7 @@ import uuid
 import pytest
 
 from taskiq_postgresql.abc.query import Column
+from taskiq_postgresql.core.sql import ParamType
 from taskiq_postgresql.drivers._params import encode_params
 
 LABELS = Column("labels", "JSONB")
@@ -39,32 +41,14 @@ def test_psqlpy_wraps_json_and_parses_uuid() -> None:
     pytest.importorskip("psqlpy")
     from psqlpy.extra_types import JSONB  # noqa: PLC0415
 
-    from taskiq_postgresql.drivers._psqlpy import (  # noqa: PLC0415
-        encode_psqlpy_params,
+    from taskiq_postgresql.drivers._psqlpy_port import (  # noqa: PLC0415
+        encode_psqlpy_value,
     )
 
     task_id = uuid.uuid4()
 
-    shaped = encode_psqlpy_params([LABELS, TASK_ID], ['{"a": 1}', str(task_id)])
+    labels = encode_psqlpy_value('{"a": 1}', ParamType.JSONB)
+    parsed = encode_psqlpy_value(str(task_id), ParamType.UUID)
 
-    assert isinstance(shaped[0], JSONB)
-    assert shaped[1] == task_id
-
-
-def test_psqlpy_without_values_sends_no_parameters() -> None:
-    pytest.importorskip("psqlpy")
-    from taskiq_postgresql.drivers._psqlpy import (  # noqa: PLC0415
-        encode_psqlpy_params,
-    )
-
-    assert encode_psqlpy_params([], None) == []
-
-
-def test_psqlpy_column_and_value_counts_must_match() -> None:
-    pytest.importorskip("psqlpy")
-    from taskiq_postgresql.drivers._psqlpy import (  # noqa: PLC0415
-        encode_psqlpy_params,
-    )
-
-    with pytest.raises(ValueError, match="zip"):
-        encode_psqlpy_params([NAME, NAME], ["only one"])
+    assert isinstance(labels, JSONB)
+    assert parsed == task_id

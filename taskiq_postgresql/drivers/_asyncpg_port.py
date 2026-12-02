@@ -1,7 +1,7 @@
 """
 The asyncpg adapter of the driver port.
 
-``AsyncpgPortDriver`` hands out one ``AsyncpgHandle`` per connection source.
+``AsyncpgDriver`` hands out one ``AsyncpgHandle`` per connection source.
 The handle owns an asyncpg pool; the connections it lends and the listener it
 builds speak to the server only through the core's ``Statement`` and
 ``Script`` objects, with values the core encoded by type.
@@ -41,7 +41,7 @@ from taskiq_postgresql.utils.dsn import Dsn
 logger = logging.getLogger(__name__)
 
 
-class AsyncpgPortDriver(DefaultCodec, DriverBase):
+class AsyncpgDriver(DefaultCodec, DriverBase):
     """
     The asyncpg driver of the port.
 
@@ -87,7 +87,7 @@ class AsyncpgHandle(HandleBase[Pool, AsyncpgConnection]):
 
     def __init__(
         self,
-        driver: AsyncpgPortDriver,
+        driver: AsyncpgDriver,
         dsn_source: Dsn,
         pool_options: dict[str, Any],
         listen_options: dict[str, Any],
@@ -106,7 +106,7 @@ class AsyncpgHandle(HandleBase[Pool, AsyncpgConnection]):
         self._listen_options = listen_options
 
     async def _create_pool(self) -> Pool:
-        # Looked up now, on the facade's module, not bound at import.
+        # Looked up now, on the module that holds it, not bound at import.
         return await _asyncpg.create_pool(self._dsn, **self._pool_options)
 
     def _borrow(
@@ -222,8 +222,8 @@ class AsyncpgPortListener:
     @property
     def native_connection(self) -> Optional[AsyncpgConnection]:
         """The asyncpg connection that listens, or ``None`` while stopped."""
-        # Outside the Listener protocol: the facade shows it as its
-        # ``connection``, and tests read it to tell a closed listener.
+        # Outside the Listener protocol: tests read it to tell a closed
+        # listener.
         return self._connection
 
     async def start(self) -> None:

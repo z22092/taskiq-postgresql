@@ -8,7 +8,7 @@ its own ids error, and the others keep running. Every statement and script
 comes from the catalog in ``core/sql/``, and a test skips only for a
 capability the adapter declares, never for a driver's name.
 
-An adapter class is ``<Driver>PortDriver``, built with the options of its
+An adapter class is ``<Driver>Driver``, built with the options of its
 pool as keyword arguments: ``SMALLEST_POOL`` gives each test the smallest pool
 the driver accepts: one connection for asyncpg and psycopg, so that a
 connection lent twice is the same connection there, and two for psqlpy, whose
@@ -99,7 +99,7 @@ class BoomError(Exception):
 def adapter_class(driver: str) -> type[DriverBase]:
     """The adapter of ``driver``; it errors here when the module is missing."""
     module = importlib.import_module(f"taskiq_postgresql.drivers._{driver}_port")
-    return getattr(module, f"{driver.capitalize()}PortDriver")
+    return getattr(module, f"{driver.capitalize()}Driver")
 
 
 @pytest.fixture

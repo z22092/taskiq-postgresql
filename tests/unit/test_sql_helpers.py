@@ -18,11 +18,11 @@ def component_on(class_name: str) -> Any:
     ("class_name", "library"),
     [
         ("AsyncpgDriver", "asyncpg"),
-        ("AsyncpgPortDriver", "asyncpg"),
+        ("AsyncpgDriver", "asyncpg"),
         ("PsqlpyDriver", "psqlpy"),
-        ("PsqlpyPortDriver", "psqlpy"),
+        ("PsqlpyDriver", "psqlpy"),
         ("PsycopgDriver", "psycopg"),
-        ("PsycopgPortDriver", "psycopg"),
+        ("PsycopgDriver", "psycopg"),
     ],
 )
 def test_a_bundled_driver_class_names_its_library(

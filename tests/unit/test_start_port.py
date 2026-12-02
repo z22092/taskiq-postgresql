@@ -1,46 +1,31 @@
 """
-``start_store``: the startup flow on the port, and the facades' choice of path.
+``start_store``: the startup flow on the driver port.
 
-The same flow runs for a driver's own session (``start_table``) and for the
-port (``start_store``, and ``start_port`` for a facade): what a table lacks
-decides what runs, a start that does not migrate runs no DDL, and the errors
-and warnings read the same.
+What a table lacks decides what runs, a start that does not migrate runs no
+DDL, and the errors and warnings read the same whatever the driver.
 """
 
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import logging
 import time
-from contextlib import asynccontextmanager
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, Optional
 
 import pytest
 
 from taskiq_postgresql import exceptions, migrations
-from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
 from taskiq_postgresql.core.sql.catalog import (
     MigrationLockQuery,
-    RelationsExistQuery,
     catalog_read,
 )
-from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.port_calls import PortLink
-from taskiq_postgresql.core.stores.schema import schema_store
-from taskiq_postgresql.core.stores.startup import (
-    Session,
-    start_port,
-    start_store,
-    start_table,
-)
-from taskiq_postgresql.utils import get_db_driver
+from taskiq_postgresql.core.stores.startup import start_store
 from tests.helpers import build_component
 from tests.unit.fake_port import (
     QUERY_TIMEOUT,
-    FakeFacade,
     FakePort,
     catalog_text,
     port_store,
@@ -49,11 +34,6 @@ from tests.unit.fake_port import (
 pytestmark = pytest.mark.anyio
 
 KINDS = ["broker", "result_backend", "scheduler_source"]
-FACADES = {
-    "asyncpg": ("taskiq_postgresql.drivers._asyncpg", "AsyncpgDriver"),
-    "psycopg": ("taskiq_postgresql.drivers._psycopg", "PsycopgDriver"),
-    "psqlpy": ("taskiq_postgresql.drivers._psqlpy", "PsqlpyDriver"),
-}
 SLACK = 0.5
 
 
@@ -68,14 +48,6 @@ def package_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 def catalog_statement(schema: migrations.TableSchema) -> str:
     return catalog_read(migrations.catalog_tables([schema])).text
-
-
-def answer_catalog(facade: FakeFacade, steps: Optional[int]) -> migrations.TableSchema:
-    """Make the fake database hold the first ``steps`` steps of the table."""
-    schema = migrations.table_schema(facade)
-    done = len(schema.steps) if steps is None else steps
-    facade.connection_.rows = [{"catalog": catalog_text(schema, done)}]
-    return schema
 
 
 def built(
@@ -160,7 +132,7 @@ async def test_when_the_table_is_complete__then_the_check_reads_the_catalog_once
     assert port.handle.opened == 1
 
 
-async def test_when_the_table_is_missing__then_the_check_raises_as_start_table() -> (
+async def test_when_the_table_is_missing__then_the_check_raises_schema_not_ready() -> (
     None
 ):
     port, store = built("broker")
@@ -191,15 +163,6 @@ async def test_when_the_catalog_read_finds_no_row__then_it_raises_its_own_error(
         await start(store)
 
 
-async def test_a_check_with_no_component_kind_never_opens_the_handle() -> None:
-    facade = FakeFacade(with_kind=False)
-
-    await start_port(facade)
-
-    assert facade.handle_calls == 0
-    assert facade.connection_.calls == []
-
-
 def without_index(text: str, suffix: str) -> str:
     document = json.loads(text)
     for table in document["tables"]:
@@ -216,7 +179,7 @@ def with_column_type(text: str, column: str, type_name: str) -> str:
     return json.dumps(document)
 
 
-async def test_when_an_index_is_missing__then_both_paths_warn_alike(
+async def test_when_an_index_is_missing__then_the_start_warns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     port, store = built("result_backend")
@@ -232,7 +195,7 @@ async def test_when_an_index_is_missing__then_both_paths_warn_alike(
     assert f"{schema.name}: step 3 has not fully run" in warning
 
 
-async def test_when_a_column_differs__then_both_paths_warn_alike(
+async def test_when_a_column_differs__then_the_start_warns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     port, store = built("result_backend")
@@ -246,49 +209,6 @@ async def test_when_a_column_differs__then_both_paths_warn_alike(
 
     assert on_port
     assert "task_id" in on_port[0]
-
-
-async def test_a_driver_with_its_own_methods_reads_the_catalog_through_fetch_row() -> (
-    None
-):
-    class Subclass(FakeFacade):
-        """Not the exact class: its startup is the driver's own."""
-
-    facade = Subclass("broker")
-    schema = migrations.table_schema(facade)
-    facade.row = {"catalog": catalog_text(schema, len(schema.steps))}
-
-    await facade.on_startup()
-
-    assert facade.data_calls == [("fetch_row", (catalog_statement(schema),), {})]
-    assert facade.handle_calls == 0
-
-
-async def test_a_migrating_session_runs_what_the_port_runs() -> None:
-    port = FakeFacade("result_backend", run_migrations=True)
-    schema = answer_catalog(port, 1)
-    executed: list[tuple[str, tuple[Any, ...]]] = []
-
-    async def fetch_value(query: str, *values: Any) -> Any:
-        return catalog_text(schema, 1)
-
-    async def execute(query: str, *values: Any) -> Any:
-        executed.append((query, values))
-
-    @asynccontextmanager
-    async def session() -> AsyncGenerator[Session, None]:
-        yield Session(fetch_value=fetch_value, execute=execute)
-
-    await start_port(port)
-    await start_table(
-        TableDeclaration.of_driver(port),
-        schema,
-        run_migrations=True,
-        fetch_value=fetch_value,
-        session=session,
-    )
-
-    assert executed == port.connection_.calls[1:]
 
 
 # --- a start that migrates ----------------------------------------------------
@@ -352,39 +272,6 @@ async def test_the_flag_is_read_when_the_start_runs() -> None:
     assert steps_run(port, schema) == whole_migration(store, schema)
 
 
-async def test_a_migrating_start_without_a_component_kind_probes_the_relations() -> (
-    None
-):
-    facade = FakeFacade(with_kind=False, run_migrations=True)
-    declaration = TableDeclaration.of_driver(facade)
-    probe = RelationsExistQuery(declaration.table)
-    options = {
-        "added_columns": declaration.added_columns,
-        "added_indexes": declaration.added_indexes,
-    }
-    facade.connection_.rows = [{"?column?": False}]
-
-    await start_port(facade)
-
-    first, *rest = facade.connection_.calls
-    assert first == (
-        probe.make_query(declaration.index_columns, **options),
-        tuple(probe.params(declaration.index_columns, **options)),
-    )
-    create, *_ = rest[1:]
-    assert create[0] == facade.create_table_query.make_query()
-    assert facade.connection_.transactions == 1
-
-
-async def test_when_the_relations_exist__then_the_probe_runs_no_ddl() -> None:
-    facade = FakeFacade(with_kind=False, run_migrations=True)
-    facade.connection_.rows = [{"?column?": True}]
-
-    await start_port(facade)
-
-    assert facade.connection_.kinds == ["fetch"]
-
-
 async def test_a_description_replaced_on_the_module_is_the_one_compared() -> None:
     port, store = built("broker")
     other = migrations.table_schema("result_backend", table_name="other")
@@ -398,13 +285,6 @@ async def test_a_description_replaced_on_the_module_is_the_one_compared() -> Non
     )
 
     assert port.connection_.calls == [(catalog_statement(other), ())]
-
-
-async def test_a_driver_that_is_not_on_the_port_is_refused() -> None:
-    driver: Any = object()
-
-    with pytest.raises(TypeError, match="not a facade on the driver port"):
-        await start_port(driver)
 
 
 # --- the lend and the deadline ------------------------------------------------
@@ -459,107 +339,12 @@ async def test_when_the_port_cannot_abort__then_a_slow_check_completes() -> None
     assert port.connection_.aborts == 0
 
 
-# --- the facades choose the path ---------------------------------------------
+# --- the lease timeout --------------------------------------------------------
 
 
-def exact_facade(name: str) -> QueryDriver:
-    """Build the query facade of ``name`` for the table of a result backend."""
-    declared = schema_store(build_component("result_backend")).declaration
-    driver = get_db_driver(name)(
-        "postgresql://u@localhost/db",
-        declared.table,
-        columns=declared.columns,
-        primary_key=declared.primary_key,
-        created_at=declared.created_at,
-        index_columns=declared.index_columns,
-    )
-    driver.component_kind = "result_backend"
-    driver.steps = declared.steps
-    return driver
-
-
-@pytest.fixture
-def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
-    """Replace the ``start_port`` and ``start_driver`` the facades call."""
-    calls: list[tuple[str, Any]] = []
-
-    async def port(facade: Any) -> None:
-        calls.append(("port", facade))
-
-    async def driver(driver_: Any, session: Any) -> None:
-        calls.append(("driver", driver_))
-
-    # One dispatch, in the base the facades share.
-    module = importlib.import_module("taskiq_postgresql.drivers._facade")
-    monkeypatch.setattr(module, "start_port", port)
-    monkeypatch.setattr(module, "start_driver", driver)
-    return calls
-
-
-@pytest.mark.parametrize("name", FACADES)
-async def test_the_exact_facade_starts_on_the_port(
-    name: str,
-    started: list[tuple[str, Any]],
-) -> None:
-    driver = exact_facade(name)
-
-    await driver.on_startup()
-
-    assert started == [("port", driver)]
-
-
-@pytest.mark.parametrize("name", FACADES)
-async def test_a_subclass_starts_on_its_own_methods(
-    name: str,
-    started: list[tuple[str, Any]],
-) -> None:
-    driver = exact_facade(name)
-    driver.__class__ = type("Sub", (type(driver),), {})
-
-    await driver.on_startup()
-
-    assert started == [("driver", driver)]
-
-
-@pytest.mark.parametrize("name", FACADES)
-async def test_a_data_method_set_on_the_instance_starts_on_its_own_methods(
-    name: str,
-    started: list[tuple[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    driver = exact_facade(name)
-
-    async def fetch_row(query: str, *values: Any) -> None:
-        return None
-
-    monkeypatch.setattr(driver, "fetch_row", fetch_row)
-
-    await driver.on_startup()
-
-    assert started == [("driver", driver)]
-
-
-@pytest.mark.parametrize("name", FACADES)
-async def test_a_data_method_replaced_on_the_class_starts_on_its_own_methods(
-    name: str,
-    started: list[tuple[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    driver = exact_facade(name)
-
-    async def fetch_row(self: Any, query: str, *values: Any) -> None:
-        return None
-
-    monkeypatch.setattr(type(driver), "fetch_row", fetch_row)
-
-    await driver.on_startup()
-
-    assert started == [("driver", driver)]
-
-
-@pytest.mark.parametrize("name", FACADES)
+@pytest.mark.parametrize("name", ["asyncpg", "psycopg", "psqlpy"])
 @pytest.mark.parametrize("query_timeout", [None, 0.5, 30.0])
-def test_the_lease_timeout_is_per_facade(
+def test_the_lease_timeout_is_per_driver(
     name: str,
     query_timeout: Optional[float],
 ) -> None:

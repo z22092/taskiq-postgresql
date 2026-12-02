@@ -1,7 +1,7 @@
 """
 The psqlpy adapter of the driver port.
 
-``PsqlpyPortDriver`` hands out one ``PsqlpyHandle`` per connection source.
+``PsqlpyDriver`` hands out one ``PsqlpyHandle`` per connection source.
 The handle owns a psqlpy connection pool; the connections it lends and the
 listener it builds speak to the server only through the core's ``Statement``
 and ``Script`` objects, with values the core encoded by type.
@@ -88,7 +88,7 @@ async def _ignore_notify(*_: Any) -> None:
     """Register the channel; the payloads are read by iterating the listener."""
 
 
-class PsqlpyPortDriver(DriverBase):
+class PsqlpyDriver(DriverBase):
     """
     The psqlpy driver of the port.
 
@@ -151,7 +151,7 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
 
     def __init__(
         self,
-        driver: PsqlpyPortDriver,
+        driver: PsqlpyDriver,
         dsn_source: Dsn,
         pool_options: dict[str, Any],
         listen_options: dict[str, Any],
@@ -214,11 +214,10 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
         """
         Lend one connection; every error of the block is a connection error.
 
-        As the facade's own ``connection()`` does, so that a store on the port
-        raises the type its driver's methods raise: what the block holds
-        besides the adapter's calls (shaping a bind, reading a row) is
-        converted too. An error that is already a connection error passes
-        through as it is.
+        So that a store on the port raises one error type whatever the driver:
+        what the block holds besides the adapter's calls (shaping a bind,
+        reading a row) is converted too. An error that is already a connection
+        error passes through as it is.
 
         Args:
             timeout: seconds to wait for one, or ``None`` for no deadline.
@@ -448,8 +447,8 @@ class PsqlpyPortListener:
     @property
     def native_connection(self) -> Optional[ConnectionPool]:
         """The pool of the connection that listens, or ``None`` while stopped."""
-        # Outside the Listener protocol: the facade shows it as its
-        # ``connection``, and tests read it to tell a closed listener.
+        # Outside the Listener protocol: tests read it to tell a closed
+        # listener.
         return self._pool
 
     @property

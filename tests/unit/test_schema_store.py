@@ -8,36 +8,29 @@ database.
 from __future__ import annotations
 
 import dataclasses
-from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import pytest
-from typing_extensions import override
 
 from taskiq_postgresql import migrations
-from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.core.registry import driver_registry
 from taskiq_postgresql.core.sql.catalog import (
-    Column,
     CreateIndexQuery,
     CreateTableQuery,
     DeclaredStep,
     MigrationLockQuery,
-    PrimaryKeyColumn,
     catalog_read,
     database_read,
     declared_step_typed_script,
 )
 from taskiq_postgresql.core.stores import schema as schema_module
-from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.schema import (
     SchemaStore,
     read_database,
     resolve_driver,
     schema_store,
 )
-from taskiq_postgresql.core.stores.startup import Session, start_table
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from tests.helpers import build_component
 from tests.unit.fake_port import FakePort, catalog_text
@@ -49,68 +42,6 @@ if TYPE_CHECKING:
 
 DSN = "postgresql://postgres@localhost:5432/postgres"
 OTHER_DSN = "postgresql://postgres@localhost:5432/other"
-
-
-class FakeDriver(QueryDriver):
-    """A query driver with no I/O, for the one start that has no description."""
-
-    def __init__(self, table: str = "notes") -> None:
-        key = PrimaryKeyColumn(name="id", type_="SERIAL")
-        super().__init__(
-            DSN,
-            table,
-            columns=[Column("body", "TEXT")],
-            primary_key=key,
-            index_columns=[key],
-        )
-
-    @override
-    async def __aenter__(self) -> Any:
-        return self
-
-    @override
-    async def __aexit__(self, *exc_info: object) -> None:
-        return None
-
-    @override
-    async def insert(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def insert_or_update(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def delete(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def fetch_row(self, query: str, *values: Any) -> Optional[dict[str, Any]]:
-        raise NotImplementedError
-
-    @override
-    async def delete_by_date(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def select(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def exists(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def execute(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def on_startup(self) -> None:
-        raise NotImplementedError
-
-    @override
-    async def on_shutdown(self) -> None:
-        raise NotImplementedError
 
 
 def _store(
@@ -303,38 +234,10 @@ def test_build_driver_makes_the_driver_the_declaration_describes() -> None:
     # The class is the registry's bundled entry for the name, and the options
     # reach its constructor: the pool's keywords and the listener's dict.
     assert type(driver) is driver_registry().load("asyncpg")
-    assert type(driver).__name__ == "AsyncpgPortDriver"
+    assert type(driver).__name__ == "AsyncpgDriver"
     assert driver.name == "asyncpg"
     assert driver._pool_options == {"min_size": 1, "max_size": 4}  # type: ignore[attr-defined]
     assert driver._listen_options == {"timeout": 3}  # type: ignore[attr-defined]
-
-
-class _Connection:
-    """The statements a ``Session`` ran, with the value its probe answers."""
-
-    def __init__(self, probe_answer: Any) -> None:
-        self.probe_answer = probe_answer
-        self.executed: list[tuple[str, tuple[Any, ...]]] = []
-        self.fetched: list[tuple[str, tuple[Any, ...]]] = []
-
-    async def fetch_value(self, query: str, *values: Any) -> Any:
-        self.fetched.append((query, values))
-        return self.probe_answer
-
-    async def execute(self, query: str, *values: Any) -> Any:
-        self.executed.append((query, values))
-
-
-def _session(connection: _Connection) -> Any:
-    @asynccontextmanager
-    async def open_session() -> AsyncGenerator[Session, None]:
-        yield Session(fetch_value=connection.fetch_value, execute=connection.execute)
-
-    return open_session
-
-
-async def _no_catalog(query: str) -> Any:
-    raise AssertionError("no catalog read is expected")
 
 
 @pytest.mark.anyio
@@ -436,22 +339,6 @@ async def test_a_current_table_runs_no_ddl() -> None:
     # Only the catalog read ran: nothing is pending, so no lock and no DDL.
     assert port.connection_.calls == [(_catalog_statement(schema), ())]
     assert port.connection_.kinds == ["fetch"]
-
-
-@pytest.mark.anyio
-async def test_nothing_is_checked_without_a_description_and_without_migrating() -> None:
-    driver = FakeDriver()
-    connection = _Connection(probe_answer=False)
-
-    await start_table(
-        TableDeclaration.of_driver(driver),
-        None,
-        run_migrations=False,
-        fetch_value=_no_catalog,
-        session=_session(connection),
-    )
-
-    assert (connection.fetched, connection.executed) == ([], [])
 
 
 @pytest.mark.anyio

@@ -1,10 +1,10 @@
 """
 The handle a store holds, on the stand-ins of each driver's pool, with no database.
 
-What the query facades proved of their handle (how many holders it keeps, when
-it makes and closes the pool, what an error says) is proved here of
-``HandleHold``, which the stores use. The stand-ins are the ones of
-``test_port_facades``.
+How many holders a handle keeps, when it makes and closes the pool, what an
+error says and what the lend of a connection waits for are proved here of
+``HandleHold`` and ``PortLink``, which the stores use. The stand-ins are the
+ones of ``port_stands``.
 """
 
 import asyncio
@@ -17,49 +17,49 @@ from taskiq_postgresql.core.port.hold import HandleHold, ListenHold
 from taskiq_postgresql.core.sql.identifier import as_identifier
 from tests.helpers import word
 from tests.unit.fake_port import FakePort
-from tests.unit.test_port_facades import DSN, Facades, facades, holders
+from tests.unit.port_stands import DSN, QUERY_TIMEOUT, Rig, holders, rig
 
-__all__ = ["facades"]
+__all__ = ["rig"]
 
 TWICE = 2
 
 
-def hold_over(facades: Facades, dsn: str = DSN, **options: Any) -> HandleHold:
+def hold_over(rig: Rig, dsn: str = DSN, **options: Any) -> HandleHold:
     """Build a hold over an adapter that lists its holders."""
-    return HandleHold(facades.adapter_class(**options), dsn)
+    return HandleHold(rig.adapter_class(**options), dsn)
 
 
 @pytest.mark.anyio
 async def test_when_entered_twice__then_one_holder_and_one_pool(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
-    hold = hold_over(facades)
+    hold = hold_over(rig)
 
     first = await hold.enter(None)
     second = await hold.enter(None)
 
     assert first == second
-    assert len(facades.pools.made) == 1
-    assert len(facades.adapters) == 1
-    assert holders(facades.adapters[0]) == 1
+    assert len(rig.pools.made) == 1
+    assert len(rig.adapters) == 1
+    assert holders(rig.adapters[0]) == 1
     await hold.release(None)
 
 
 @pytest.mark.anyio
-async def test_when_entered_at_once__then_one_pool_is_made(facades: Facades) -> None:
-    hold = hold_over(facades)
+async def test_when_entered_at_once__then_one_pool_is_made(rig: Rig) -> None:
+    hold = hold_over(rig)
 
     await asyncio.gather(*(hold.enter(None) for _ in range(5)))
 
-    assert len(facades.pools.made) == 1
-    assert holders(facades.adapters[0]) == 1
+    assert len(rig.pools.made) == 1
+    assert holders(rig.adapters[0]) == 1
     await hold.release(None)
 
 
 def test_when_entered_under_two_event_loops__then_each_gets_its_own_pool(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
-    hold = hold_over(facades)
+    hold = hold_over(rig)
 
     async def enter_and_release() -> None:
         await hold.enter(None)
@@ -71,18 +71,18 @@ def test_when_entered_under_two_event_loops__then_each_gets_its_own_pool(
     asyncio.run(enter_and_release())
     asyncio.run(enter_and_release())
 
-    assert len(facades.pools.made) == TWICE
-    assert [pool.closed for pool in facades.pools.made] == [1, 1]
+    assert len(rig.pools.made) == TWICE
+    assert [pool.closed for pool in rig.pools.made] == [1, 1]
 
 
 @pytest.mark.anyio
 async def test_when_the_string_is_unreadable__then_nothing_is_held_and_entry_can_retry(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
     from taskiq_postgresql.exceptions import DatabaseConnectionError  # noqa: PLC0415
 
     halves = (word(), word())
-    adapter = facades.adapter_class()
+    adapter = rig.adapter_class()
     hold = HandleHold(adapter, f"postgresql://u:{halves[0]}@{halves[1]}@localhost/d")
 
     with pytest.raises(DatabaseConnectionError) as raised:
@@ -93,25 +93,25 @@ async def test_when_the_string_is_unreadable__then_nothing_is_held_and_entry_can
     assert raised.value.__context__ is None
     assert holders(adapter) == 0
     assert hold.current_pool() is None
-    assert facades.pools.made == []
+    assert rig.pools.made == []
     retry = HandleHold(adapter, DSN)
     await retry.enter(None)
-    assert retry.current_pool() is facades.pools.made[0]
+    assert retry.current_pool() is rig.pools.made[0]
     assert holders(adapter) == 1
     await retry.release(None)
 
 
 @pytest.mark.anyio
 async def test_when_the_pool_cannot_be_made__then_nothing_is_held_and_entry_can_retry(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
     from taskiq_postgresql.exceptions import DatabaseConnectionError  # noqa: PLC0415
 
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    adapter = facades.adapter_class()
+    adapter = rig.adapter_class()
     hold = HandleHold(adapter, dsn)
-    facades.pools.fail = OSError(f"cannot connect with {dsn} as {password}")
+    rig.pools.fail = OSError(f"cannot connect with {dsn} as {password}")
 
     with pytest.raises(DatabaseConnectionError) as raised:
         await hold.enter(None)
@@ -121,21 +121,21 @@ async def test_when_the_pool_cannot_be_made__then_nothing_is_held_and_entry_can_
     assert raised.value.__context__ is None
     assert holders(adapter) == 0
     assert hold.current_pool() is None
-    facades.pools.fail = None
+    rig.pools.fail = None
     await hold.enter(None)
-    assert hold.current_pool() is facades.pools.made[0]
+    assert hold.current_pool() is rig.pools.made[0]
     assert holders(adapter) == 1
     await hold.release(None)
 
 
 @pytest.mark.anyio
 async def test_when_there_is_no_connection_string_yet__then_its_text_reaches_the_caller(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
     from taskiq_postgresql.core.stores.port_calls import PortLink  # noqa: PLC0415
     from taskiq_postgresql.exceptions import DatabaseConnectionError  # noqa: PLC0415
 
-    adapter = facades.adapter_class()
+    adapter = rig.adapter_class()
     link = PortLink(lambda: adapter, "")
 
     with pytest.raises(DatabaseConnectionError, match="No connection string yet"):
@@ -145,27 +145,98 @@ async def test_when_there_is_no_connection_string_yet__then_its_text_reaches_the
     assert link.current_pool() is None
     link.dsn = DSN
     await link.port_handle()
-    assert facades.pools.made[0].dsn == DSN
+    assert rig.pools.made[0].dsn == DSN
     await link.release()
 
 
 @pytest.mark.anyio
-async def test_the_options_are_read_when_the_pool_is_made(facades: Facades) -> None:
-    hold = hold_over(facades, min_size=3)
+async def test_a_connection_is_lent_for_query_timeout(rig: Rig) -> None:
+    from taskiq_postgresql.core.stores.port_calls import PortLink  # noqa: PLC0415
+
+    adapter = rig.adapter_class()
+    link = PortLink(lambda: adapter, DSN)
+    link.query_timeout = QUERY_TIMEOUT
+
+    handle, _ = await link.port_handle()
+    async with handle.connection(timeout=link.port_lease_timeout):
+        pass
+
+    # A pool that has its own wait, or none, is asked for none: ``None``, not a
+    # deadline that would be new.
+    assert rig.pools.made[0].lent[0].timeout == (
+        QUERY_TIMEOUT if rig.bounds_the_wait else None
+    )
+    await link.release()
+
+
+@pytest.mark.anyio
+async def test_the_link_asks_the_pool_for_the_wait_it_tells_the_core_to_lend_for(
+    rig: Rig,
+) -> None:
+    from taskiq_postgresql.core.stores.port_calls import PortLink  # noqa: PLC0415
+
+    adapter = rig.adapter_class()
+    link = PortLink(lambda: adapter, DSN)
+    link.query_timeout = QUERY_TIMEOUT
+    expected = QUERY_TIMEOUT if rig.bounds_the_wait else None
+
+    handle, _ = await link.port_handle()
+    for _ in range(TWICE):
+        async with handle.connection(timeout=link.port_lease_timeout):
+            pass
+
+    assert link.port_lease_timeout == expected
+    assert [lent.timeout for lent in rig.pools.made[0].lent] == [expected] * TWICE
+    await link.release()
+
+
+@pytest.mark.anyio
+async def test_the_link_declares_where_a_select_encodes(rig: Rig) -> None:
+    from taskiq_postgresql.core.stores.port_calls import PortLink  # noqa: PLC0415
+
+    adapter = rig.adapter_class()
+    link = PortLink(lambda: adapter, DSN)
+
+    assert link.port_encodes_before_lend is rig.encodes_before_lend
+
+
+@pytest.mark.anyio
+async def test_port_handle_opens_the_handle_and_returns_it_with_its_adapter(
+    rig: Rig,
+) -> None:
+    from taskiq_postgresql.core.stores.port_calls import PortLink  # noqa: PLC0415
+
+    adapter = rig.adapter_class()
+    link = PortLink(lambda: adapter, DSN)
+
+    handle, held_by = await link.port_handle()
+    again, same_adapter = await link.port_handle()
+
+    assert (again, same_adapter) == (handle, held_by)
+    assert held_by is adapter is rig.adapters[0]
+    assert handle.current_pool() is link.current_pool() is rig.pools.made[0]
+    assert holders(adapter) == 1
+    await link.release()
+    assert link.current_pool() is None
+
+
+@pytest.mark.anyio
+async def test_the_options_are_read_when_the_pool_is_made(rig: Rig) -> None:
+    hold = hold_over(rig, min_size=3)
 
     await hold.enter(None)
 
-    assert facades.pools.made[0].options == {"min_size": 3}
+    assert rig.pools.made[0].options == {"min_size": 3}
     await hold.release(None)
 
 
 @pytest.mark.anyio
-async def test_the_pool_is_the_one_the_handle_holds(facades: Facades) -> None:
-    hold = hold_over(facades)
+async def test_the_pool_is_the_one_the_handle_holds(rig: Rig) -> None:
+    hold = hold_over(rig)
     assert hold.current_pool() is None
 
     await hold.enter(None)
-    assert hold.current_pool() is facades.pools.made[0]
+    assert hold.current_pool() is rig.pools.made[0]
 
     await hold.release(None)
     assert hold.current_pool() is None
@@ -173,67 +244,67 @@ async def test_the_pool_is_the_one_the_handle_holds(facades: Facades) -> None:
 
 @pytest.mark.anyio
 async def test_when_forgotten__then_the_pool_is_dropped_not_closed(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
-    hold = hold_over(facades)
+    hold = hold_over(rig)
     await hold.enter(None)
 
     hold.forget()
 
     assert hold.current_pool() is None
-    assert facades.pools.made[0].closed == 0
-    assert facades.pools.made[0].terminated == 0
+    assert rig.pools.made[0].closed == 0
+    assert rig.pools.made[0].terminated == 0
     await hold.release(None)
-    assert facades.pools.made[0].closed == 0
+    assert rig.pools.made[0].closed == 0
     await hold.enter(None)
-    assert hold.current_pool() is facades.pools.made[1]
+    assert hold.current_pool() is rig.pools.made[1]
     await hold.release(None)
 
 
 @pytest.mark.anyio
-async def test_when_released__then_the_pool_closes_once(facades: Facades) -> None:
-    hold = hold_over(facades)
+async def test_when_released__then_the_pool_closes_once(rig: Rig) -> None:
+    hold = hold_over(rig)
     await hold.enter(None)
 
     await hold.release(None)
     await hold.release(None)
 
-    assert facades.pools.made[0].closed == 1
+    assert rig.pools.made[0].closed == 1
     assert hold.current_pool() is None
 
 
 @pytest.mark.anyio
 async def test_when_never_entered__then_release_does_nothing(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
-    hold = hold_over(facades)
+    hold = hold_over(rig)
 
     await hold.release(None)
 
-    assert facades.pools.made == []
+    assert rig.pools.made == []
     assert hold.current_pool() is None
 
 
 @pytest.mark.anyio
 async def test_when_an_entry_failed__then_release_does_nothing(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
     from taskiq_postgresql.exceptions import DatabaseConnectionError  # noqa: PLC0415
 
-    hold = HandleHold(facades.adapter_class(), "postgresql://u@h:x@h2/d")
+    hold = HandleHold(rig.adapter_class(), "postgresql://u@h:x@h2/d")
     with pytest.raises(DatabaseConnectionError):
         await hold.enter(None)
 
     await hold.release(None)
 
-    assert facades.pools.made == []
+    assert rig.pools.made == []
 
 
 @pytest.mark.anyio
 async def test_a_second_hold_of_one_driver_holds_its_own_handle_and_the_last_closes(
-    facades: Facades,
+    rig: Rig,
 ) -> None:
-    adapter = facades.adapter_class()
+    adapter = rig.adapter_class()
     store, listener = HandleHold(adapter, DSN), HandleHold(adapter, DSN)
 
     await store.enter(None)
@@ -241,9 +312,9 @@ async def test_a_second_hold_of_one_driver_holds_its_own_handle_and_the_last_clo
     await store.release(None)
 
     assert holders(adapter) == 1
-    assert facades.pools.made[0].closed == 0
+    assert rig.pools.made[0].closed == 0
     await listener.release(None)
-    assert facades.pools.made[0].closed == 1
+    assert rig.pools.made[0].closed == 1
 
 
 def _slow_listen_hold(delay: float) -> tuple[ListenHold, FakePort]:

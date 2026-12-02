@@ -63,7 +63,7 @@ def test_a_bundled_name_never_reaches_the_entry_points() -> None:
 
     loaded = registry.load("asyncpg")
 
-    assert loaded.__name__ == "AsyncpgPortDriver"
+    assert loaded.__name__ == "AsyncpgDriver"
     assert loaded.__module__ == "taskiq_postgresql.drivers._asyncpg_port"
 
 
@@ -76,8 +76,8 @@ def test_a_bundled_name_wins_over_an_entry_point_that_claims_this_package() -> N
     other = FakeEntryPoint("psycopg", never_loaded, dist=FakeDistribution("acme"))
     registry = driver_registry(lambda: [other, claimed])
 
-    assert registry.load("asyncpg").__name__ == "AsyncpgPortDriver"
-    assert registry.load("psycopg").__name__ == "PsycopgPortDriver"
+    assert registry.load("asyncpg").__name__ == "AsyncpgDriver"
+    assert registry.load("psycopg").__name__ == "PsycopgDriver"
 
 
 def test_a_name_loads_only_its_entry_point_and_a_planted_failing_one_is_never_imported() -> (  # noqa: E501

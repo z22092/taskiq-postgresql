@@ -1,9 +1,8 @@
 """
 The SQL builders, now owned by ``taskiq_postgresql.core.sql.catalog`` (ADR 0007).
 
-This module only re-exports their public names. It is kept for third-party
-drivers that import them from here, and it is removed with ``QueryDriver`` in
-1.0.
+This module only re-exports their public names. It is kept for code that
+imports them from here.
 """
 
 from taskiq_postgresql.core.sql.catalog import (

@@ -1,12 +1,11 @@
 """
-What only the psqlpy facade and its listen hold do, with no database.
+What only the psqlpy adapter does, on stand-ins of its pool and listener.
 
-The pool and the listener are stand-ins put where the adapter looks them up.
-``test_port_facades.py`` covers what every facade does with its handle; here
-are the errors the query facade converts, the wait for a connection that has no
-deadline, the pool options psqlpy refuses, and the errors of the listen
-hold's pool and listener, which psqlpy raises from places the other drivers
-do not have.
+``test_port_hold.py`` and ``test_listen_hold.py`` cover what every driver does
+with its handle; here are the errors the handle's lend converts, the wait for a
+connection that has no deadline, the pool options psqlpy refuses, and the errors
+of the listen hold's pool and listener, which psqlpy raises from places the
+other drivers do not have.
 """
 
 import asyncio
@@ -20,13 +19,13 @@ pytest.importorskip("psqlpy")
 
 from psqlpy.exceptions import ConnectionExecuteError, ConnectionPoolBuildError
 
-from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
-from taskiq_postgresql.core.port.hold import ListenHold
+from taskiq_postgresql.core.port.hold import HandleHold, ListenHold
 from taskiq_postgresql.core.sql.identifier import as_identifier
-from taskiq_postgresql.drivers import _psqlpy, _psqlpy_port
+from taskiq_postgresql.core.stores.port_calls import PortLink
+from taskiq_postgresql.drivers import _psqlpy_port
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from tests.helpers import word
-from tests.unit.test_port_facades import (
+from tests.unit.port_stands import (
     FakePsqlpyListener,
     FakePsqlpyPool,
     _install_psqlpy,
@@ -79,10 +78,10 @@ class EndingListener(FakePsqlpyListener):
 
 
 class Stand:
-    """The psqlpy facades on stand-ins."""
+    """The psqlpy adapter on stand-ins."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.pools, self.connections = _install_psqlpy(monkeypatch, _psqlpy)
+        self.pools, self.connections = _install_psqlpy(monkeypatch)
         self.monkeypatch = monkeypatch
         self.fail: Optional[Exception] = None
         self.wait: Optional[asyncio.Event] = None
@@ -114,16 +113,9 @@ class Stand:
 
         self.monkeypatch.setattr(_psqlpy_port, "ConnectionPool", make)
 
-    def query(self, dsn: str = DSN, **options: Any) -> Any:
-        """Build the query facade."""
-        key = PrimaryKeyColumn()
-        return _psqlpy.PsqlpyDriver(
-            dsn,
-            "t",
-            columns=[key, Column("v", "TEXT")],
-            primary_key=key,
-            **options,
-        )
+    def hold(self, dsn: str = DSN, **options: Any) -> HandleHold:
+        """Build the hold of a store's handle."""
+        return HandleHold(_psqlpy_port.PsqlpyDriver(**options), dsn)
 
     def listen(
         self,
@@ -139,7 +131,7 @@ class Stand:
             probe: seconds the first ``LISTEN`` may take; none by default.
             **options: the options of the listener's pool.
         """
-        adapter = _psqlpy_port.PsqlpyPortDriver(
+        adapter = _psqlpy_port.PsqlpyDriver(
             listen_options=options,
             listen_probe_timeout=probe,
         )
@@ -155,28 +147,22 @@ def stand(monkeypatch: pytest.MonkeyPatch) -> Stand:
 
 
 async def test_when_psqlpy_refuses_an_option__then_its_error_is_kept() -> None:
-    driver = _psqlpy.PsqlpyDriver(
-        DSN,
-        "t",
-        columns=[PrimaryKeyColumn()],
-        primary_key=PrimaryKeyColumn(),
-        max_db_pool_size=0,
-    )
+    hold = HandleHold(_psqlpy_port.PsqlpyDriver(max_db_pool_size=0), DSN)
 
     with pytest.raises(Exception, match="Maximum database pool size") as raised:
-        await driver.__aenter__()
+        await hold.enter(None)
 
     assert not isinstance(raised.value, DatabaseConnectionError)
-    assert driver.pool is None
-    assert driver._hold.handle is None
-    driver.connection_kwargs.update(max_db_pool_size=2)
-    async with driver:
-        assert driver.pool is not None
-    await driver.on_shutdown()
-    assert driver.pool is None
+    assert hold.current_pool() is None
+    assert hold.handle is None
+    retry = HandleHold(_psqlpy_port.PsqlpyDriver(max_db_pool_size=2), DSN)
+    await retry.enter(None)
+    assert retry.current_pool() is not None
+    await retry.release(None)
+    assert retry.current_pool() is None
 
 
-# The errors raised inside the block of connection().
+# The errors raised inside the block of the handle's connection().
 
 
 async def test_an_error_inside_the_block__is_a_connection_error_without_the_string(
@@ -184,11 +170,12 @@ async def test_an_error_inside_the_block__is_a_connection_error_without_the_stri
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    driver = stand.query(dsn)
+    hold = stand.hold(dsn)
+    handle, _ = await hold.enter(None)
     failed = ConnectionExecuteError(f"connection to {dsn} as {password} refused")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             raise failed
 
     error = raised.value
@@ -201,52 +188,55 @@ async def test_an_error_inside_the_block__is_a_connection_error_without_the_stri
     for text in (str(error), repr(error), *map(str, error.args)):
         assert password not in text
         assert dsn not in text
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_an_error_that_is_not_the_drivers__is_converted_the_same_way(
     stand: Stand,
 ) -> None:
-    driver = stand.query()
+    hold = stand.hold()
+    handle, _ = await hold.enter(None)
 
     with pytest.raises(DatabaseConnectionError, match="not a number") as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             msg = "not a number"
             raise ValueError(msg)
 
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__ is True
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_a_timeout_inside_the_block__is_converted_like_any_other_error(
     stand: Stand,
 ) -> None:
-    driver = stand.query()
+    hold = stand.hold()
+    handle, _ = await hold.enter(None)
 
     # psqlpy has no deadline of its own to tell apart, so, as always, one that
     # reaches the block is an error of the connection.
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             raise asyncio.TimeoutError
 
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__ is True
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_an_error_that_is_already_a_connection_error__passes_through_unchanged(
     stand: Stand,
 ) -> None:
-    driver = stand.query()
+    hold = stand.hold()
+    handle, _ = await hold.enter(None)
     failed = DatabaseConnectionError("already redacted")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             raise failed
 
     assert raised.value is failed
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_when_the_pool_cannot_lend__then_the_error_is_redacted_and_not_chained(
@@ -255,37 +245,41 @@ async def test_when_the_pool_cannot_lend__then_the_error_is_redacted_and_not_cha
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
     stand.fail = ConnectionExecuteError(f"timeout reaching {dsn} as {password}")
-    driver = stand.query(dsn)
+    hold = stand.hold(dsn)
+    handle, _ = await hold.enter(None)
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             pass
 
     assert str(raised.value) == "timeout reaching <connection string> as ***"
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_the_wait_for_a_connection_has_no_deadline(stand: Stand) -> None:
     stand.wait = asyncio.Event()
-    driver = stand.query()
-    driver.query_timeout = 0.05
+    adapter = _psqlpy_port.PsqlpyDriver()
+    link = PortLink(lambda: adapter, DSN)
+    link.query_timeout = 0.05
 
-    async def borrow() -> object:
-        async with driver.connection() as connection:
-            return connection
+    async def borrow() -> bool:
+        handle, _ = await link.port_handle()
+        async with handle.connection(timeout=link.port_lease_timeout):
+            return True
 
-    async with driver:
-        borrowing = asyncio.create_task(borrow())
-        done, _ = await asyncio.wait({borrowing}, timeout=SOON)
-        # Well past query_timeout, and still waiting: psqlpy's acquire has no
-        # deadline, so the facade does not add one.
-        assert not done
-        # The control: the same borrow ends once the pool has a connection.
-        stand.wait.set()
-        assert await asyncio.wait_for(borrowing, SOON) is stand.pools.made[0].lent[0]
-    await driver.on_shutdown()
+    borrowing = asyncio.create_task(borrow())
+    done, _ = await asyncio.wait({borrowing}, timeout=SOON)
+    # Well past query_timeout, and still waiting: psqlpy's acquire has no
+    # deadline, so the link does not add one.
+    assert not done
+    assert link.port_lease_timeout is None
+    # The control: the same borrow ends once the pool has a connection.
+    stand.wait.set()
+    assert await asyncio.wait_for(borrowing, SOON) is True
+    assert len(stand.pools.made[0].lent) == 1
+    await link.release()
 
 
 def native_listener(hold: ListenHold) -> Optional[Any]:
@@ -469,7 +463,7 @@ async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    # The deadline of the first LISTEN, which the facade took from query_timeout.
+    # The deadline of the first LISTEN, which the driver was given.
     hold = stand.listen(dsn, probe=0.05)
     never = asyncio.Event()
 

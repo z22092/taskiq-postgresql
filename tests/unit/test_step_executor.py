@@ -1,9 +1,8 @@
 """
-The step executor: one list of steps, run through a session or through the port.
+The step executor: one list of steps, run through the port.
 
-A step added to a table's declaration later must run on both runners with no
-other change, and the text each runner sends must be the text the migration
-description holds.
+A step added to a table's declaration later must run with no other change, and
+the text the runner sends must be the text the migration description holds.
 """
 
 from __future__ import annotations
@@ -32,21 +31,6 @@ KINDS = ["broker", "result_backend", "scheduler_source"]
 Calls = list[tuple[str, tuple[Any, ...]]]
 
 
-class RecordingSession:
-    """What a driver lends a ``Session`` of: it records what it is sent."""
-
-    def __init__(self) -> None:
-        self.executed: Calls = []
-
-    async def fetch_value(self, query: str, *values: Any) -> Any:
-        """Fail: the executor reads nothing."""
-        raise AssertionError("no query is expected")
-
-    async def execute(self, query: str, *values: Any) -> Any:
-        """Record the statement and its values."""
-        self.executed.append((query, values))
-
-
 def declaration_of(kind: str) -> tuple[TableDeclaration, migrations.TableSchema]:
     store = schema_store(build_component(kind, table_name="jobs"))
     return store.declaration, store.schema
@@ -55,13 +39,6 @@ def declaration_of(kind: str) -> tuple[TableDeclaration, migrations.TableSchema]
 def lock_of(declaration: TableDeclaration) -> tuple[str, tuple[str, ...]]:
     lock = MigrationLockQuery(declaration.table)
     return lock.make_query(), tuple(lock.params())
-
-
-async def run_on_session(declaration: TableDeclaration) -> Calls:
-    session = RecordingSession()
-    runner = startup._SessionRunner(cast("startup.Session", session))
-    await startup._run_steps(declaration, runner)
-    return session.executed
 
 
 async def run_on_port(declaration: TableDeclaration) -> Calls:
@@ -95,7 +72,7 @@ def test_a_step_that_declares_nothing_is_an_empty_script() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_both_runners_send_the_lock_the_tables_and_every_step(kind: str) -> None:
+async def test_the_runner_sends_the_lock_the_tables_and_every_step(kind: str) -> None:
     declaration, schema = declaration_of(kind)
     create, *indexes = schema.steps[0].statements
     expected = [
@@ -108,31 +85,28 @@ async def test_both_runners_send_the_lock_the_tables_and_every_step(kind: str) -
         ),
     ]
 
-    assert await run_on_session(declaration) == expected
     assert await run_on_port(declaration) == expected
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_step_added_to_the_declaration_runs_last_on_both_runners(
+async def test_a_step_added_to_the_declaration_runs_last(
     kind: str,
 ) -> None:
     declaration, _ = declaration_of(kind)
     extra = DeclaredStep(added_columns=[Column("extra", "TEXT", nullable=True)])
     longer = dataclasses.replace(declaration, steps=[*declaration.steps, extra])
 
-    before = await run_on_session(declaration)
-    on_session = await run_on_session(longer)
+    before = await run_on_port(declaration)
     on_port = await run_on_port(longer)
 
-    assert on_session == on_port
-    assert on_session[:-1] == before
-    assert on_session[-1] == (declared_step_script(declaration.table, extra), ())
+    assert on_port[:-1] == before
+    assert on_port[-1] == (declared_step_script(declaration.table, extra), ())
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_step_that_declares_nothing_runs_nothing_on_either_runner(
+async def test_a_step_that_declares_nothing_runs_nothing(
     kind: str,
 ) -> None:
     declaration, _ = declaration_of(kind)
@@ -141,5 +115,4 @@ async def test_a_step_that_declares_nothing_runs_nothing_on_either_runner(
         steps=[*declaration.steps, DeclaredStep()],
     )
 
-    assert await run_on_session(padded) == await run_on_session(declaration)
     assert await run_on_port(padded) == await run_on_port(declaration)

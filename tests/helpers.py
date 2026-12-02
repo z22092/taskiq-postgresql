@@ -725,5 +725,5 @@ def can_abort(driver: str) -> bool:
         The adapter's ``capabilities.abort``.
     """
     module = importlib.import_module(f"taskiq_postgresql.drivers._{driver}_port")
-    adapter = getattr(module, f"{driver.capitalize()}PortDriver")
+    adapter = getattr(module, f"{driver.capitalize()}Driver")
     return bool(adapter.capabilities.abort)

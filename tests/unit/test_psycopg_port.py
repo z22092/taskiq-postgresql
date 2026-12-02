@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from psycopg_pool import AsyncConnectionPool
 
-from taskiq_postgresql.drivers._psycopg_port import PsycopgPortDriver
+from taskiq_postgresql.drivers._psycopg_port import PsycopgDriver
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 
 pytestmark = pytest.mark.anyio
@@ -34,7 +34,7 @@ async def test_a_pool_that_fails_to_open_is_closed_and_leaves_no_task(
 
     monkeypatch.setattr(AsyncConnectionPool, "open", failing_open)
     monkeypatch.setattr(AsyncConnectionPool, "close", spy_close)
-    handle = PsycopgPortDriver(min_size=1, max_size=1).acquire(DSN)
+    handle = PsycopgDriver(min_size=1, max_size=1).acquire(DSN)
     current = asyncio.current_task()
     before = asyncio.all_tasks() - {current}
 

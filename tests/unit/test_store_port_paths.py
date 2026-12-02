@@ -4,8 +4,7 @@ Every operation of the three stores, on the port.
 A store sends each operation through the port of its driver. The stand-in of
 ``fake_port`` records what reaches its connection, in order: the text, the
 binds and whether the port was asked to ``fetch`` or to ``execute``, with the
-lend and the encoding of the values in the log of the events. The tests of the
-operations that run on the driver's own methods keep a facade as their stand-in.
+lend and the encoding of the values in the log of the events.
 """
 
 from __future__ import annotations
@@ -370,7 +369,7 @@ def built(
 
 
 @by_name(CASES)
-async def test_on_the_exact_facade__the_operation_runs_on_the_port(case: Case) -> None:
+async def test_the_operation_runs_on_the_port(case: Case) -> None:
     port, store = built(case.kind)
     port.connection_.rows = [dict(row) for row in case.rows]
 
@@ -475,10 +474,10 @@ SELECTS = [case for case in WITH_BINDS if case.encode_first]
 
 
 @by_name(SELECTS)
-async def test_a_facade_that_does_not_shape_before_the_lend__encodes_inside_it(
+async def test_a_driver_that_does_not_shape_before_the_lend__encodes_inside_it(
     case: Case,
 ) -> None:
-    # asyncpg's and psycopg's own ``select`` encode inside the lend, where
+    # asyncpg and psycopg encode a select's values inside the lend, where
     # psycopg converts the error; the driver says so, and a select follows.
     port, store = built(case.kind, encodes_before_lend=False)
     port.connection_.rows = [dict(row) for row in case.rows]
@@ -489,7 +488,7 @@ async def test_a_facade_that_does_not_shape_before_the_lend__encodes_inside_it(
 
 
 @by_name(SELECTS)
-async def test_a_facade_that_does_not_shape_before_the_lend__fails_inside_it(
+async def test_a_driver_that_does_not_shape_before_the_lend__fails_inside_it(
     case: Case,
 ) -> None:
     port, store = built(case.kind, encodes_before_lend=False)
@@ -705,13 +704,13 @@ async def test_a_store_with_two_builders__keeps_what_each_built_for_its_driver()
     assert [text for text, _ in second.connection_.calls] == sent[:2]
 
 
-# The errors a lend gives, per driver: the same type as the facade's own methods.
+# The errors a lend gives, per driver: the type each driver raises.
 
 
 def _opened(name: str) -> Any:
     pytest.importorskip(name)
     module = importlib.import_module(f"taskiq_postgresql.drivers._{name}_port")
-    return getattr(module, f"{name.capitalize()}PortDriver")()
+    return getattr(module, f"{name.capitalize()}Driver")()
 
 
 async def _lend(name: str, dsn: str, monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -787,7 +786,7 @@ async def test_a_query_that_got_no_answer__is_kept_or_converted_as_the_driver_do
         async with handle.connection(timeout=None):
             raise timeout
 
-    # psycopg's facade lets the timeout of a bounded query through; psqlpy's
+    # psycopg's adapter lets the timeout of a bounded query through; psqlpy's
     # converts every error but its own, and asyncpg's converts none.
     if name == "psqlpy":
         assert type(raised.value) is DatabaseConnectionError

@@ -2,8 +2,8 @@
 The declaration of a table, and the one function that describes it.
 
 A ``TableDeclaration`` holds what a component hands its driver, as given; the
-description of a table comes from it for a component, a driver or a kind alike.
-No test here needs a database: building a driver opens no connection.
+description of a table comes from it for a component or a kind alike. No test
+here needs a database: building a component opens no connection.
 """
 
 from __future__ import annotations
@@ -12,10 +12,8 @@ import dataclasses
 from typing import Any, Optional
 
 import pytest
-from typing_extensions import override
 
 from taskiq_postgresql import migrations
-from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
@@ -35,63 +33,31 @@ SHAPES = [
     ("scheduler_source", None),
 ]
 SHAPE_IDS = [f"{kind}-{field}" if field else kind for kind, field in SHAPES]
-DSN = "postgresql://postgres@localhost:5432/postgres"
 
 
-class _Driver(QueryDriver):
-    """A query driver with no I/O, to be built from what a component passes."""
+def notes(**changes: Any) -> TableDeclaration:
+    """
+    Return a declaration of a table ``notes``: one text column, no step.
 
-    @override
-    async def __aenter__(self) -> Any:
-        return self
-
-    @override
-    async def __aexit__(self, *exc_info: object) -> None:
-        return None
-
-    @override
-    async def insert(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def insert_or_update(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def delete(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def fetch_row(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def delete_by_date(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def select(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def exists(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def execute(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    @override
-    async def on_startup(self) -> None:
-        raise NotImplementedError
-
-    @override
-    async def on_shutdown(self) -> None:
-        raise NotImplementedError
+    The table name is the one a component declares, so it is checked as any
+    other; ``changes`` replace fields of the declaration.
+    """
+    declared = schema_store(
+        build_component("result_backend", table_name="notes"),
+    ).declaration
+    fields: dict[str, Any] = {
+        "primary_key": PrimaryKeyColumn(name="id", type_="SERIAL"),
+        "columns": [Column("body", "TEXT")],
+        "created_at": CreatedAtColumn(),
+        "index_columns": None,
+        "steps": (),
+        **changes,
+    }
+    return dataclasses.replace(declared, **fields)
 
 
 @pytest.mark.parametrize(("kind", "field"), SHAPES, ids=SHAPE_IDS)
-def test_a_declaration_read_from_a_driver_describes_the_kind(
+def test_a_declaration_read_from_a_component_describes_the_kind(
     kind: str,
     field: Optional[str],
 ) -> None:
@@ -103,7 +69,7 @@ def test_a_declaration_read_from_a_driver_describes_the_kind(
 
 
 @pytest.mark.parametrize("kind", KINDS)
-def test_of_driver_returns_the_objects_the_driver_keeps(kind: str) -> None:
+def test_the_declaration_of_a_component_is_its_one_set_of_objects(kind: str) -> None:
     component = build_component(kind)
     store = schema_store(component)
 
@@ -133,13 +99,9 @@ def test_of_driver_returns_the_objects_the_driver_keeps(kind: str) -> None:
     assert store.schema == declared_schema(store.kind, declaration)
 
 
-def test_of_driver_keeps_no_index_columns_as_none() -> None:
-    key = PrimaryKeyColumn(name="id", type_="SERIAL")
-    driver = _Driver(DSN, "notes", columns=[Column("body", "TEXT")], primary_key=key)
+def test_a_declaration_keeps_no_index_columns_as_none() -> None:
+    declaration = notes()
 
-    declaration = TableDeclaration.of_driver(driver)
-
-    assert driver.index_columns is None
     assert declaration.index_columns is None
     assert declaration.steps == ()
     assert declaration.added_columns == ()
@@ -149,15 +111,7 @@ def test_the_table_columns_run_from_the_key_to_created_at() -> None:
     key = PrimaryKeyColumn(name="id", type_="SERIAL")
     body = Column("body", "TEXT")
     created_at = CreatedAtColumn()
-    driver = _Driver(
-        DSN,
-        "notes",
-        columns=[body],
-        primary_key=key,
-        created_at=created_at,
-    )
-
-    declaration = TableDeclaration.of_driver(driver)
+    declaration = notes(primary_key=key, columns=[body], created_at=created_at)
 
     assert tuple(declaration.table_columns) == (key, body, created_at)
 
@@ -165,7 +119,7 @@ def test_the_table_columns_run_from_the_key_to_created_at() -> None:
 def test_a_declaration_is_kept_as_given_and_not_checked() -> None:
     from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
 
-    # The name check stays with the driver's constructor.
+    # The name check stays with the schema store.
     table: Any = "not checked here"
     columns = [Column("a", "TEXT")]
     index = AddedIndex(name="x_idx", columns=columns)
@@ -189,7 +143,7 @@ def test_a_declaration_is_kept_as_given_and_not_checked() -> None:
 
 
 @pytest.mark.parametrize(("kind", "field"), SHAPES, ids=SHAPE_IDS)
-def test_a_driver_is_described_by_its_own_builders(
+def test_a_component_is_described_by_its_own_builders(
     kind: str,
     field: Optional[str],
 ) -> None:
@@ -347,7 +301,7 @@ def test_the_steps_of_a_declaration_flatten_into_what_they_add() -> None:
     key = PrimaryKeyColumn(name="id", type_="SERIAL")
 
     declaration = TableDeclaration(
-        table=_Driver(DSN, "notes", columns=[], primary_key=key).table,
+        table=notes().table,
         primary_key=key,
         columns=[],
         created_at=CreatedAtColumn(),
@@ -362,68 +316,12 @@ def test_the_steps_of_a_declaration_flatten_into_what_they_add() -> None:
     assert declaration.added_indexes == (first_index, second_index)
 
 
-def test_a_driver_built_with_added_columns_describes_them_as_one_step() -> None:
-    from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
-
-    key = PrimaryKeyColumn(name="id", type_="SERIAL")
-    added = Column("extra", "TEXT", nullable=True)
-    index = AddedIndex(name="notes_extra_idx", columns=[added])
-    driver = _Driver(
-        DSN,
-        "notes",
-        columns=[Column("body", "TEXT")],
-        primary_key=key,
-        added_columns=[added],
-        added_indexes=[index],
-    )
-
-    declaration = TableDeclaration.of_driver(driver)
-
-    # The old arguments are stored as the one list of steps, and read back.
-    assert driver.steps == (DeclaredStep([added], [index]),)
-    assert declaration.steps == (DeclaredStep([added], [index]),)
-    assert driver.added_columns == (added,)
-    assert driver.added_indexes == (index,)
-    assert declaration.added_columns == (added,)
-    assert declaration.added_indexes == (index,)
-
-
-def test_a_driver_that_sets_its_steps_keeps_them_as_they_are() -> None:
-    from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
-
-    key = PrimaryKeyColumn(name="id", type_="SERIAL")
-    added = Column("extra", "TEXT", nullable=True)
-    steps = [DeclaredStep(added_columns=[added], nullable_columns=("body",))]
-    driver = _Driver(
-        DSN,
-        "notes",
-        columns=[Column("body", "TEXT")],
-        primary_key=key,
-        added_columns=[added],
-    )
-    driver.steps = steps
-
-    assert TableDeclaration.of_driver(driver).steps is steps
-
-
-def test_a_driver_with_nothing_added_declares_no_step() -> None:
-    key = PrimaryKeyColumn(name="id", type_="SERIAL")
-    driver = _Driver(DSN, "notes", columns=[Column("body", "TEXT")], primary_key=key)
-
-    assert TableDeclaration.of_driver(driver).steps == ()
-    described = declared_schema("result_backend", TableDeclaration.of_driver(driver))
-    assert [step.number for step in described.steps] == [1]
-
-
 def test_the_step_numbers_follow_the_order_of_the_list() -> None:
     from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
 
-    key = PrimaryKeyColumn(name="id", type_="SERIAL")
     first = Column("a", "TEXT", nullable=True)
     second = Column("b", "TEXT", nullable=True)
-    driver = _Driver(DSN, "notes", columns=[Column("body", "TEXT")], primary_key=key)
-    declaration = dataclasses.replace(
-        TableDeclaration.of_driver(driver),
+    declaration = notes(
         steps=[
             DeclaredStep(added_columns=[first]),
             DeclaredStep(added_columns=[second], nullable_columns=("a", "body")),
@@ -452,12 +350,7 @@ def test_the_step_numbers_follow_the_order_of_the_list() -> None:
 def test_a_step_cannot_relax_a_column_the_table_does_not_have() -> None:
     from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
 
-    key = PrimaryKeyColumn(name="id", type_="SERIAL")
-    driver = _Driver(DSN, "notes", columns=[Column("body", "TEXT")], primary_key=key)
-    declaration = dataclasses.replace(
-        TableDeclaration.of_driver(driver),
-        steps=[DeclaredStep(nullable_columns=("nowhere",))],
-    )
+    declaration = notes(steps=[DeclaredStep(nullable_columns=("nowhere",))])
 
     with pytest.raises(ValueError, match="no such column"):
         declared_schema("result_backend", declaration)
@@ -493,31 +386,14 @@ def test_the_statements_of_a_step_are_the_script_run_migrations_executes() -> No
     assert declared_step_script("jobs", DeclaredStep()) == ""
 
 
-def test_legacy_steps_make_one_step_of_what_an_old_driver_adds() -> None:
-    from taskiq_postgresql.abc.driver import _legacy_steps  # noqa: PLC0415
-    from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
-
-    added = Column("extra", "TEXT", nullable=True)
-    index = AddedIndex(name="notes_extra_idx", columns=[added])
-
-    assert _legacy_steps([added], [index]) == (DeclaredStep([added], [index]),)
-    assert _legacy_steps([added], []) == (DeclaredStep([added], []),)
-    assert _legacy_steps([], [index]) == (DeclaredStep([], [index]),)
-    # Nothing added is no step, not an empty one.
-    assert _legacy_steps([], []) == ()
-    assert _legacy_steps((), ()) == ()
-
-
 def test_added_columns_and_indexes_are_read_from_the_steps() -> None:
     from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
 
     first = Column("a", "TEXT", nullable=True)
     second = Column("b", "TEXT", nullable=True)
     index = AddedIndex(name="notes_b_idx", columns=[second])
-    key = PrimaryKeyColumn(name="id", type_="SERIAL")
-    driver = _Driver(DSN, "notes", columns=[Column("body", "TEXT")], primary_key=key)
 
-    driver.steps = [DeclaredStep([first]), DeclaredStep([second], [index])]
+    declaration = notes(steps=[DeclaredStep([first]), DeclaredStep([second], [index])])
 
-    assert driver.added_columns == (first, second)
-    assert driver.added_indexes == (index,)
+    assert declaration.added_columns == (first, second)
+    assert declaration.added_indexes == (index,)

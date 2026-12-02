@@ -32,9 +32,9 @@ BUNDLED: Final[Mapping[str, Mapping[str, str]]] = {
         "django": "taskiq_postgresql.contrib.django_format:django_format",
     },
     DRIVERS_GROUP: {
-        "asyncpg": "taskiq_postgresql.drivers._asyncpg_port:AsyncpgPortDriver",
-        "psqlpy": "taskiq_postgresql.drivers._psqlpy_port:PsqlpyPortDriver",
-        "psycopg": "taskiq_postgresql.drivers._psycopg_port:PsycopgPortDriver",
+        "asyncpg": "taskiq_postgresql.drivers._asyncpg_port:AsyncpgDriver",
+        "psqlpy": "taskiq_postgresql.drivers._psqlpy_port:PsqlpyDriver",
+        "psycopg": "taskiq_postgresql.drivers._psycopg_port:PsycopgDriver",
     },
 }
 """

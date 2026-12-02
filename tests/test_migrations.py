@@ -20,7 +20,6 @@ from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.migrations import table_schema
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from taskiq_postgresql.utils import get_db_driver
 from tests.helpers import (
     BROKER_TABLE_0_4_SQL,
     UNUSED_DSN,
@@ -648,72 +647,6 @@ async def test_startup_after_the_upgrade_takes_the_fast_path(
     finally:
         await blocker.close()
         await close_component(second)
-        await admin.execute(f"DROP TABLE IF EXISTS {postgres_table}")
-
-
-@pytest.mark.anyio
-async def test_a_driver_no_component_owns_runs_no_ddl_once_its_table_exists(
-    driver: str,
-    postgresql_dsn: str,
-    postgres_table: str,
-    admin: Connection,
-) -> None:
-    """Without a kind it cannot compare, so it probes its relations as before."""
-    owner = build_component("result_backend", postgresql_dsn, postgres_table, driver)
-    try:
-        await owner.startup()
-    finally:
-        await close_component(owner)
-    owned = declaration_of(owner)
-
-    # A role without CREATE fails at once on the DDL, where a held migration
-    # lock would leave a cancelled startup's transaction open on the server.
-    async with dml_role(
-        admin,
-        postgresql_dsn,
-        postgres_table,
-        "result_backend",
-    ) as role_dsn:
-        alone = get_db_driver(driver)(
-            role_dsn,
-            postgres_table,
-            columns=owned.columns,
-            primary_key=owned.primary_key,
-            index_columns=owned.index_columns,
-            run_migrations=True,
-        )
-        assert alone.component_kind is None
-        try:
-            await asyncio.wait_for(alone.on_startup(), WAIT_SECONDS)
-        finally:
-            await alone.on_shutdown()
-
-
-@pytest.mark.anyio
-async def test_a_driver_with_a_key_no_param_type_covers_still_answers_exists(
-    driver: str,
-    postgresql_dsn: str,
-    postgres_table: str,
-    admin: Connection,
-) -> None:
-    """A SMALLINT key has no ParamType, so exists() must not declare one."""
-    alone = get_db_driver(driver)(
-        postgresql_dsn,
-        postgres_table,
-        columns=[Column("value", "TEXT", nullable=True)],
-        primary_key=Column("id", "SMALLINT", primary_key=True),
-        run_migrations=True,
-    )
-    try:
-        await alone.on_startup()
-        await admin.execute(
-            f"INSERT INTO {postgres_table} (id) VALUES (7)",  # noqa: S608
-        )
-
-        assert await alone.exists(7) is True
-        assert await alone.exists(8) is False
-    finally:
-        await alone.on_shutdown()
         await admin.execute(f"DROP TABLE IF EXISTS {postgres_table}")
 
 
