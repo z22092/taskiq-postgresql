@@ -301,3 +301,88 @@ async def test_when_the_listener_fails_to_stop__then_the_handle_goes_back() -> N
 
     assert port.handle.holders == 0
     assert hold.listener is None
+
+
+def _channel() -> Any:
+    return as_identifier("channel", what="channel name")
+
+
+@pytest.mark.anyio
+async def test_when_the_stop_is_cancelled__then_the_release_still_finishes() -> None:
+    delay = 0.2
+    hold, port = _slow_listen_hold(delay)
+    await hold.start(_channel(), None)
+    listener = hold.listener
+    assert listener is not None
+    real_stop = listener.stop
+
+    async def slow_stop(*, timeout: Any) -> None:
+        await asyncio.sleep(delay)
+        await real_stop(timeout=timeout)
+
+    listener.stop = slow_stop  # type: ignore[method-assign]
+    before = asyncio.all_tasks()
+
+    stopping = asyncio.ensure_future(hold.stop(1.0))
+    # Both children are in flight: neither has finished its sleep.
+    await asyncio.sleep(delay / 4)
+    assert port.handle.holders == 1
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    # The pool closes though the caller gave up: an abandoned release would
+    # leave it open until the process ends.
+    assert port.handle.holders == 0
+    assert "pool.closed" in port.events
+    assert hold.listener is None
+    assert asyncio.all_tasks() - before == set()
+
+
+@pytest.mark.anyio
+async def test_when_the_stop_is_cancelled_twice__then_the_release_still_finishes() -> (
+    None
+):
+    delay = 0.2
+    hold, port = _slow_listen_hold(delay)
+    await hold.start(_channel(), None)
+    before = asyncio.all_tasks()
+
+    stopping = asyncio.ensure_future(hold.stop(1.0))
+    await asyncio.sleep(delay / 4)
+    stopping.cancel()
+    await asyncio.sleep(delay / 8)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert port.handle.holders == 0
+    assert "pool.closed" in port.events
+    assert asyncio.all_tasks() - before == set()
+
+
+@pytest.mark.anyio
+async def test_when_the_listener_and_the_release_both_fail__then_both_errors_are_kept() -> (  # noqa: E501
+    None
+):
+    hold, port = _slow_listen_hold(0.0)
+    await hold.start(_channel(), None)
+    listener = hold.listener
+    assert listener is not None
+    release_error = OSError("could not release")
+
+    async def failing_stop(*, timeout: Any) -> None:
+        raise RuntimeError("could not close")
+
+    async def failing_release(*, timeout: Any) -> None:
+        raise release_error
+
+    listener.stop = failing_stop  # type: ignore[method-assign]
+    port.handle.release = failing_release  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="could not close") as raised:
+        await hold.stop(None)
+
+    # The listener's error is the one raised; the release's error rides on it.
+    assert raised.value.__cause__ is release_error
+    assert hold.listener is None

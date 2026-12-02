@@ -251,3 +251,22 @@ async def test_a_third_party_driver_named_by_an_entry_point_serves_a_component(
     assert binds[0] == "task-1"
     assert held == 1
     assert port.handle.holders == 0
+
+
+@pytest.mark.parametrize("name", ["asyncpg", "psqlpy", "psycopg"])
+def test_a_bundled_driver_whose_package_is_missing_hides_the_import_error(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = f"taskiq_postgresql.drivers._{name}_port"
+    monkeypatch.delitem(sys.modules, adapter, raising=False)
+    block(monkeypatch, name)
+    block(monkeypatch, "psycopg_pool")
+
+    with pytest.raises(ImportError) as missing:
+        driver_registry(never_looked_up).load(name)
+
+    # The message is the whole report: the traceback of the failed import adds
+    # nothing a user can act on.
+    assert missing.value.__cause__ is None
+    assert missing.value.__suppress_context__ is True
