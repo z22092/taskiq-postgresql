@@ -519,3 +519,42 @@ async def test_when_the_listener_stop_cancels_itself__then_the_release_finishes_
     assert port.handle.holders == 0
     assert "pool.closed" in port.events
     assert asyncio.all_tasks() - before == set()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("make", [RuntimeError, _error_with_cause])
+async def test_when_the_release_cancels_itself_and_the_listener_fails__then_the_cancellation_wins(  # noqa: E501
+    make: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hold, port = _slow_listen_hold(0.0)
+    await hold.start(_channel(), None)
+    listener = hold.listener
+    assert listener is not None
+    failure = make("could not close") if make is RuntimeError else make()
+    finished: list[str] = []
+
+    async def failing_stop(*, timeout: Any) -> None:
+        raise failure
+
+    async def cancelling_release(*, timeout: Any) -> None:
+        await asyncio.sleep(0.05)
+        finished.append("release")
+        raise asyncio.CancelledError
+
+    listener.stop = failing_stop  # type: ignore[method-assign]
+    port.handle.release = cancelling_release  # type: ignore[method-assign]
+    before = asyncio.all_tasks()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="taskiq_postgresql.core.port.hold"),
+        pytest.raises(asyncio.CancelledError) as raised,
+    ):
+        await hold.stop(None)
+
+    # Both children finished first, and the listener's error is not the one
+    # raised, nor does it carry the cancellation as its cause.
+    assert finished == ["release"]
+    assert failure.__cause__ is not raised.value
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+    assert asyncio.all_tasks() - before == set()
