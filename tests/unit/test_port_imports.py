@@ -14,6 +14,7 @@ PORT_MODULES = (
     "taskiq_postgresql.core.port.facade",
     "taskiq_postgresql.core.port.handle",
     "taskiq_postgresql.core.port.codec",
+    "taskiq_postgresql.core.registry",
 )
 TIMEOUT = 60
 

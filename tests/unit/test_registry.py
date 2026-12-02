@@ -1,0 +1,179 @@
+"""The plugin registry: names resolve to bundled code first, then to one entry point."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from importlib.metadata import EntryPoint, distribution
+from typing import Any, Callable, Optional
+
+import pytest
+
+from taskiq_postgresql.core.registry import (
+    BUNDLED,
+    DRIVERS_GROUP,
+    FORMATS_GROUP,
+    driver_registry,
+)
+from taskiq_postgresql.exceptions import AmbiguousDriverError, UnknownDriverError
+
+PLANTED_MODULE = "tests.unit.planted_plugin"
+
+
+@dataclass
+class FakeDistribution:
+    name: str
+
+
+@dataclass
+class FakeEntryPoint:
+    """The entry-point attributes the registry reads, with a custom loader."""
+
+    name: str
+    loader: Callable[[], Any]
+    extras: list[str] = field(default_factory=list)
+    dist: Optional[FakeDistribution] = None
+
+    def load(self) -> Any:
+        """Load the plugin, as ``EntryPoint.load`` does."""
+        return self.loader()
+
+
+def never_loaded() -> Any:
+    raise AssertionError("this entry point must not be loaded")
+
+
+def never_looked_up() -> Any:
+    raise AssertionError("a bundled name must not reach the entry points")
+
+
+def acme_factory() -> str:
+    """Stand for the factory a third-party driver package registers."""
+    return "acme"
+
+
+def test_a_bundled_name_never_reaches_the_entry_points() -> None:
+    registry = driver_registry(never_looked_up)
+
+    loaded = registry.load("asyncpg")
+
+    assert loaded.__name__ == "AsyncpgPortDriver"
+    assert loaded.__module__ == "taskiq_postgresql.drivers._asyncpg_port"
+
+
+def test_a_bundled_name_wins_over_an_entry_point_that_claims_this_package() -> None:
+    claimed = FakeEntryPoint(
+        "asyncpg",
+        never_loaded,
+        dist=FakeDistribution("taskiq-postgresql"),
+    )
+    other = FakeEntryPoint("psycopg", never_loaded, dist=FakeDistribution("acme"))
+    registry = driver_registry(lambda: [other, claimed])
+
+    assert registry.load("asyncpg").__name__ == "AsyncpgPortDriver"
+    assert registry.load("psycopg").__name__ == "PsycopgPortDriver"
+
+
+def test_a_name_loads_only_its_entry_point_and_a_planted_failing_one_is_never_imported() -> (
+    None
+):
+    sys.modules.pop(PLANTED_MODULE, None)
+    entries = [
+        EntryPoint(name="planted", value=f"{PLANTED_MODULE}:nothing", group=DRIVERS_GROUP),
+        EntryPoint(name="acme", value=f"{__name__}:acme_factory", group=DRIVERS_GROUP),
+    ]
+    registry = driver_registry(lambda: entries)
+
+    factory = registry.load("acme")
+
+    assert factory is acme_factory
+    assert PLANTED_MODULE not in sys.modules
+    # Asked for by its exact name, its own error rises as it is.
+    with pytest.raises(RuntimeError, match="the planted plugin was imported"):
+        registry.load("planted")
+
+
+def test_a_name_two_packages_register_is_refused_and_names_them() -> None:
+    registry = driver_registry(
+        lambda: [
+            FakeEntryPoint("acme", never_loaded, dist=FakeDistribution("bolt-drivers")),
+            FakeEntryPoint("acme", never_loaded, dist=FakeDistribution("acme-drivers")),
+        ],
+    )
+
+    with pytest.raises(AmbiguousDriverError) as ambiguous:
+        registry.load("acme")
+
+    # Sorted, so the message does not depend on the order of sys.path.
+    assert str(ambiguous.value) == (
+        "driver 'acme' is registered by several installed packages: "
+        "acme-drivers, bolt-drivers; uninstall all but one of them"
+    )
+    assert isinstance(ambiguous.value, LookupError)
+    assert registry.names().count("acme") == 1
+
+
+@pytest.mark.parametrize("group", [FORMATS_GROUP, DRIVERS_GROUP])
+def test_the_bundled_table_is_the_package_s_own_entry_points(group: str) -> None:
+    declared = {
+        entry_point.name: entry_point.value
+        for entry_point in distribution("taskiq-postgresql").entry_points
+        if entry_point.group == group
+    }
+
+    assert dict(BUNDLED[group]) == declared
+    assert declared
+
+
+def test_an_unknown_driver_lists_the_available_ones() -> None:
+    registry = driver_registry(
+        lambda: [FakeEntryPoint("acme", never_loaded, dist=FakeDistribution("a"))],
+    )
+
+    with pytest.raises(UnknownDriverError) as unknown:
+        registry.load("nope")
+
+    assert str(unknown.value) == (
+        "unknown driver 'nope'; available drivers: acme, asyncpg, psqlpy, psycopg"
+    )
+    assert isinstance(unknown.value, LookupError)
+    assert isinstance(unknown.value, ValueError)
+
+
+def test_an_unknown_driver_name_is_quoted_with_repr_and_cut() -> None:
+    registry = driver_registry(lambda: [])
+
+    with pytest.raises(UnknownDriverError) as unknown:
+        registry.load("line\nbreak" + "x" * 500)
+
+    message = str(unknown.value)
+    assert "\n" not in message
+    assert message.startswith("unknown driver 'line\\nbreak")
+    assert len(message) < 250
+    assert "x" * 200 not in message
+
+
+def test_a_driver_whose_import_fails_names_the_extra_to_install() -> None:
+    entries = [
+        EntryPoint(
+            name="acme",
+            value="taskiq_postgresql_acme_is_not_installed:Driver [acme]",
+            group=DRIVERS_GROUP,
+        ),
+    ]
+    registry = driver_registry(lambda: entries)
+
+    with pytest.raises(ImportError) as missing:
+        registry.load("acme")
+
+    assert "Driver 'acme' is not installed" in str(missing.value)
+    assert "pip install 'taskiq-postgresql[acme]'" in str(missing.value)
+    assert isinstance(missing.value.__cause__, ModuleNotFoundError)
+
+
+def test_listing_the_drivers_loads_none() -> None:
+    registry = driver_registry(
+        lambda: [FakeEntryPoint("lazy", never_loaded, dist=FakeDistribution("a"))],
+    )
+
+    assert registry.names() == ["asyncpg", "lazy", "psqlpy", "psycopg"]
