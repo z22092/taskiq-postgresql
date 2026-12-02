@@ -26,6 +26,8 @@ from tests.helpers import (
     close_component,
     closed_local_port,
     fetch_on_server,
+    listen_is_open,
+    pool_is_open,
     with_netloc,
 )
 
@@ -132,7 +134,7 @@ async def test_a_failed_startup_leaves_no_pool(
     with pytest.raises(SchemaNotReadyError):
         await component.startup()
 
-    assert component.driver.pool is None
+    assert not pool_is_open(component)
     # A set difference, not a name filter: any task the startup left behind.
     assert asyncio.all_tasks() - before == set()
 
@@ -153,7 +155,7 @@ async def test_shutdown_after_a_failed_startup_does_not_raise(
         await component.startup()
     await component.shutdown()
 
-    assert component.driver.pool is None
+    assert not pool_is_open(component)
 
 
 async def test_a_pool_that_opens_runs_tasks_the_check_can_see(
@@ -175,8 +177,7 @@ async def test_a_pool_that_opens_runs_tasks_the_check_can_see(
 
     await backend.startup()
     opened = asyncio.all_tasks() - before
-    async with backend.driver, backend.driver.connection() as connection:
-        await connection.execute(f"DROP TABLE {postgres_table}")
+    await fetch_on_server(postgresql_dsn, f"DROP TABLE {postgres_table}")
     await backend.shutdown()
 
     assert opened
@@ -199,7 +200,7 @@ async def test_a_failed_listen_start_leaves_no_pool_and_no_listen_connection(
         # The real start first, so a LISTEN connection is open when it fails.
         await opened_listen()
         # Control for the check below: the LISTEN connection is really open here.
-        assert broker.listen_driver.connection is not None
+        assert listen_is_open(broker)
         raise error
 
     monkeypatch.setattr(broker.listen_driver, "on_startup", listen_then_fail)
@@ -207,8 +208,8 @@ async def test_a_failed_listen_start_leaves_no_pool_and_no_listen_connection(
         with pytest.raises(RuntimeError) as raised:
             await broker.startup()
         assert raised.value is error
-        assert broker.driver.pool is None
-        assert getattr(broker.listen_driver, "connection", None) is None
+        assert not pool_is_open(broker)
+        assert not listen_is_open(broker)
     finally:
         # run_migrations=True created the table.
         await fetch_on_server(postgresql_dsn, f"DROP TABLE {postgres_table}")

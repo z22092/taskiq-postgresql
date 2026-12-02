@@ -11,7 +11,7 @@ from taskiq import AckableMessage, BrokerMessage
 from taskiq_postgresql import PostgresqlBroker
 from taskiq_postgresql.core.sql.identifier import excerpt
 from taskiq_postgresql.utils import get_db_listen_driver
-from tests.helpers import NOTIFY_DELIVERS_WITHIN
+from tests.helpers import NOTIFY_DELIVERS_WITHIN, run_sql
 
 pytestmark = pytest.mark.anyio
 
@@ -51,7 +51,8 @@ async def test_when_a_payload_is_not_an_integer__then_the_listen_driver_yields_i
         await asyncio.sleep(0.2)  # let the listener subscribe before notifying
         for payload in sent:
             # psqlpy cannot map the void result of pg_notify, hence the cast.
-            await broker.driver.execute(
+            await run_sql(
+                broker,
                 "SELECT pg_notify($1, $2)::text",
                 channel,
                 payload,
@@ -96,7 +97,8 @@ async def test_when_payload_is_long_and_not_an_integer__then_log_line_is_bounded
         # The sweep that starts listen() finds nothing; then it reads LISTEN.
         await asyncio.sleep(0.2)
         # psqlpy cannot map the void result of pg_notify, hence the cast.
-        await broker.driver.execute(
+        await run_sql(
+            broker,
             "SELECT pg_notify($1, $2)::text",
             broker.channel_name,
             "x" * LONG_PAYLOAD_LENGTH,
@@ -144,7 +146,8 @@ async def test_when_payload_is_an_integer_out_of_the_id_range__then_it_is_skippe
         await asyncio.sleep(0.2)
         for payload in OUT_OF_RANGE_IDS:
             # psqlpy cannot map the void result of pg_notify, hence the cast.
-            await broker.driver.execute(
+            await run_sql(
+                broker,
                 "SELECT pg_notify($1, $2)::text",
                 broker.channel_name,
                 payload,

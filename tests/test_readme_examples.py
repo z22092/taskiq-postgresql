@@ -70,9 +70,15 @@ from tests.helpers import (
     address_of,
     assert_exited_cleanly,
     create_database,
+    declaration_of,
+    driver_class_name,
     drop_database,
     in_database,
+    listen_options,
     new_database,
+    open_and_close_listen,
+    open_and_close_pool,
+    pool_options,
     run_script,
 )
 from tests.test_contrib_alembic import (
@@ -326,11 +332,8 @@ def test_when_the_driver_options_block_runs__then_the_options_connect(
 
     async def connect() -> None:
         backend, broker = namespace["result_backend"], namespace["broker"]
-        async with backend.driver:
-            assert backend.driver.pool is not None
-        await backend.driver.on_shutdown()
-        await broker.listen_driver.on_startup()
-        await broker.listen_driver.on_shutdown()
+        await open_and_close_pool(backend)
+        await open_and_close_listen(broker)
 
     asyncio.run(connect())
 
@@ -358,18 +361,18 @@ def test_when_a_tls_block_runs__then_all_three_components_hold_its_options(
     monkeypatch.setenv("POSTGRESQL_URL", scratch_dsn)
     namespace = _run_block(block, ca_file)
     broker = namespace["broker"]
-    drivers = [
-        broker.driver,
-        broker.listen_driver,
-        namespace["result_backend"].driver,
-        namespace["scheduler_source"].driver,
+    held = [
+        pool_options(broker),
+        listen_options(broker),
+        pool_options(namespace["result_backend"]),
+        pool_options(namespace["scheduler_source"]),
     ]
-    expected = TLS_OPTIONS[type(broker.driver).__name__]
-    for driver in drivers:
-        assert set(driver.connection_kwargs) == expected
+    expected = TLS_OPTIONS[driver_class_name(broker)]
+    for options in held:
+        assert set(options) == expected
     if "ssl" in expected:
-        assert isinstance(broker.driver.connection_kwargs["ssl"], ssl.SSLContext)
-        assert broker.driver.connection_kwargs["ssl"].check_hostname
+        assert isinstance(pool_options(broker)["ssl"], ssl.SSLContext)
+        assert pool_options(broker)["ssl"].check_hostname
 
 
 @pytest.mark.parametrize(
@@ -520,6 +523,8 @@ def test_when_the_schema_blocks_are_read__then_they_match_the_generated_sql() ->
     ``tests/test_migration_script.py`` checks that both build the same tables.
     """
     from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CreateIndexQuery,
+        CreateTableQuery,
         declared_step_script,
     )
 
@@ -529,18 +534,19 @@ def test_when_the_schema_blocks_are_read__then_they_match_the_generated_sql() ->
         PostgresqlResultBackend(dsn="unused"),
         PostgresqlSchedulerSource(dsn="unused"),
     ):
-        driver = component.driver
+        declaration = declaration_of(component)
+        table = declaration.table
         statements = [
-            f"{driver.create_table_query.make_query()};",
-            driver.create_index_query.make_query(driver.index_columns),
+            f"{CreateTableQuery(table, declaration.table_columns).make_query()};",
+            CreateIndexQuery(table).make_query(declaration.index_columns),
         ]
         # Each step after the CREATEs, as startup runs it: the broker's columns
         # and index, the results table's progress column and relaxed NOT NULL,
         # then its updated_at column and the index on it.
         statements.extend(
-            declared_step_script(driver.table, step) for step in driver.steps
+            declared_step_script(table, step) for step in declaration.steps
         )
-        expected[driver.table_name] = _normalized_sql(" ".join(statements))
+        expected[table.configured] = _normalized_sql(" ".join(statements))
     assert "ALTER TABLE taskiq_messages" in expected["taskiq_messages"]
     assert "ADD COLUMN IF NOT EXISTS progress BYTEA" in expected["taskiq_results"]
     assert "ALTER COLUMN result DROP NOT NULL" in expected["taskiq_results"]
@@ -883,8 +889,7 @@ async def _use_the_components(dsn: str, driver: str) -> None:
             )
         finally:
             await broker.shutdown()
-            # The result backend's shutdown() leaves its pool open.
-            await backend.driver.on_shutdown()
+            await backend.shutdown()
             await source.shutdown()
 
 

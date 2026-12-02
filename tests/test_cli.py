@@ -33,7 +33,10 @@ from tests.helpers import (
     UNUSED_DSN,
     closed_local_port,
     importable_modules,
+    listen_is_open,
     new_database,
+    pool_is_open,
+    run_migrations_flag,
     with_netloc,
 )
 
@@ -773,14 +776,18 @@ def test_migrate_in_process_creates_the_tables_and_closes_its_pools(
     app = sys.modules[app_module]
     components = [app.broker, app.result_backend, app.source]
     # It applied the migrations, then put the flag and the pools back.
-    assert [component.driver.run_migrations for component in components] == [
+    assert [run_migrations_flag(component) for component in components] == [
         False,
         False,
         False,
     ]
-    assert [component.driver.pool for component in components] == [None, None, None]
+    assert [pool_is_open(component) for component in components] == [
+        False,
+        False,
+        False,
+    ]
     # No LISTEN connection was opened: the listen driver starts with None.
-    assert getattr(app.broker.listen_driver, "connection", None) is None
+    assert not listen_is_open(app.broker)
 
 
 def test_migrate_fails_with_1_when_the_database_is_unreachable(

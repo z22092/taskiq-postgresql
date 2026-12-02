@@ -10,7 +10,13 @@ from taskiq.utils import maybe_awaitable
 
 from taskiq_postgresql import PostgresqlBroker
 from taskiq_postgresql.exceptions import DatabaseConnectionError
-from tests.helpers import NOTIFY_DELIVERS_WITHIN
+from tests.helpers import (
+    NOTIFY_DELIVERS_WITHIN,
+    insert_message,
+    pool_is_open,
+    recovery_settings,
+    run_sql,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -76,9 +82,10 @@ def test_when_no_recovery_setting_is_given__then_the_drivers_get_30_seconds() ->
     broker = PostgresqlBroker(dsn="postgresql://localhost/db")
     half_minute = 30.0
 
-    assert broker.driver.query_timeout == half_minute
-    assert broker.listen_driver.health_check_interval == half_minute
-    assert broker.listen_driver.query_timeout == half_minute
+    settings = recovery_settings(broker)
+    assert settings["query_timeout"] == half_minute
+    assert settings["listen_health_check_interval"] == half_minute
+    assert settings["listen_query_timeout"] == half_minute
 
 
 async def test_failure_connection_database(
@@ -151,14 +158,16 @@ async def test_when_startup__then_table_should_be_created(
     await broker.shutdown()
 
     if not table_already_exists:
-        await broker.driver.execute(
+        await run_sql(
+            broker,
             f"DROP TABLE IF EXISTS {broker.table_name}",
         )
 
     await broker.startup()
 
     # Verify that the table exists
-    table_exists = await broker.driver.execute(
+    table_exists = await run_sql(
+        broker,
         f"SELECT * FROM {broker.table_name}",  # noqa: S608
     )
     assert table_exists == []  # Table should be empty
@@ -178,18 +187,16 @@ async def test_listen(
     task_id = uuid.uuid4().hex
     task_name = "test_task"
     labels = {"label1": "label_val"}
-    message_id = await broker.driver.insert(
-        columns=[
-            broker.columns.task_id,
-            broker.columns.task_name,
-            broker.columns.message,
-            broker.columns.labels,
-        ],
-        values=[task_id, task_name, message_content, json.dumps(labels)],
-        returning=[broker.columns.primary_key],
+    message_id = await insert_message(
+        broker,
+        task_id=task_id,
+        task_name=task_name,
+        payload=message_content,
+        labels=json.dumps(labels),
     )
     # Send a NOTIFY with the message ID
-    await broker.driver.execute(
+    await run_sql(
+        broker,
         f"NOTIFY {broker.channel_name}, '{message_id}'",
     )
 
@@ -207,23 +214,16 @@ async def test_wrong_format(
     """Test that messages with incorrect formats are still received."""
     # Insert a message with missing task_id and task_name
 
-    message_id = await broker.driver.insert(
-        columns=[
-            broker.columns.task_id,
-            broker.columns.task_name,
-            broker.columns.message,
-            broker.columns.labels,
-        ],
-        values=[
-            uuid.uuid4().hex,  # Missing task_id
-            "",  # Missing task_name
-            b"wrong",  # Message content
-            json.dumps({}),  # Empty labels
-        ],
-        returning=[broker.columns.primary_key],
+    message_id = await insert_message(
+        broker,
+        task_id=uuid.uuid4().hex,  # Missing task_id
+        task_name="",  # Missing task_name
+        payload=b"wrong",  # Message content
+        labels=json.dumps({}),  # Empty labels
     )
     # Send a NOTIFY with the message ID
-    await broker.driver.execute(
+    await run_sql(
+        broker,
         f"NOTIFY {broker.channel_name}, '{message_id}'",
     )
 
@@ -275,17 +275,12 @@ async def insert_due_later(
     broker: PostgresqlBroker, payload: bytes, delay: float
 ) -> None:
     """Insert a row of the broker's channel without any NOTIFY."""
-    await broker.driver.insert(
-        [
-            broker.columns.task_id,
-            broker.columns.task_name,
-            broker.columns.message,
-            broker.columns.labels,
-            broker.columns.channel,
-            broker.columns.not_before,
-        ],
-        [uuid.uuid4().hex, "sweep_test", payload, "{}", broker.channel_name, delay],
-        [broker.columns.primary_key],
+    await insert_message(
+        broker,
+        task_name="sweep_test",
+        payload=payload,
+        channel=broker.channel_name,
+        delay=delay,
     )
 
 
@@ -341,7 +336,7 @@ async def test_when_a_notify_is_not_a_message_id__then_listen_warns_and_keeps_li
         worker_task = asyncio.create_task(get_first_task(worker))
         # The sweep that starts listen() finds nothing; then it reads LISTEN.
         await asyncio.sleep(0.2)
-        await broker.driver.execute(f"NOTIFY {broker.channel_name}, 'abc'")
+        await run_sql(broker, f"NOTIFY {broker.channel_name}, 'abc'")
         await broker.kick(message)
 
         received = await asyncio.wait_for(worker_task, timeout=NOTIFY_DELIVERS_WITHIN)
@@ -398,7 +393,8 @@ async def test_when_the_server_ends_the_listen_connection__then_listen_backs_off
         await asyncio.sleep(0.3)
         logged_before = len(caplog.records)
         terminated_at = loop.time()
-        terminated = await broker.driver.execute(
+        terminated = await run_sql(
+            broker,
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
             "WHERE pid <> pg_backend_pid() AND query LIKE $1",
             f"%LISTEN%{channel}%",
@@ -473,7 +469,8 @@ async def test_when_listen_is_closed__then_it_leaves_no_task_behind(
     broker: PostgresqlBroker,
 ) -> None:
     """aclose() also ends the read of the LISTEN connection that was pending."""
-    await broker.driver.execute("SELECT 1")
+    # A claim with nothing due: it uses the pool once before the tasks are counted.
+    assert await broker._claim_due() is None
     before = asyncio.all_tasks()
 
     listening = broker.listen()
@@ -500,13 +497,13 @@ async def test_when_broker_shuts_down__then_listen_ends_without_reconnecting(
             worker_task,
             timeout=broker.poll_interval + 2,
         )
-        pool_after_listen = broker.driver.pool
+        pool_open_after_listen = pool_is_open(broker)
     finally:
         # The fixture's teardown needs a started broker.
         await broker.startup()
 
     assert ended_with == b""
-    assert pool_after_listen is None
+    assert not pool_open_after_listen
 
 
 async def test_when_a_claim_fails__then_listen_logs_it_and_retries_at_the_next_sweep(
@@ -617,7 +614,7 @@ async def test_when_the_insert_fails__then_kick_raises_and_sends_nothing_more(
         return await real_execute(query, *values)
 
     # A real error from the server: the table of a 0.4.x release.
-    await broker.driver.execute(f"ALTER TABLE {broker.table_name} DROP COLUMN channel")
+    await run_sql(broker, f"ALTER TABLE {broker.table_name} DROP COLUMN channel")
     monkeypatch.setattr(broker.driver, "insert", counting_insert)
     monkeypatch.setattr(broker.driver, "execute", recording_execute)
 
@@ -632,7 +629,8 @@ async def test_when_the_task_reading_listen_is_cancelled__then_no_task_is_left(
     broker: PostgresqlBroker,
 ) -> None:
     """Cancelling the consumer of listen() also ends every task listen() started."""
-    await broker.driver.execute("SELECT 1")
+    # A claim with nothing due: it uses the pool once before the tasks are counted.
+    assert await broker._claim_due() is None
     before = asyncio.all_tasks()
 
     consumer = asyncio.create_task(get_first_task(broker))

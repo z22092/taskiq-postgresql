@@ -7,7 +7,7 @@ from taskiq import TaskiqResult
 
 from taskiq_postgresql.exceptions import DatabaseConnectionError, ResultIsMissingError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
-from tests.helpers import fetch_on_server
+from tests.helpers import fetch_on_server, pool_is_open
 
 _ReturnType = TypeVar("_ReturnType")
 
@@ -174,14 +174,14 @@ async def test_when_the_backend_shuts_down__then_its_pool_is_closed(
     result_backend: PostgresqlResultBackend[_ReturnType],
 ) -> None:
     """startup() opened the pool to read the catalog; shutdown() closes it."""
-    assert getattr(result_backend.driver, "pool", None) is not None
+    assert pool_is_open(result_backend)
 
     await result_backend.shutdown()
     # A second shutdown, such as the broker's after the application's own,
     # finds nothing to close.
     await result_backend.shutdown()
 
-    assert getattr(result_backend.driver, "pool", None) is None
+    assert not pool_is_open(result_backend)
 
 
 async def _seed_results_around_from_date(

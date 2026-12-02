@@ -2,12 +2,15 @@ import asyncio
 import importlib
 import os
 import random
+import re
 import signal
 import socket
 import string
 import subprocess
 import sys
+import uuid
 from collections.abc import (
+    AsyncIterator,
     Awaitable,
     Callable,
     Generator,
@@ -15,7 +18,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, Optional, TypeVar, Union
 from urllib.parse import SplitResult, parse_qsl, urlsplit
@@ -24,6 +27,8 @@ import asyncpg
 import pytest
 
 from taskiq_postgresql.broker import PostgresqlBroker
+from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.core.stores.schema import schema_store
 from taskiq_postgresql.migrations import (
     DEFAULT_LOCK_TIMEOUT,
     MigrationPlan,
@@ -345,16 +350,10 @@ async def close_component(component: Component) -> None:
     """
     Close what ``startup()`` opened, also after a failed ``startup()``.
 
-    The broker's own ``shutdown()`` cannot do it: it fails when LISTEN never
-    started.
+    ``shutdown()`` closes the pool and the ``LISTEN`` connection, and does
+    nothing for what a failed startup already closed or never opened.
     """
-    if component.driver.pool is not None:
-        await component.driver.on_shutdown()
-    if isinstance(component, PostgresqlBroker) and hasattr(
-        component.listen_driver,
-        "connection",
-    ):
-        await component.listen_driver.on_shutdown()
+    await component.shutdown()
 
 
 async def drop_and_shutdown(
@@ -365,10 +364,223 @@ async def drop_and_shutdown(
     ],
     table: str,
 ) -> None:
-    """Drop the component's table, then shut the component down."""
-    async with component.driver, component.driver.connection() as connection:
-        await connection.execute(f"DROP TABLE {table}")
+    """Drop the component's table on a connection of its own, then shut it down."""
+    await fetch_on_server(component.dsn, f"DROP TABLE {table}")
     await component.shutdown()
+
+
+async def fetch_sql(
+    dsn: str,
+    driver: str,
+    sql: str,
+    *args: Any,
+) -> list[dict[str, Any]]:
+    """
+    Run one statement on its own connection, through ``driver``'s own library.
+
+    The statement spells its parameters ``$1``, ``$2`` ...; a driver that
+    spells them another way is handed them that way. A statement with
+    parameters must not hold a ``%``: pass the pattern of a ``LIKE`` as a
+    parameter. The connection is closed when the statement is done.
+
+    Args:
+        dsn: The database to connect to.
+        driver: The name of the library to run it through, as the ``driver``
+            fixture gives it.
+        sql: The statement.
+        *args: The values of its parameters, in order.
+
+    Returns:
+        The rows, each as a dict of column name to value; no rows for a
+        statement that returns none.
+    """
+    if driver == "asyncpg":
+        connection = await asyncpg.connect(dsn)
+        try:
+            return [dict(row) for row in await connection.fetch(sql, *args)]
+        finally:
+            await connection.close()
+    if driver == "psycopg":
+        import psycopg  # noqa: PLC0415
+        from psycopg.rows import dict_row  # noqa: PLC0415
+
+        named = re.sub(r"\$(\d+)", r"%(p\1)s", sql)
+        values = {f"p{number}": value for number, value in enumerate(args, start=1)}
+        async with await psycopg.AsyncConnection.connect(
+            dsn,
+            autocommit=True,
+            row_factory=dict_row,
+        ) as connection:
+            cursor = await connection.execute(named, values or None)
+            return await cursor.fetchall() if cursor.description else []
+    import psqlpy  # noqa: PLC0415
+
+    pool = psqlpy.ConnectionPool(dsn)
+    try:
+        async with pool.acquire() as connection:
+            result = await connection.fetch(sql, list(args))
+            return list(result.result())
+    finally:
+        pool.close()
+
+
+async def run_sql(component: Component, sql: str, *args: Any) -> list[dict[str, Any]]:
+    """
+    Run one statement on the component's database, on a connection of its own.
+
+    It goes through the library the component's driver is built on, see
+    ``fetch_sql``, and never through the component.
+    """
+    return await fetch_sql(component.dsn, library_of(component), sql, *args)
+
+
+async def insert_message(
+    broker: PostgresqlBroker,
+    *,
+    task_name: str,
+    payload: bytes,
+    task_id: Optional[str] = None,
+    labels: str = "{}",
+    channel: Optional[str] = None,
+    delay: float = 0.0,
+) -> int:
+    """
+    Insert a row into the broker's table without any ``NOTIFY``.
+
+    Without a ``channel`` the row has none and is due at once, as a row of a
+    table that an older release made; with one, the row is due ``delay``
+    seconds from the server's now.
+
+    Args:
+        broker: The broker whose table gets the row.
+        task_name: The task name.
+        payload: The message bytes.
+        task_id: The task id, a UUID; a fresh one by default.
+        labels: The labels, as JSON text.
+        channel: The channel of the row, or ``None`` for a row without one.
+        delay: Seconds from now until the row is due, with a channel.
+
+    Returns:
+        The id of the new row.
+    """
+    columns = broker.columns
+    names = [
+        columns.task_id.name,
+        columns.task_name.name,
+        columns.message.name,
+        columns.labels.name,
+    ]
+    places = ["$1::text::uuid", "$2", "$3", "$4::text::jsonb"]
+    values: list[Any] = [task_id or uuid.uuid4().hex, task_name, payload, labels]
+    if channel is not None:
+        names += [columns.channel.name, columns.not_before.name]
+        places += ["$5", "NOW() + make_interval(secs => $6::double precision)"]
+        values += [channel, float(delay)]
+    (row,) = await run_sql(
+        broker,
+        f"INSERT INTO {broker.table_name} ({', '.join(names)}) "  # noqa: S608
+        f"VALUES ({', '.join(places)}) RETURNING {columns.primary_key.name}",
+        *values,
+    )
+    return row[columns.primary_key.name]
+
+
+@asynccontextmanager
+async def notified(dsn: str, channel: str) -> AsyncIterator["asyncio.Queue[str]"]:
+    """
+    Listen on ``channel`` on a connection of its own; yield its payloads.
+
+    Listening starts before the block, so a ``NOTIFY`` sent inside it is kept.
+    """
+    payloads: asyncio.Queue[str] = asyncio.Queue()
+    connection = await asyncpg.connect(dsn)
+
+    def keep(_connection: object, _pid: int, _channel: str, payload: str) -> None:
+        payloads.put_nowait(payload)
+
+    await connection.add_listener(channel, keep)
+    try:
+        yield payloads
+    finally:
+        await connection.remove_listener(channel, keep)
+        await connection.close()
+
+
+def declaration_of(component: Component) -> TableDeclaration:
+    """The table as ``component`` declares it, whichever driver it runs on."""
+    return schema_store(component).declaration
+
+
+# What the tests read of the drivers a component holds is read below and
+# nowhere else, so a change of what a component holds is a change of these
+# functions.
+
+
+def pool_is_open(component: Component) -> bool:
+    """Whether ``component`` holds an open pool of query connections."""
+    return getattr(component.driver, "pool", None) is not None
+
+
+def listen_is_open(broker: PostgresqlBroker) -> bool:
+    """Whether ``broker`` holds an open ``LISTEN`` connection."""
+    return getattr(broker.listen_driver, "connection", None) is not None
+
+
+def run_migrations_flag(component: Component) -> bool:
+    """The ``run_migrations`` flag the component's driver would start with."""
+    return component.driver.run_migrations
+
+
+def connection_string_of(component: Component) -> str:
+    """The connection string the component's query connections use."""
+    return component.driver.connection_string
+
+
+def listen_connection_string_of(broker: PostgresqlBroker) -> str:
+    """The connection string the broker's ``LISTEN`` connection uses."""
+    return broker.listen_driver.connection_string
+
+
+def pool_options(component: Component) -> dict[str, Any]:
+    """The options the component hands its pool."""
+    return dict(component.driver.connection_kwargs)
+
+
+def listen_options(broker: PostgresqlBroker) -> dict[str, Any]:
+    """The options the broker hands its ``LISTEN`` connection."""
+    return dict(broker.listen_driver.connection_kwargs)
+
+
+def driver_class_name(component: Component) -> str:
+    """The name of the class of the driver ``component`` runs on."""
+    return type(component.driver).__name__
+
+
+def library_of(component: Component) -> str:
+    """The name of the driver of ``component``, as the ``driver`` fixture gives it."""
+    return driver_class_name(component).removesuffix("Driver").lower()
+
+
+def recovery_settings(broker: PostgresqlBroker) -> dict[str, float]:
+    """The recovery settings the broker handed its query and ``LISTEN`` drivers."""
+    return {
+        "query_timeout": broker.driver.query_timeout,
+        "listen_health_check_interval": broker.listen_driver.health_check_interval,
+        "listen_query_timeout": broker.listen_driver.query_timeout,
+    }
+
+
+async def open_and_close_pool(component: Component) -> None:
+    """Open the pool with the options the component holds, check it, close it."""
+    async with component.driver:
+        assert pool_is_open(component)
+    await component.driver.on_shutdown()
+
+
+async def open_and_close_listen(broker: PostgresqlBroker) -> None:
+    """Open the ``LISTEN`` connection with the options the broker holds, close it."""
+    await broker.listen_driver.on_startup()
+    await broker.listen_driver.on_shutdown()
 
 
 async def listen_backends(dsn: str, channel: str) -> list[int]:

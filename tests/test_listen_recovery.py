@@ -27,6 +27,8 @@ from tests.helpers import (
     eventually,
     fetch_on_server,
     listen_backends,
+    listen_is_open,
+    pool_is_open,
     terminate_backends,
     with_sslmode_allow,
 )
@@ -269,7 +271,8 @@ async def test_when_every_connection_goes_silent__then_shutdown_returns_in_time(
         )
         await worker.startup()
         try:
-            await worker.driver.fetch_row("SELECT 1 AS one")
+            # A claim with nothing due: the query pool holds a live connection.
+            assert await worker._claim_due() is None
             proxy.silence(listen=True)
             proxy.silence(listen=False)
             started = loop.time()
@@ -600,8 +603,8 @@ async def test_when_a_started_broker_shuts_down_twice__then_both_succeed(
     finally:
         await fetch_on_server(postgresql_dsn, f"DROP TABLE IF EXISTS {postgres_table}")
 
-    assert getattr(worker.driver, "pool", None) is None
-    assert getattr(worker.listen_driver, "connection", None) is None
+    assert not pool_is_open(worker)
+    assert not listen_is_open(worker)
 
 
 async def test_when_listen_is_health_checked__then_each_notify_is_delivered_once(

@@ -22,7 +22,7 @@ from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.exceptions import ResultIsMissingError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from tests.helpers import fetch_on_server
+from tests.helpers import fetch_on_server, notified
 
 pytestmark = pytest.mark.anyio
 
@@ -84,21 +84,19 @@ async def test_broker_kick__stores_the_message_and_notifies_its_id(
     on_path(broker, path, monkeypatch)
     sent = message(b"kicked", label="value")
 
-    await broker.kick(sent)
+    async with notified(broker.dsn, broker.channel_name) as notifications:
+        await broker.kick(sent)
 
-    assert await stored(broker) == [
-        (
-            str(uuid.UUID(sent.task_id)),
-            "characterized_task",
-            b"kicked",
-            {"label": "value"},
-        ),
-    ]
-    # The first row of a new table has id 1, and the NOTIFY carries it as text.
-    payload = await asyncio.wait_for(
-        anext(aiter(broker.listen_driver)),
-        LISTEN_WAIT,
-    )
+        assert await stored(broker) == [
+            (
+                str(uuid.UUID(sent.task_id)),
+                "characterized_task",
+                b"kicked",
+                {"label": "value"},
+            ),
+        ]
+        # The first row of a new table has id 1, and the NOTIFY carries it as text.
+        payload = await asyncio.wait_for(notifications.get(), LISTEN_WAIT)
     assert payload == "1"
 
 
@@ -110,11 +108,14 @@ async def test_broker_kick__a_delayed_message_is_stored_without_a_notify(
     on_path(broker, path, monkeypatch)
     sent = message(b"later", delay="60")
 
-    await broker.kick(sent)
+    async with notified(broker.dsn, broker.channel_name) as notifications:
+        await broker.kick(sent)
 
-    assert [row[2:] for row in await stored(broker)] == [(b"later", {"delay": "60"})]
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(anext(aiter(broker.listen_driver)), 0.5)
+        assert [row[2:] for row in await stored(broker)] == [
+            (b"later", {"delay": "60"}),
+        ]
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(notifications.get(), 0.5)
 
 
 async def test_broker_claim_by_id__returns_the_message_once(

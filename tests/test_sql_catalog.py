@@ -16,11 +16,21 @@ import pytest
 
 from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.core.sql.catalog import (
+    AddColumnsQuery,
     ClaimByIdQuery,
     ClaimColumns,
     ClaimDueQuery,
     Column,
+    CreateIndexQuery,
+    CreateTableQuery,
+    DeleteByDateQuery,
+    DeleteQuery,
     ExistsQuery,
+    InsertOrUpdateQuery,
+    InsertQuery,
+    MigrationLockQuery,
+    RelationsExistQuery,
+    SelectQuery,
     catalog_read,
     check_table_objects,
     database_read,
@@ -41,7 +51,7 @@ from taskiq_postgresql.migrations import (
 )
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from tests.helpers import UNUSED_DSN
+from tests.helpers import UNUSED_DSN, declaration_of
 
 pytestmark = pytest.mark.anyio
 
@@ -129,6 +139,11 @@ VARIANTS = [
 Cases = dict[str, Callable[[Component], Statement]]
 
 
+def _table(component: Component) -> Identifier:
+    """The table the component declares, as its builders are made for it."""
+    return declaration_of(component).table
+
+
 def _broker_claims(broker: PostgresqlBroker) -> tuple[Any, ClaimColumns, list[Column]]:
     columns = broker.columns
     claims = ClaimColumns(channel=columns.channel, not_before=columns.not_before)
@@ -148,13 +163,13 @@ def _broker_cases() -> Cases:
         ]
 
     return {
-        "insert_returning": lambda c: c.driver.insert_query.statement(
+        "insert_returning": lambda c: InsertQuery(_table(c)).statement(
             inserted(c),
             [c.columns.primary_key],
         ),
-        "insert": lambda c: c.driver.insert_query.statement(inserted(c)),
-        "delete": lambda c: c.driver.delete_query.statement(c.columns.primary_key),
-        "select_where": lambda c: c.driver.select_query.statement(
+        "insert": lambda c: InsertQuery(_table(c)).statement(inserted(c)),
+        "delete": lambda c: DeleteQuery(_table(c)).statement(c.columns.primary_key),
+        "select_where": lambda c: SelectQuery(_table(c)).statement(
             [c.columns.message],
             [c.columns.primary_key],
         ),
@@ -180,27 +195,27 @@ def _cleanup_statement(component: Component) -> Statement:
 
 def _result_backend_cases() -> Cases:
     return {
-        "insert_or_update": lambda c: c.driver.insert_or_update_query.statement(
+        "insert_or_update": lambda c: InsertOrUpdateQuery(_table(c)).statement(
             [c.columns.primary_key, c.columns.result],
             None,
             [c.columns.primary_key],
             "UPDATE",
             [c.columns.result, c.columns.updated_at],
         ),
-        "insert_or_update_returning": lambda c: (
-            c.driver.insert_or_update_query.statement(
-                [c.columns.primary_key, c.columns.result],
-                [c.columns.result],
-                [c.columns.primary_key],
-                "UPDATE",
-                [c.columns.result, c.columns.updated_at],
-            )
+        "insert_or_update_returning": lambda c: InsertOrUpdateQuery(
+            _table(c)
+        ).statement(
+            [c.columns.primary_key, c.columns.result],
+            [c.columns.result],
+            [c.columns.primary_key],
+            "UPDATE",
+            [c.columns.result, c.columns.updated_at],
         ),
-        "select_where": lambda c: c.driver.select_query.statement(
+        "select_where": lambda c: SelectQuery(_table(c)).statement(
             [c.columns.result],
             [c.columns.primary_key],
         ),
-        "select_ready": lambda c: c.driver.select_query.statement(
+        "select_ready": lambda c: SelectQuery(_table(c)).statement(
             [c.columns.result],
             [c.columns.primary_key],
             [c.columns.result],
@@ -209,22 +224,20 @@ def _result_backend_cases() -> Cases:
             c.columns.primary_key,
             [c.columns.result],
         ),
-        "progress_insert_or_update": lambda c: (
-            c.driver.insert_or_update_query.statement(
-                [c.columns.primary_key, c.columns.progress],
-                None,
-                [c.columns.primary_key],
-                "UPDATE",
-                [c.columns.progress, c.columns.updated_at],
-            )
+        "progress_insert_or_update": lambda c: InsertOrUpdateQuery(_table(c)).statement(
+            [c.columns.primary_key, c.columns.progress],
+            None,
+            [c.columns.primary_key],
+            "UPDATE",
+            [c.columns.progress, c.columns.updated_at],
         ),
-        "progress_select": lambda c: c.driver.select_query.statement(
+        "progress_select": lambda c: SelectQuery(_table(c)).statement(
             [c.columns.progress],
             [c.columns.primary_key],
         ),
-        "delete": lambda c: c.driver.delete_query.statement(c.columns.primary_key),
-        "delete_by_date": lambda c: c.driver.delete_by_date_query.statement(
-            c.driver.created_at,
+        "delete": lambda c: DeleteQuery(_table(c)).statement(c.columns.primary_key),
+        "delete_by_date": lambda c: DeleteByDateQuery(_table(c)).statement(
+            declaration_of(c).created_at,
         ),
         "cleanup": _cleanup_statement,
     }
@@ -232,27 +245,27 @@ def _result_backend_cases() -> Cases:
 
 def _scheduler_source_cases() -> Cases:
     return {
-        "insert": lambda c: c.driver.insert_query.statement(
+        "insert": lambda c: InsertQuery(_table(c)).statement(
             [c.columns.primary_key, c.columns.task_name, c.columns.schedule],
         ),
-        "select_all": lambda c: c.driver.select_query.statement(
+        "select_all": lambda c: SelectQuery(_table(c)).statement(
             [c.columns.primary_key, c.columns.schedule],
         ),
-        "delete": lambda c: c.driver.delete_query.statement(c.columns.primary_key),
+        "delete": lambda c: DeleteQuery(_table(c)).statement(c.columns.primary_key),
     }
 
 
 def _shared_cases() -> Cases:
     return {
         "exists": lambda c: ExistsQuery(c.table_name).statement(c.columns.primary_key),
-        "migration_lock": lambda c: c.driver.migration_lock_query.statement(),
-        "relations_exist": lambda c: c.driver.relations_exist_query.statement(
-            c.driver.index_columns,
+        "migration_lock": lambda c: MigrationLockQuery(_table(c)).statement(),
+        "relations_exist": lambda c: RelationsExistQuery(_table(c)).statement(
+            declaration_of(c).index_columns,
         ),
-        "relations_exist_added": lambda c: c.driver.relations_exist_query.statement(
-            c.driver.index_columns,
-            added_columns=c.driver.added_columns,
-            added_indexes=c.driver.added_indexes,
+        "relations_exist_added": lambda c: RelationsExistQuery(_table(c)).statement(
+            declaration_of(c).index_columns,
+            added_columns=declaration_of(c).added_columns,
+            added_indexes=declaration_of(c).added_indexes,
         ),
         "catalog_read": lambda c: catalog_read([_catalog_table(c)]),
         "database_read": lambda c: database_read([_catalog_table(c)]),
@@ -499,12 +512,12 @@ async def test_the_derived_names_are_the_ones_the_server_gives(
         server = await _on_server(connection, table)
     finally:
         await drop(connection, table)
-    driver = component.driver
+    declared = declaration_of(component)
     names = table_object_names(
         Identifier.parse(table, what="table name", warn=False),
-        columns=driver.create_table_query.columns,
-        index_columns=driver.index_columns,
-        added_indexes=driver.added_indexes,
+        columns=declared.table_columns,
+        index_columns=declared.index_columns,
+        added_indexes=declared.added_indexes,
     )
     assert server.table == table
     assert server.indexes == _of_kind(names, "index")
@@ -531,12 +544,12 @@ async def test_a_refused_length_collides_as_predicted(
             lambda *args, **kwargs: None,
         )
         component = family.build(table)
-    driver = component.driver
+    declared_table = declaration_of(component)
     identifier = Identifier.parse(table, what="table name", warn=False)
     declaration = {
-        "columns": driver.create_table_query.columns,
-        "index_columns": driver.index_columns,
-        "added_indexes": driver.added_indexes,
+        "columns": declared_table.table_columns,
+        "index_columns": declared_table.index_columns,
+        "added_indexes": declared_table.added_indexes,
     }
     with pytest.raises(IdentifierError, match="too long"):
         check_table_objects(identifier, **declaration)
@@ -545,16 +558,23 @@ async def test_a_refused_length_collides_as_predicted(
     await drop(connection, table)
     try:
         # What on_startup runs after the lock, without the check that refuses.
-        await connection.execute(driver.create_table_query.make_query())
-        if driver.index_columns is not None:
+        await connection.execute(
+            CreateTableQuery(
+                declared_table.table,
+                declared_table.table_columns,
+            ).make_query(),
+        )
+        if declared_table.index_columns is not None:
             await connection.execute(
-                driver.create_index_query.make_query(driver.index_columns),
+                CreateIndexQuery(declared_table.table).make_query(
+                    declared_table.index_columns,
+                ),
             )
-        if driver.added_columns or driver.added_indexes:
+        if declared_table.added_columns or declared_table.added_indexes:
             await connection.execute(
-                driver.add_columns_query.make_query(
-                    driver.added_columns,
-                    driver.added_indexes,
+                AddColumnsQuery(declared_table.table).make_query(
+                    declared_table.added_columns,
+                    declared_table.added_indexes,
                 ),
             )
         server = await _on_server(connection, table)
