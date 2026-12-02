@@ -48,6 +48,9 @@ Component = Union[
     PostgresqlSchedulerSource,
 ]
 
+# The bundled drivers, by the name the ``driver`` fixture gives them.
+LIBRARIES = ("asyncpg", "psqlpy", "psycopg")
+
 # Construction needs no server; the components never connect with it.
 UNUSED_DSN = "postgresql://localhost/unused"
 
@@ -413,6 +416,9 @@ async def fetch_sql(
         ) as connection:
             cursor = await connection.execute(named, values or None)
             return await cursor.fetchall() if cursor.description else []
+    if driver != "psqlpy":
+        msg = f"no library to run SQL through is named {driver!r}"
+        raise ValueError(msg)
     import psqlpy  # noqa: PLC0415
 
     pool = psqlpy.ConnectionPool(dsn)
@@ -557,8 +563,21 @@ def driver_class_name(component: Component) -> str:
 
 
 def library_of(component: Component) -> str:
-    """The name of the driver of ``component``, as the ``driver`` fixture gives it."""
-    return driver_class_name(component).removesuffix("Driver").lower()
+    """
+    The name of the driver of ``component``, as the ``driver`` fixture gives it.
+
+    Read from the start of the driver's class name, so it holds for the driver
+    classes of today and for the ones that replace them.
+
+    Raises:
+        ValueError: if the class is none of the bundled drivers.
+    """
+    class_name = driver_class_name(component).lower()
+    for library in LIBRARIES:
+        if class_name.startswith(library):
+            return library
+    msg = f"no bundled driver is named by the class {driver_class_name(component)!r}"
+    raise ValueError(msg)
 
 
 def recovery_settings(broker: PostgresqlBroker) -> dict[str, float]:

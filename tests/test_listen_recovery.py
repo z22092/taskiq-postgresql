@@ -271,8 +271,9 @@ async def test_when_every_connection_goes_silent__then_shutdown_returns_in_time(
         )
         await worker.startup()
         try:
-            # A claim with nothing due: the query pool holds a live connection.
-            assert await worker._claim_due() is None
+            # A claim with nothing due, straight on the store so that a failure
+            # raises: the query pool holds a live connection.
+            assert await worker._store.claim_due(worker.channel_name) is None
             proxy.silence(listen=True)
             proxy.silence(listen=False)
             started = loop.time()

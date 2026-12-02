@@ -469,8 +469,9 @@ async def test_when_listen_is_closed__then_it_leaves_no_task_behind(
     broker: PostgresqlBroker,
 ) -> None:
     """aclose() also ends the read of the LISTEN connection that was pending."""
-    # A claim with nothing due: it uses the pool once before the tasks are counted.
-    assert await broker._claim_due() is None
+    # A claim with nothing due, straight on the store so that a failure raises:
+    # it uses the pool once before the tasks are counted.
+    assert await broker._store.claim_due(broker.channel_name) is None
     before = asyncio.all_tasks()
 
     listening = broker.listen()
@@ -629,8 +630,9 @@ async def test_when_the_task_reading_listen_is_cancelled__then_no_task_is_left(
     broker: PostgresqlBroker,
 ) -> None:
     """Cancelling the consumer of listen() also ends every task listen() started."""
-    # A claim with nothing due: it uses the pool once before the tasks are counted.
-    assert await broker._claim_due() is None
+    # A claim with nothing due, straight on the store so that a failure raises:
+    # it uses the pool once before the tasks are counted.
+    assert await broker._store.claim_due(broker.channel_name) is None
     before = asyncio.all_tasks()
 
     consumer = asyncio.create_task(get_first_task(broker))
