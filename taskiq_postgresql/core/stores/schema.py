@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Optional, TypeVar, Union
 
 from taskiq_postgresql.core.port.facade import PortFacade, port_of
+from taskiq_postgresql.core.registry import driver_registry
 from taskiq_postgresql.core.sql.catalog import PrimaryKeyColumn, database_read
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.port_calls import fetch_first
@@ -25,6 +26,7 @@ from taskiq_postgresql.utils import get_db_driver
 
 if TYPE_CHECKING:
     from taskiq_postgresql.abc.driver import QueryDriver
+    from taskiq_postgresql.core.port.protocol import Driver
     from taskiq_postgresql.drivers import AsyncpgDriver, PsqlpyDriver, PsycopgDriver
     from taskiq_postgresql.migrations import Component, ComponentKind, TableSchema
 
@@ -51,6 +53,28 @@ async def close_quietly(closing: Awaitable[None]) -> None:
             "Closing after a failed startup failed with %s",
             type(error).__name__,
         )
+
+
+def resolve_driver(choice: str, /, **options: Any) -> Driver:
+    """
+    Build the driver of the port a component asks for by name.
+
+    The name is looked up in the registry: a bundled name never reaches the
+    entry points, and any other name loads only its own entry point.
+
+    Args:
+        choice: The driver's name, such as ``"asyncpg"``.
+        **options: Keyword arguments of the driver's constructor.
+
+    Returns:
+        The driver, which holds no connection until a handle is opened.
+
+    Raises:
+        UnknownDriverError: If no installed package registers ``choice``.
+        AmbiguousDriverError: If several installed packages register it.
+        ImportError: If the driver's package is not installed.
+    """
+    return driver_registry().load(choice)(**options)
 
 
 def build_driver(

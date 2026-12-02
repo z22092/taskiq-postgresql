@@ -1,12 +1,11 @@
 """
-The psqlpy facades: a query driver and a listen driver on the port handle.
+The psqlpy query facade on the port handle.
 
-Both are thin: the pool, the dedicated ``LISTEN`` pool and every error that
-names the connection string come from the adapter in
-``taskiq_postgresql.drivers._psqlpy_port``, through the handle of the port
-(``taskiq_postgresql.core.port.handle``). What every driver shares
-(``async with driver``, ``driver.pool``, the startup flow, the listen driver's
-iterator) comes from ``taskiq_postgresql.drivers._facade``; what stays here is
+It is thin: the pool and every error that names the connection string come
+from the adapter in ``taskiq_postgresql.drivers._psqlpy_port``, through the
+handle of the port (``taskiq_postgresql.core.port.handle``). What every query
+driver shares (``async with driver``, ``driver.pool``, the startup flow) comes
+from ``taskiq_postgresql.drivers._facade``; what stays here is
 ``driver.connection()`` over the native connection and the query methods.
 """
 
@@ -16,7 +15,7 @@ from datetime import date, datetime
 from functools import partial
 from typing import Any, Optional, Sequence, Union
 
-from psqlpy import Connection, ConnectionPool, Listener, Transaction
+from psqlpy import Connection, ConnectionPool, Transaction
 
 from taskiq_postgresql.core.port.errors import redacting
 from taskiq_postgresql.core.port.facade import port_facade
@@ -26,7 +25,7 @@ from taskiq_postgresql.core.sql.catalog import (
 )
 from taskiq_postgresql.core.stores.startup import Session
 from taskiq_postgresql.drivers import _psqlpy_port
-from taskiq_postgresql.drivers._facade import PortListenFacade, PortQueryFacade
+from taskiq_postgresql.drivers._facade import PortQueryFacade
 from taskiq_postgresql.drivers._params import column_bind_type
 from taskiq_postgresql.drivers._psqlpy_port import encode_psqlpy_value
 from taskiq_postgresql.exceptions import DatabaseConnectionError
@@ -35,7 +34,6 @@ from taskiq_postgresql.exceptions import DatabaseConnectionError
 # import it from here, where it was defined before the adapter took it over.
 __all__ = [
     "PsqlpyDriver",
-    "PsqlpyListenDriver",
     "encode_psqlpy_params",
     "encode_psqlpy_value",
 ]
@@ -265,26 +263,3 @@ class PsqlpyDriver(PortQueryFacade[ConnectionPool]):
         async with self, self.connection() as connection:
             results = await connection.fetch(query, parameters=values)
             return results.result()
-
-
-class PsqlpyListenDriver(PortListenFacade):
-    """Psqlpy listen driver."""
-
-    def _new_port(self) -> _psqlpy_port.PsqlpyPortDriver:
-        # The options and the deadline as they are now, not as they were when
-        # the driver was built.
-        return _psqlpy_port.PsqlpyPortDriver(
-            listen_options=dict(self.connection_kwargs),
-            listen_probe_timeout=self.query_timeout,
-        )
-
-    @property
-    def connection(self) -> Optional[ConnectionPool]:
-        """The pool of the connection that listens, or ``None`` while it is not open."""
-        return self._hold.native_connection()
-
-    @property
-    def listener(self) -> Optional[Listener]:
-        """The psqlpy listener, or ``None`` while it is not open."""
-        # An attribute of the adapter's listener, outside the Listener protocol.
-        return getattr(self._hold.listener, "native_listener", None)

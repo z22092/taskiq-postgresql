@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from datetime import date, datetime
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Optional, Sequence, Union
 
 from typing_extensions import Self
 
@@ -22,7 +22,6 @@ from taskiq_postgresql.core.sql.catalog import (
     RelationsExistQuery,
     SelectQuery,
     check_table_objects,
-    listen_script,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier, as_identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
@@ -327,77 +326,3 @@ class QueryDriver(_ConnectionStringHolder, ABC):
     @abstractmethod
     async def execute(self, query: str, *values: Any) -> Any:
         """Execute a query."""
-
-
-class ListenDriver(_ConnectionStringHolder, ABC):
-    """
-    Base class for all PostgreSQL broker drivers.
-
-    The broker reopens the connection when the iterator ends or raises, by
-    calling ``on_shutdown()`` and then ``on_startup()`` again, so both must
-    work any number of times and ``on_shutdown()`` must not fail on a
-    connection that is already gone. To reopen, the broker gives
-    ``on_startup()`` ``query_timeout`` seconds; it gives every
-    ``on_shutdown()`` twice that, see ``QueryDriver.on_shutdown``.
-    """
-
-    #: Seconds of silence on the LISTEN connection after which a driver should
-    #: check it with a round trip, and end its iterator with an error if the
-    #: check fails, so that the broker reopens the connection. ``None`` never
-    #: checks. The bundled drivers send the same LISTEN again.
-    health_check_interval: Optional[float] = None
-    #: Seconds a driver should wait for that check, and for a close, before it
-    #: gives the connection up, as the bundled drivers do. ``None`` waits for
-    #: as long as it takes.
-    query_timeout: Optional[float] = None
-
-    def __init__(
-        self,
-        connection_string: str,
-        channel_name: Union[str, Identifier],
-        **connection_kwargs: Any,
-    ) -> None:
-        """
-        Initialize the broker driver.
-
-        Args:
-            connection_string: The DSN.
-            channel_name: The channel, as configured or already checked. A
-                string is checked here, without a warning (the broker warns
-                where the user wrote it).
-            **connection_kwargs: Passed on to the connection.
-
-        Raises:
-            IdentifierError: ``channel_name`` is a string the rule refuses.
-        """
-        self.channel: Identifier = as_identifier(channel_name, what="channel name")
-        # The folded name, which is the one an unquoted LISTEN subscribes to.
-        self.channel_name = self.channel.name
-        self.listen_text = listen_script(self.channel).text
-        self.connection_string = connection_string
-        self.connection_kwargs = connection_kwargs
-
-    @abstractmethod
-    async def on_startup(self) -> None:
-        """
-        Open the connection and LISTEN on the channel.
-
-        Return only once LISTEN is in effect: the iterator must yield every
-        NOTIFY sent after this returns, even one sent before anything iterates.
-        """
-
-    @abstractmethod
-    async def on_shutdown(self) -> None:
-        """On shutdown."""
-
-    # A plain def: the drivers implement it as an async generator, which
-    # returns the iterator directly instead of a coroutine.
-    @abstractmethod
-    def __aiter__(self) -> AsyncIterator[str]:
-        """
-        Yield the payload of each NOTIFY on the channel, unparsed.
-
-        The broker reads the message id and skips, with a warning, a payload
-        that is not one. A driver that parsed it would raise in its NOTIFY
-        callback instead, which loses the NOTIFY and can stop LISTEN.
-        """

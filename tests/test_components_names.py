@@ -18,10 +18,11 @@ import pytest
 from taskiq import AckableMessage, BrokerMessage
 
 from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
+from taskiq_postgresql.core.port.hold import ListenHold
 from taskiq_postgresql.core.sql.catalog import notify_statement
-from taskiq_postgresql.core.sql.identifier import IdentifierError
+from taskiq_postgresql.core.sql.identifier import IdentifierError, as_identifier
+from taskiq_postgresql.core.stores.schema import resolve_driver
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from taskiq_postgresql.utils import get_db_listen_driver
 from tests.helpers import (
     NOTIFY_DELIVERS_WITHIN,
     UNUSED_DSN,
@@ -204,10 +205,11 @@ async def test_a_listen_driver_built_with_mixed_case_receives_the_folded_notify(
     driver: str,
 ) -> None:
     channel = f"Jobs_{postgres_table}"
-    listener = get_db_listen_driver(driver)(postgresql_dsn, channel)  # type: ignore[arg-type]
-    await listener.on_startup()
+    identifier = as_identifier(channel, what="channel name")
+    listener = ListenHold(resolve_driver(driver), postgresql_dsn)
+    await listener.start(identifier, None)
     try:
-        assert listener.channel_name == channel.lower()
+        assert identifier.name == channel.lower()
         await asyncio.sleep(0.3)  # let the listener subscribe before notifying
         await fetch_on_server(
             postgresql_dsn,
@@ -216,10 +218,12 @@ async def test_a_listen_driver_built_with_mixed_case_receives_the_folded_notify(
             "7",
         )
 
-        async with aclosing(listener.__aiter__()) as notifications:
+        async with aclosing(
+            listener.payloads(interval=None, timeout=None),
+        ) as notifications:
             received = await asyncio.wait_for(anext(notifications), timeout=5)
     finally:
-        await listener.on_shutdown()
+        await listener.stop(None)
 
     assert received == "7"
 

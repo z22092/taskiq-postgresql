@@ -1,33 +1,30 @@
 """
-What the driver facades share when they run on the port handle.
+What the query facades share when they run on the port handle.
 
-``PortQueryFacade`` and ``PortListenFacade`` hold the members the three query
-facades and the three listen facades have in common; a facade supplies its
-adapter (``_new_port``), its ``connection()`` and its own data methods.
+``PortQueryFacade`` holds the members the three query facades have in common;
+a facade supplies its adapter (``_new_port``), its ``connection()`` and its own
+data methods.
 
-A query facade keeps one handle for as long as it is entered (``HandleHold``);
-a listen facade keeps one handle and its listener for as long as it listens
-(``ListenHold``). Each takes a function that builds the adapter, called when
-the hold has none, so the options the facade carries are read at that moment
-and not when the facade was built. The connection string is read by the handle,
-from the one callable the facade passes, when the handle opens.
+A query facade keeps one handle for as long as it is entered (``HandleHold``).
+It takes a function that builds the adapter, called when the hold has none, so
+the options the facade carries are read at that moment and not when the facade
+was built. The connection string is read by the handle, from the one callable
+the facade passes, when the handle opens.
 """
 
 from abc import abstractmethod
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
-from math import inf
 from types import TracebackType
 from typing import Any, Generic, Optional, Protocol, TypeVar, Union
 
 from typing_extensions import Self
 
-from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
-from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN, connection_error
+from taskiq_postgresql.abc.driver import QueryDriver
+from taskiq_postgresql.core.port.errors import connection_error
 from taskiq_postgresql.core.port.facade import port_of
-from taskiq_postgresql.core.port.handle import DriverBase, HandleBase, LoopLock
-from taskiq_postgresql.core.port.health import notifications
-from taskiq_postgresql.core.port.protocol import Driver, Listener
+from taskiq_postgresql.core.port.handle import HandleBase, LoopLock
+from taskiq_postgresql.core.port.protocol import Driver
 from taskiq_postgresql.core.sql import Identifier
 from taskiq_postgresql.core.sql.catalog import AddedIndex, Column
 from taskiq_postgresql.core.stores.startup import Session, start_driver, start_port
@@ -166,83 +163,6 @@ class HandleHold:
             handle._forget()  # noqa: SLF001  # the hold and its handle are one unit
 
 
-class ListenHold:
-    """The handle and the listener a listen facade holds while it listens."""
-
-    def __init__(
-        self,
-        make_adapter: Callable[[], DriverBase],
-        dsn_source: Dsn,
-    ) -> None:
-        """
-        Build a hold that is not listening.
-
-        Args:
-            make_adapter: builds the adapter, reading the facade's options now.
-            dsn_source: the callable that returns the connection string.
-        """
-        self._make_adapter = make_adapter
-        self._dsn_source = dsn_source
-        self._handle: Optional[HandleBase[Any, Any]] = None
-        self._listener: Optional[Listener] = None
-
-    @property
-    def listener(self) -> Optional[Listener]:
-        """The listener held, or ``None`` when not listening."""
-        return self._listener
-
-    def native_connection(self) -> Optional[Any]:
-        """Return the listener's own connection, or ``None`` when it has none."""
-        # An attribute of each adapter's listener, outside the Listener
-        # protocol: the core never reaches a driver's connection.
-        return getattr(self._listener, "native_connection", None)
-
-    async def start(self, channel: Identifier, timeout: Optional[float]) -> None:
-        """
-        Start listening on ``channel``; return once ``LISTEN`` is active.
-
-        A hold that is listening already is stopped first, so a second start
-        never leaves a connection behind.
-
-        Args:
-            channel: the channel to listen on.
-            timeout: seconds a close may take.
-
-        Raises:
-            DatabaseConnectionError: if the connection string is missing or
-                unreadable, or the connection or the ``LISTEN`` failed. Nothing
-                is held then.
-        """
-        if self._handle is not None:
-            await self.stop(timeout)
-        handle = self._make_adapter().acquire(self._dsn_source)
-        try:
-            await handle.open()
-            listener = handle.listener(channel)
-            await listener.start()
-        except BaseException:
-            await handle.release(timeout=timeout)
-            raise
-        self._handle, self._listener = handle, listener
-
-    async def stop(self, timeout: Optional[float]) -> None:
-        """
-        Close the listener, then give the handle back; do nothing when not listening.
-
-        Args:
-            timeout: seconds the close may take before it is done by force.
-        """
-        handle, listener = self._handle, self._listener
-        self._handle = self._listener = None
-        if handle is None:
-            return
-        try:
-            if listener is not None:
-                await listener.stop(timeout=timeout)
-        finally:
-            await handle.release(timeout=timeout)
-
-
 class PortQueryFacade(QueryDriver, Generic[PoolT]):
     """
     What the query facades of the three drivers share.
@@ -368,70 +288,3 @@ class PortQueryFacade(QueryDriver, Generic[PoolT]):
         the adapter's ``_close_pool``.
         """
         await self._hold.release(self.query_timeout)
-
-
-class PortListenFacade(ListenDriver):
-    """
-    What the listen facades of the three drivers share.
-
-    A facade supplies ``_new_port`` and its ``connection`` property. The
-    channel name is folded by the base class: ``LISTEN`` is sent with the
-    folded one, so only that one receives the ``NOTIFY``.
-    """
-
-    def __init__(
-        self,
-        connection_string: str,
-        channel_name: Union[str, Identifier],
-        **connection_kwargs: Any,
-    ) -> None:
-        """Initialize the listen driver."""
-        super().__init__(connection_string, channel_name, **connection_kwargs)
-        # Kept once, see PortQueryFacade.
-        self._dsn_source = self._read_connection_string
-        self._hold = ListenHold(self._new_port, self._dsn_source)
-
-    def _read_connection_string(self) -> str:
-        """Return the connection string; the handle reads it when it opens."""
-        return self.connection_string
-
-    @abstractmethod
-    def _new_port(self) -> DriverBase:
-        """Build the adapter, with the options and the deadline as they are now."""
-
-    async def on_startup(self) -> None:
-        """Connect and ``LISTEN`` on the channel."""
-        await self._hold.start(self.channel, self.query_timeout)
-
-    async def on_shutdown(self) -> None:
-        """
-        Stop listening and close what listens.
-
-        By force once ``query_timeout`` runs out, where the driver can.
-        Nothing to do when it never opened or is already closed. Closing ends
-        the ``LISTEN`` on the server, so there is no ``UNLISTEN`` round trip.
-        """
-        await self._hold.stop(self.query_timeout)
-
-    async def __aiter__(self) -> AsyncGenerator[str, None]:
-        """
-        Yield each payload until the connection closes or fails a health check.
-
-        The listener reads in rounds of ``health_check_interval`` seconds and
-        checks the connection between two rounds.
-
-        Raises:
-            DatabaseConnectionError: if the listener is not open, was closed
-                or lost, or does not answer the health check.
-        """
-        listener = self._hold.listener
-        if listener is None:
-            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
-        # None never checks; an interval that never ends says so to the listener.
-        interval = self.health_check_interval
-        async for payload in notifications(
-            listener,
-            interval=inf if interval is None else interval,
-            timeout=self.query_timeout,
-        ):
-            yield payload

@@ -1,15 +1,16 @@
 """
-The query and listen facades on the port handle, with no database.
+The query facades and the listen hold on the port handle, with no database.
 
-Each facade runs on a stand-in of its driver's pool and connection, put where
-the adapter looks them up (the facade's module), so every test reads what the
-facade does with the handle: how many holders it keeps, when it opens and
-closes the pool, and what it shows of the connection. A driver is covered by
-adding a ``Stand`` to ``STANDS``.
+Each runs on a stand-in of its driver's pool and connection, put where the
+adapter looks them up, so every test reads what the facade or the hold does
+with the handle: how many holders it keeps, when it opens and closes the pool,
+and what it shows of the connection. A driver is covered by adding a ``Stand``
+to ``STANDS``.
 """
 
 import asyncio
 import importlib
+import inspect
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from types import ModuleType
@@ -20,10 +21,13 @@ import pytest
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
 from taskiq_postgresql.core.port.facade import port_of
 from taskiq_postgresql.core.port.handle import NOT_OPEN
+from taskiq_postgresql.core.port.hold import ListenHold
+from taskiq_postgresql.core.sql.identifier import as_identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
-from tests.helpers import word
+from tests.helpers import build_component, word
 
 DSN = "postgresql://user@localhost/db"
+CHANNEL = as_identifier("channel", what="channel name")
 LISTEN_NOT_OPEN = "the LISTEN connection is not open"
 TWICE = 2
 QUERY_TIMEOUT = 2.5
@@ -230,7 +234,6 @@ class Stand(NamedTuple):
 
     extra: str
     query: str
-    listen: str
     port_module: str
     port_class: str
     install: Callable[[pytest.MonkeyPatch, ModuleType], tuple[Pools, Connections]]
@@ -332,7 +335,6 @@ STANDS = [
     Stand(
         "asyncpg",
         "AsyncpgDriver",
-        "AsyncpgListenDriver",
         "taskiq_postgresql.drivers._asyncpg_port",
         "AsyncpgPortDriver",
         _install_asyncpg,
@@ -340,7 +342,6 @@ STANDS = [
     Stand(
         "psycopg",
         "PsycopgDriver",
-        "PsycopgListenDriver",
         "taskiq_postgresql.drivers._psycopg_port",
         "PsycopgPortDriver",
         _install_psycopg,
@@ -349,7 +350,6 @@ STANDS = [
     Stand(
         "psqlpy",
         "PsqlpyDriver",
-        "PsqlpyListenDriver",
         "taskiq_postgresql.drivers._psqlpy_port",
         "PsqlpyPortDriver",
         _install_psqlpy,
@@ -377,7 +377,6 @@ class Facades:
         self.connections = connections
         self.port_module = importlib.import_module(stand.port_module)
         self.query_class = getattr(module, stand.query)
-        self.listen_class = getattr(module, stand.listen)
         self.adapters: list[Any] = []
         adapter_class = getattr(self.port_module, stand.port_class)
         adapters = self.adapters
@@ -388,6 +387,14 @@ class Facades:
                 adapters.append(self)
 
         monkeypatch.setattr(self.port_module, stand.port_class, Recording)
+        self.adapter_class = Recording
+        # Without a deadline for the first LISTEN, as a facade with no
+        # query_timeout had none; asyncpg has no such option.
+        self._no_probe_deadline: dict[str, Any] = (
+            {"listen_probe_timeout": None}
+            if "listen_probe_timeout" in inspect.signature(adapter_class).parameters
+            else {}
+        )
 
     def query(self, dsn: str = DSN, **options: Any) -> Any:
         """Build the query facade."""
@@ -400,9 +407,13 @@ class Facades:
             **options,
         )
 
-    def listen(self, dsn: str = DSN, **options: Any) -> Any:
-        """Build the listen facade."""
-        return self.listen_class(dsn, "channel", **options)
+    def listen(self, dsn: str = DSN, **options: Any) -> ListenHold:
+        """Build the hold of a listener, over an adapter that lists its holders."""
+        adapter = self.adapter_class(
+            listen_options=options,
+            **self._no_probe_deadline,
+        )
+        return ListenHold(adapter, dsn)
 
 
 @pytest.fixture(params=STANDS, ids=lambda stand: stand.extra)
@@ -733,21 +744,19 @@ def test_the_facade_is_its_own_port_and_a_subclass_is_not(facades: Facades) -> N
 async def test_before_it_starts__the_connection_is_none_and_read_only(
     facades: Facades,
 ) -> None:
-    driver = facades.listen()
+    hold = facades.listen()
 
-    assert driver.connection is None
-    with pytest.raises(AttributeError):
-        driver.connection = object()
+    assert hold.native_connection() is None
 
 
 @pytest.mark.anyio
 async def test_before_it_starts__iterating_says_the_connection_is_not_open(
     facades: Facades,
 ) -> None:
-    driver = facades.listen()
+    store = build_component("broker")._store
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.__aiter__().__anext__()
+        await store.payloads().__anext__()
 
     assert str(raised.value) == LISTEN_NOT_OPEN
 
@@ -756,51 +765,50 @@ async def test_before_it_starts__iterating_says_the_connection_is_not_open(
 async def test_when_started__the_connection_is_the_listeners_and_stopping_closes_it(
     facades: Facades,
 ) -> None:
-    driver = facades.listen(application_name="x")
-    driver.query_timeout = 1.0
+    hold = facades.listen(application_name="x")
 
-    await driver.on_startup()
+    await hold.start(CHANNEL, 1.0)
 
     connection = facades.connections.made[0]
-    assert driver.connection is connection
+    assert hold.native_connection() is connection
     assert connection.listening == ["channel"]
     assert connection.dsn == DSN
     assert connection.options == {"application_name": "x"}
-    await driver.on_shutdown()
+    await hold.stop(1.0)
     assert connection.closed
-    assert driver.connection is None
-    await driver.on_shutdown()
+    assert hold.native_connection() is None
+    await hold.stop(1.0)
     assert len(facades.connections.made) == 1
 
 
 @pytest.mark.anyio
 async def test_it_starts_again_after_it_was_shut_down(facades: Facades) -> None:
-    driver = facades.listen()
+    hold = facades.listen()
 
-    await driver.on_startup()
-    await driver.on_shutdown()
-    await driver.on_startup()
+    await hold.start(CHANNEL, None)
+    await hold.stop(None)
+    await hold.start(CHANNEL, None)
 
     assert len(facades.connections.made) == TWICE
-    assert driver.connection is facades.connections.made[1]
-    assert holders(facades.adapters[1]) == 1
-    await driver.on_shutdown()
+    assert hold.native_connection() is facades.connections.made[1]
+    assert holders(facades.adapters[0]) == 1
+    await hold.stop(None)
 
 
 @pytest.mark.anyio
 async def test_when_started_twice__then_the_first_connection_is_closed(
     facades: Facades,
 ) -> None:
-    driver = facades.listen()
+    hold = facades.listen()
 
-    await driver.on_startup()
-    await driver.on_startup()
+    await hold.start(CHANNEL, None)
+    await hold.start(CHANNEL, None)
 
     first, second = facades.connections.made
     assert first.closed
     assert not second.is_closed()
-    assert driver.connection is second
-    await driver.on_shutdown()
+    assert hold.native_connection() is second
+    await hold.stop(None)
 
 
 @pytest.mark.anyio
@@ -808,17 +816,17 @@ async def test_when_the_string_is_unreadable__then_the_listener_holds_nothing(
     facades: Facades,
 ) -> None:
     halves = (word(), word())
-    driver = facades.listen(f"postgresql://u:{halves[0]}@{halves[1]}@localhost/d")
+    hold = facades.listen(f"postgresql://u:{halves[0]}@{halves[1]}@localhost/d")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.on_startup()
+        await hold.start(CHANNEL, None)
 
     assert halves[0] not in str(raised.value)
     assert raised.value.__context__ is None
     assert holders(facades.adapters[0]) == 0
     assert facades.connections.made == []
-    assert driver.connection is None
-    await driver.on_shutdown()
+    assert hold.native_connection() is None
+    await hold.stop(None)
 
 
 @pytest.mark.anyio
@@ -827,21 +835,21 @@ async def test_when_the_connection_fails__then_the_error_is_redacted_and_nothing
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    driver = facades.listen(dsn)
+    hold = facades.listen(dsn)
     facades.connections.fail = OSError(f"cannot connect with {dsn} as {password}")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.on_startup()
+        await hold.start(CHANNEL, None)
 
     assert str(raised.value) == "cannot connect with <connection string> as ***"
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     assert holders(facades.adapters[0]) == 0
-    assert driver.connection is None
+    assert hold.native_connection() is None
     facades.connections.fail = None
-    await driver.on_startup()
-    assert driver.connection is facades.connections.made[0]
-    await driver.on_shutdown()
+    await hold.start(CHANNEL, None)
+    assert hold.native_connection() is facades.connections.made[0]
+    await hold.stop(None)
 
 
 @pytest.mark.anyio
@@ -849,30 +857,30 @@ async def test_when_listen_fails__then_the_connection_is_closed_and_nothing_is_h
     facades: Facades,
 ) -> None:
     password = word()
-    driver = facades.listen(f"postgresql://u:{password}@localhost/d")
+    hold = facades.listen(f"postgresql://u:{password}@localhost/d")
     facades.connections.fail_listen = RuntimeError(f"refused for {password}")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.on_startup()
+        await hold.start(CHANNEL, None)
 
     assert password not in str(raised.value)
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     assert facades.connections.made[0].is_closed()
     assert holders(facades.adapters[0]) == 0
-    assert driver.connection is None
+    assert hold.native_connection() is None
 
 
 @pytest.mark.anyio
 async def test_when_the_start_is_cancelled__then_the_connection_is_closed_and_none_held(
     facades: Facades,
 ) -> None:
-    driver = facades.listen()
+    hold = facades.listen()
     facades.connections.hold_listen = asyncio.Event()
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(driver.on_startup(), 0.05)
+        await asyncio.wait_for(hold.start(CHANNEL, None), 0.05)
 
     assert facades.connections.made[0].is_closed()
     assert holders(facades.adapters[0]) == 0
-    assert driver.connection is None
+    assert hold.native_connection() is None

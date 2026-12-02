@@ -292,7 +292,7 @@ async def test_when_the_listen_connection_is_closed__then_the_sweep_still_delive
     loop = asyncio.get_running_loop()
     message = immediate_message(b"polled")
     # listen() reopens it; the fixture's teardown closes the reopened one.
-    await broker.listen_driver.on_shutdown()
+    await broker._store.listen_stop()
     worker_task = asyncio.create_task(get_first_task(broker))
     await asyncio.sleep(0.2)
     await broker.kick(message)

@@ -1,10 +1,10 @@
 """
-What only the psycopg facades do, with no database.
+What only the psycopg facade and its listen hold do, with no database.
 
 The pool and the connections are stand-ins put where the adapter looks them
 up. ``test_port_facades.py`` covers what every facade does with its handle;
 here are the errors the query facade converts, the deadline of ``fetch_row``
-and the first ``LISTEN`` of the listen facade, which the other drivers do not
+and the first ``LISTEN`` of the listen hold, which the other drivers do not
 have.
 """
 
@@ -20,6 +20,8 @@ pytest.importorskip("psycopg")
 from psycopg import OperationalError
 
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
+from taskiq_postgresql.core.port.hold import ListenHold
+from taskiq_postgresql.core.sql.identifier import as_identifier
 from taskiq_postgresql.drivers import _psycopg, _psycopg_port
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from tests.helpers import word
@@ -29,6 +31,8 @@ from tests.unit.test_port_facades import (
 )
 
 pytestmark = pytest.mark.anyio
+
+CHANNEL = as_identifier("channel", what="channel name")
 
 
 class Cursor:
@@ -144,9 +148,20 @@ class Stand:
             primary_key=key,
         )
 
-    def listen(self, dsn: str = "postgresql://user@localhost/db") -> Any:
-        """Build the listen facade."""
-        return _psycopg.PsycopgListenDriver(dsn, "channel")
+    def listen(
+        self,
+        dsn: str = "postgresql://user@localhost/db",
+        probe: Optional[float] = None,
+    ) -> ListenHold:
+        """
+        Build the hold of a listener.
+
+        Args:
+            dsn: the connection string.
+            probe: seconds the first ``LISTEN`` may take; none by default.
+        """
+        adapter = _psycopg_port.PsycopgPortDriver(listen_probe_timeout=probe)
+        return ListenHold(adapter, dsn)
 
 
 @pytest.fixture
@@ -342,39 +357,40 @@ async def test_a_query_that_got_no_answer__is_not_a_connection_error(
     await driver.on_shutdown()
 
 
-# The first LISTEN of the listen facade.
+# The first LISTEN of the listen hold.
 
 
 async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time(
     stand: Stand,
 ) -> None:
     stand.hang_listen = stand.connections.hold_listen = asyncio.Event()
-    driver = stand.listen()
-    driver.query_timeout = 0.05
+    # The deadline of the first LISTEN, which the facade took from query_timeout.
+    hold = stand.listen(probe=0.05)
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.on_startup()
+        await hold.start(CHANNEL, 0.05)
 
     (connection,) = stand.connections.made
     assert connection.is_closed()
     assert stand.shut_down == [connection]
-    assert driver.connection is None
+    assert hold.native_connection() is None
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     # An error type the broker already handles, with a text that says what
     # went wrong and holds no connection string.
     assert str(raised.value) == "the first LISTEN got no answer within 0.05 s"
-    await driver.on_shutdown()
+    await hold.stop(0.05)
 
 
 async def test_when_there_is_no_query_timeout__then_the_first_listen_waits(
     stand: Stand,
 ) -> None:
     stand.connections.hold_listen = asyncio.Event()
-    driver = stand.listen()
+    # No deadline, asked for: the default of a driver is 30 seconds.
+    hold = stand.listen(probe=None)
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(driver.on_startup(), 0.1)
+        await asyncio.wait_for(hold.start(CHANNEL, None), 0.1)
 
     assert stand.shut_down == []
     assert stand.connections.made[0].is_closed()

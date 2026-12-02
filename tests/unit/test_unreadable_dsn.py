@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
+from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from tests.helpers import word
 
@@ -106,19 +107,37 @@ def build_query(driver_class: Any, dsn: str) -> Any:
     return driver_class(dsn, "t", columns=[key, Column("v", "TEXT")], primary_key=key)
 
 
+class Listening:
+    """What a listener does with ``dsn`` on the handle of a driver of the port."""
+
+    def __init__(self, driver_class: Any, dsn: str) -> None:
+        self._handle = driver_class().acquire(dsn)
+
+    async def on_startup(self) -> None:
+        """Open the handle, then start the listener: the string is read first."""
+        await self._handle.open()
+        await self._handle.listener(
+            Identifier.parse("channel", what="channel name"),
+        ).start()
+
+    async def on_shutdown(self) -> None:
+        """Give the handle back."""
+        await self._handle.release(timeout=None)
+
+
 def build_listen(driver_class: Any, dsn: str) -> Any:
-    """A listen driver for ``dsn``; nothing connects until it starts."""
-    return driver_class(dsn, "channel")
+    """A listener for ``dsn``; nothing connects until it starts."""
+    return Listening(driver_class, dsn)
 
 
 # (extra, class, how to build it, the method that reads the string, side).
 SIDES = [
     ("asyncpg", "AsyncpgDriver", build_query, "__aenter__", "query"),
-    ("asyncpg", "AsyncpgListenDriver", build_listen, "on_startup", "listen"),
+    ("asyncpg", "AsyncpgPortDriver", build_listen, "on_startup", "listen"),
     ("psycopg", "PsycopgDriver", build_query, "__aenter__", "query"),
-    ("psycopg", "PsycopgListenDriver", build_listen, "on_startup", "listen"),
+    ("psycopg", "PsycopgPortDriver", build_listen, "on_startup", "listen"),
     ("psqlpy", "PsqlpyDriver", build_query, "__aenter__", "query"),
-    ("psqlpy", "PsqlpyListenDriver", build_listen, "on_startup", "listen"),
+    ("psqlpy", "PsqlpyPortDriver", build_listen, "on_startup", "listen"),
 ]
 
 # What each parser refuses on top of the shared check: asyncpg reads URLs
@@ -151,10 +170,17 @@ KEY_VALUE = {
 }
 
 
-def import_driver(extra: str) -> ModuleType:
-    """Import the driver module of ``extra``, skipping when the extra is missing."""
+def import_driver(extra: str, *, port: bool = False) -> ModuleType:
+    """
+    Import the driver module of ``extra``, skipping when the extra is missing.
+
+    Args:
+        extra: the driver's extra.
+        port: the adapter of the port, instead of the query facade.
+    """
     pytest.importorskip(extra)
-    return importlib.import_module(f"taskiq_postgresql.drivers._{extra}")
+    suffix = "_port" if port else ""
+    return importlib.import_module(f"taskiq_postgresql.drivers._{extra}{suffix}")
 
 
 def assert_nothing_leaked(
@@ -203,7 +229,8 @@ async def test_when_the_string_cannot_be_read__then_the_error_is_fixed_and_empty
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     halves = (word(), word())
-    driver = build(getattr(import_driver(extra), class_name), make_dsn(*halves))
+    module = import_driver(extra, port=class_name.endswith("PortDriver"))
+    driver = build(getattr(module, class_name), make_dsn(*halves))
 
     with (
         caplog.at_level(logging.DEBUG),

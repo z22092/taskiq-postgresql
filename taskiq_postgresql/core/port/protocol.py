@@ -12,7 +12,7 @@ each payload, and ``None`` after ``idle`` seconds without one, so that the
 health check loop lives in the core (``health.notifications``) instead of in
 each driver.
 
-``timeout`` of ``stop`` and ``ping`` is optional, since a driver's
+``timeout`` of ``stop``, ``ping`` and ``release`` is optional, since a driver's
 ``query_timeout`` can be ``None``, which means no deadline.
 """
 
@@ -101,7 +101,7 @@ class Handle(Protocol):
         """Build a listener for ``channel``."""
         ...
 
-    async def release(self, *, timeout: float) -> None:
+    async def release(self, *, timeout: Optional[float]) -> None:
         """Let go of the handle; the last holder closes the pool."""
         ...
 

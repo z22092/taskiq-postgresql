@@ -125,7 +125,7 @@ class PsycopgPortDriver(DefaultCodec, DriverBase):
     def __init__(
         self,
         listen_options: Optional[dict[str, Any]] = None,
-        listen_probe_timeout: Optional[float] = None,
+        listen_probe_timeout: Optional[float] = 30.0,
         **pool_options: Any,
     ) -> None:
         """
@@ -136,7 +136,7 @@ class PsycopgPortDriver(DefaultCodec, DriverBase):
                 connection of a listener.
             listen_probe_timeout: seconds the first ``LISTEN`` of a listener
                 may take before its connection is given up; ``None`` waits
-                with no deadline.
+                with no deadline. 30 seconds by default.
             **pool_options: options of ``AsyncConnectionPool``.
         """
         super().__init__()

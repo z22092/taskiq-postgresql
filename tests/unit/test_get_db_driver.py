@@ -6,21 +6,15 @@ from typing import Any, Callable
 
 import pytest
 
-from taskiq_postgresql.utils import get_db_driver, get_db_listen_driver
+from taskiq_postgresql.utils import get_db_driver
 
 Lookup = Callable[[Any], type]
 
-LOOKUPS = [
-    pytest.param(get_db_driver, id="query"),
-    pytest.param(get_db_listen_driver, id="listen"),
-]
+LOOKUPS = [pytest.param(get_db_driver, id="query")]
 CLASS_NAMES = {
     (get_db_driver, "asyncpg"): "AsyncpgDriver",
     (get_db_driver, "psqlpy"): "PsqlpyDriver",
     (get_db_driver, "psycopg"): "PsycopgDriver",
-    (get_db_listen_driver, "asyncpg"): "AsyncpgListenDriver",
-    (get_db_listen_driver, "psqlpy"): "PsqlpyListenDriver",
-    (get_db_listen_driver, "psycopg"): "PsycopgListenDriver",
 }
 
 

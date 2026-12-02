@@ -529,7 +529,7 @@ def pool_is_open(component: Component) -> bool:
 
 def listen_is_open(broker: PostgresqlBroker) -> bool:
     """Whether ``broker`` holds an open ``LISTEN`` connection."""
-    return getattr(broker.listen_driver, "connection", None) is not None
+    return broker._store.listen_connection() is not None
 
 
 def run_migrations_flag(component: Component) -> bool:
@@ -544,7 +544,7 @@ def connection_string_of(component: Component) -> str:
 
 def listen_connection_string_of(broker: PostgresqlBroker) -> str:
     """The connection string the broker's ``LISTEN`` connection uses."""
-    return broker.listen_driver.connection_string
+    return broker._store._listen_dsn
 
 
 def pool_options(component: Component) -> dict[str, Any]:
@@ -554,7 +554,7 @@ def pool_options(component: Component) -> dict[str, Any]:
 
 def listen_options(broker: PostgresqlBroker) -> dict[str, Any]:
     """The options the broker hands its ``LISTEN`` connection."""
-    return dict(broker.listen_driver.connection_kwargs)
+    return dict(broker._listen_driver._listen_options)  # type: ignore[attr-defined]
 
 
 def driver_class_name(component: Component) -> str:
@@ -584,8 +584,8 @@ def recovery_settings(broker: PostgresqlBroker) -> dict[str, float]:
     """The recovery settings the broker handed its query and ``LISTEN`` drivers."""
     return {
         "query_timeout": broker.driver.query_timeout,
-        "listen_health_check_interval": broker.listen_driver.health_check_interval,
-        "listen_query_timeout": broker.listen_driver.query_timeout,
+        "listen_health_check_interval": broker._store._health_check_interval,
+        "listen_query_timeout": broker._store._query_timeout,
     }
 
 
@@ -598,8 +598,10 @@ async def open_and_close_pool(component: Component) -> None:
 
 async def open_and_close_listen(broker: PostgresqlBroker) -> None:
     """Open the ``LISTEN`` connection with the options the broker holds, close it."""
-    await broker.listen_driver.on_startup()
-    await broker.listen_driver.on_shutdown()
+    # Not started, so the store has not been told the connection string yet.
+    broker._store.bind(broker.dsn)
+    await broker._store.listen_start(broker._channel)
+    await broker._store.listen_stop()
 
 
 async def listen_backends(dsn: str, channel: str) -> list[int]:

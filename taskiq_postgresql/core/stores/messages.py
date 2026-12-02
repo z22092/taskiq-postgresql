@@ -1,9 +1,11 @@
-"""The message store: the broker's table, reached through its query driver."""
+"""The broker's table, through its query driver, and its channel, through the port."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
+from taskiq_postgresql.core.port.hold import ListenHold
 from taskiq_postgresql.core.sql.catalog import (
     ClaimByIdQuery,
     ClaimColumns,
@@ -17,11 +19,15 @@ from taskiq_postgresql.core.stores.port_calls import (
     fetch_rows,
 )
 from taskiq_postgresql.core.stores.schema import TableStore
+from taskiq_postgresql.exceptions import DatabaseConnectionError
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from taskiq import BrokerMessage
 
     from taskiq_postgresql.broker import Table
+    from taskiq_postgresql.core.port.protocol import Driver
     from taskiq_postgresql.core.sql import Statement
     from taskiq_postgresql.core.sql.catalog import Column
     from taskiq_postgresql.core.sql.identifier import Identifier
@@ -38,7 +44,12 @@ class MessageStore(TableStore):
         claim_by_id_statement: The claim of the message a NOTIFY named.
     """
 
-    def __init__(self, schema: SchemaStore, table: Table) -> None:
+    def __init__(
+        self,
+        schema: SchemaStore,
+        table: Table,
+        listen_driver_of: Optional[Callable[[], Driver]] = None,
+    ) -> None:
         """
         Build the claim statements of the table.
 
@@ -49,9 +60,18 @@ class MessageStore(TableStore):
         Args:
             schema: The store of the table.
             table: The columns of the broker's table.
+            listen_driver_of: Returns the driver of the port that listens, which
+                is read at each start so that a driver a broker is given
+                instead is the one used. Without it the store cannot listen.
         """
         super().__init__(schema)
         self._table = table
+        self._listen_driver_of = listen_driver_of
+        # Empty until bound: a callable DSN is resolved by the broker's startup.
+        self._listen_dsn = ""
+        self._listening: Optional[ListenHold] = None
+        self._query_timeout: Optional[float] = None
+        self._health_check_interval: Optional[float] = None
         identifier = schema.declaration.table
         claim_columns = ClaimColumns(
             channel=table.channel,
@@ -69,14 +89,87 @@ class MessageStore(TableStore):
             returning,
         )
 
-    def configure(self, query_timeout: float) -> None:
+    def configure(
+        self,
+        query_timeout: float,
+        health_check_interval: Optional[float] = None,
+    ) -> None:
         """
-        Hand the driver the broker's query timeout.
+        Hand the query driver and the listener the broker's recovery settings.
 
         Args:
-            query_timeout: Seconds a claim and a close may wait.
+            query_timeout: Seconds a claim, a health check and a close may wait.
+            health_check_interval: Seconds the ``LISTEN`` connection may stay
+                silent before it is checked; ``None`` never checks.
         """
         self.driver.query_timeout = query_timeout
+        self._query_timeout = query_timeout
+        self._health_check_interval = health_check_interval
+
+    def bind(self, dsn: str) -> None:
+        """Point the query driver and the listener at ``dsn``."""
+        super().bind(dsn)
+        self._listen_dsn = dsn
+
+    async def listen_start(self, channel: Identifier) -> None:
+        """
+        Connect and ``LISTEN`` on ``channel``; return once it is in effect.
+
+        The connection has a handle of its own, so the store's pool and the
+        ``LISTEN`` connection are released one by one and the last one closes
+        the driver's pool. A connection that listens already is closed first.
+
+        Args:
+            channel: The channel to listen on.
+
+        Raises:
+            DatabaseConnectionError: If the connection string is missing or
+                unreadable, or the connection or the ``LISTEN`` failed. Nothing
+                is held then.
+            RuntimeError: If the store was built without a driver to listen with.
+        """
+        if self._listen_driver_of is None:
+            msg = "this store has no driver to listen with"
+            raise RuntimeError(msg)
+        await self.listen_stop()
+        listening = ListenHold(self._listen_driver_of(), self._listen_dsn)
+        await listening.start(channel, self._query_timeout)
+        self._listening = listening
+
+    async def listen_stop(self) -> None:
+        """
+        Close the ``LISTEN`` connection; do nothing when there is none.
+
+        It ends once ``query_timeout`` runs out, by force, where the driver can.
+        """
+        listening, self._listening = self._listening, None
+        if listening is not None:
+            await listening.stop(self._query_timeout)
+
+    def listen_connection(self) -> Optional[Any]:
+        """Return the driver's own ``LISTEN`` connection, or ``None`` when closed."""
+        listening = self._listening
+        return None if listening is None else listening.native_connection()
+
+    async def payloads(self) -> AsyncGenerator[str, None]:
+        """
+        Yield the payload of each NOTIFY on the channel, unparsed.
+
+        The connection is checked after ``health_check_interval`` seconds of
+        silence.
+
+        Raises:
+            DatabaseConnectionError: If the connection is not open, was closed
+                or lost, or does not answer the health check.
+        """
+        listening = self._listening
+        if listening is None:
+            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
+        async for payload in listening.payloads(
+            interval=self._health_check_interval,
+            timeout=self._query_timeout,
+        ):
+            yield payload
 
     def _insert_columns(self) -> list[Column]:
         """The columns an insert writes, in the order of its values."""

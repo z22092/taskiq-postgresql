@@ -1,12 +1,11 @@
 """
-The asyncpg facades: a query driver and a listen driver on the port handle.
+The asyncpg query facade on the port handle.
 
-Both are thin: the pool, the dedicated ``LISTEN`` connection and every error
-that names the connection string come from the adapter in
-``taskiq_postgresql.drivers._asyncpg_port``, through the handle of the port
-(``taskiq_postgresql.core.port.handle``). What every driver shares
-(``async with driver``, ``driver.pool``, the startup flow, the listen driver's
-iterator) comes from ``taskiq_postgresql.drivers._facade``; what stays here is
+It is thin: the pool and every error that names the connection string come
+from the adapter in ``taskiq_postgresql.drivers._asyncpg_port``, through the
+handle of the port (``taskiq_postgresql.core.port.handle``). What every query
+driver shares (``async with driver``, ``driver.pool``, the startup flow) comes
+from ``taskiq_postgresql.drivers._facade``; what stays here is
 ``driver.connection()`` over the native connection and the query methods.
 """
 
@@ -25,14 +24,14 @@ from taskiq_postgresql.core.sql.catalog import (
 )
 from taskiq_postgresql.core.stores.startup import Session
 from taskiq_postgresql.drivers import _asyncpg_port
-from taskiq_postgresql.drivers._facade import PortListenFacade, PortQueryFacade
+from taskiq_postgresql.drivers._facade import PortQueryFacade
 from taskiq_postgresql.drivers._params import encode_params
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 
 # connect and create_pool are listed because the adapter looks them up on this
 # module when it makes a connection or a pool, so a test that replaces them
 # here replaces them for it.
-__all__ = ["AsyncpgDriver", "AsyncpgListenDriver", "connect", "create_pool"]
+__all__ = ["AsyncpgDriver", "connect", "create_pool"]
 
 logger = logging.getLogger(__name__)
 
@@ -195,18 +194,3 @@ class AsyncpgDriver(PortQueryFacade[Pool]):
         """Execute a query."""
         async with self, self.connection() as connection:
             return await connection.fetch(query, *values)
-
-
-class AsyncpgListenDriver(PortListenFacade):
-    """Asyncpg listen driver."""
-
-    def _new_port(self) -> _asyncpg_port.AsyncpgPortDriver:
-        # The options as they are now, not as they were when the driver was built.
-        return _asyncpg_port.AsyncpgPortDriver(
-            listen_options=dict(self.connection_kwargs),
-        )
-
-    @property
-    def connection(self) -> Optional[Connection]:
-        """The asyncpg connection that listens, or ``None`` while it is not open."""
-        return self._hold.native_connection()

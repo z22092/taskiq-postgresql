@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import TracebackType
@@ -24,15 +24,15 @@ from taskiq.depends.progress_tracker import TaskProgress, TaskState
 from taskiq.serializers.pickle import PickleSerializer
 from typing_extensions import Self, override
 
-from taskiq_postgresql.abc.driver import ListenDriver, QueryDriver
+from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.core.sql.catalog import Column, notify_statement
+from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.drivers._asyncpg import AsyncpgDriver
 from taskiq_postgresql.exceptions import ResultIsMissingError, SchemaNotReadyError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from tests.helpers import FakeListenDriver as FakePortListener
-from tests.helpers import word
+from tests.helpers import FakeListenDriver, word
 
 DSN = "postgresql://u@localhost/db"
 
@@ -173,26 +173,6 @@ class RecordingDriver(QueryDriver):
             raise self.execute_raises
 
 
-class FakeListenDriver(ListenDriver):
-    """A ``ListenDriver`` that records its start and stop in a shared log."""
-
-    def __init__(self, events: list[str], *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.events = events
-
-    @override
-    async def on_startup(self) -> None:
-        self.events.append("listen.on_startup")
-
-    @override
-    async def on_shutdown(self) -> None:
-        self.events.append("listen.on_shutdown")
-
-    @override
-    def __aiter__(self) -> AsyncIterator[str]:
-        raise NotImplementedError
-
-
 def recording_like(original: QueryDriver) -> RecordingDriver:
     """Build a ``RecordingDriver`` declared exactly as ``original`` is."""
     driver = RecordingDriver(
@@ -211,7 +191,7 @@ def recording_like(original: QueryDriver) -> RecordingDriver:
 
 
 def make_broker() -> tuple[PostgresqlBroker, RecordingDriver, list[str]]:
-    """Build a broker over a ``RecordingDriver`` and a fake LISTEN driver."""
+    """Build a broker over a ``RecordingDriver`` and a fake driver to listen with."""
     with warnings.catch_warnings():
         # A mixed-case channel warns; the fold is what the NOTIFY test pins.
         warnings.simplefilter("ignore")
@@ -219,11 +199,7 @@ def make_broker() -> tuple[PostgresqlBroker, RecordingDriver, list[str]]:
     driver = recording_like(broker.driver)
     events: list[str] = []
     broker.driver = driver
-    broker.listen_driver = FakeListenDriver(
-        events,
-        connection_string=DSN,
-        channel_name="MixedChannel",
-    )
+    broker._listen_driver = FakeListenDriver(events)
     return broker, driver, events
 
 
@@ -428,14 +404,14 @@ async def test_broker_when_the_listen_start_fails__then_the_close_error_is_typed
     broker, driver, _ = make_broker()
     error = SchemaNotReadyError("listen failed")
 
-    async def failing_listen_start() -> None:
+    async def failing_listen_start(channel: Identifier) -> None:
         raise error
 
     async def failing_listen_close() -> None:
         raise LeakyCloseError(f"could not close {LEAKY_DSN}")
 
-    broker.listen_driver.on_startup = failing_listen_start  # type: ignore[method-assign]
-    broker.listen_driver.on_shutdown = failing_listen_close  # type: ignore[method-assign]
+    broker._store.listen_start = failing_listen_start  # type: ignore[method-assign]
+    broker._store.listen_stop = failing_listen_close  # type: ignore[method-assign]
 
     with caplog.at_level(logging.WARNING), pytest.raises(SchemaNotReadyError) as raised:
         await broker.startup()
@@ -673,17 +649,20 @@ async def test_broker_when_it_starts__then_the_driver_is_set_up_first() -> None:
 @pytest.mark.anyio
 async def test_broker_when_it_shuts_down__then_both_drivers_are_closed() -> None:
     broker, driver, events = make_broker()
+    # Started first: what never listened has no connection to close, so the
+    # listener is told to stop only when there is one.
+    await broker.startup()
 
     await broker.shutdown()
 
-    assert driver.calls == [("on_shutdown", (), {})]
-    assert events == ["listen.on_shutdown"]
+    assert driver.calls == [("on_startup", (), {}), ("on_shutdown", (), {})]
+    assert events == ["listen.on_startup", "listen.on_shutdown"]
 
 
 @pytest.mark.anyio
 async def test_the_broker_listens_through_its_store() -> None:
     broker, _, _ = make_broker()
-    port = FakePortListener()
+    port = FakeListenDriver()
     broker._listen_driver = port
     store = broker._store
     store.bind(DSN)

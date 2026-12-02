@@ -1,12 +1,11 @@
 """
-The psycopg facades: a query driver and a listen driver on the port handle.
+The psycopg query facade on the port handle.
 
-Both are thin: the pool, the dedicated ``LISTEN`` connection and every error
-that names the connection string come from the adapter in
-``taskiq_postgresql.drivers._psycopg_port``, through the handle of the port
-(``taskiq_postgresql.core.port.handle``). What every driver shares
-(``async with driver``, ``driver.pool``, the startup flow, the listen driver's
-iterator) comes from ``taskiq_postgresql.drivers._facade``; what stays here is
+It is thin: the pool and every error that names the connection string come
+from the adapter in ``taskiq_postgresql.drivers._psycopg_port``, through the
+handle of the port (``taskiq_postgresql.core.port.handle``). What every query
+driver shares (``async with driver``, ``driver.pool``, the startup flow) comes
+from ``taskiq_postgresql.drivers._facade``; what stays here is
 ``driver.connection()`` over the native connection and the query methods.
 """
 
@@ -30,12 +29,12 @@ from taskiq_postgresql.core.sql.catalog import (
 )
 from taskiq_postgresql.core.stores.startup import Session
 from taskiq_postgresql.drivers import _psycopg_port
-from taskiq_postgresql.drivers._facade import PortListenFacade, PortQueryFacade
+from taskiq_postgresql.drivers._facade import PortQueryFacade
 from taskiq_postgresql.drivers._params import encode_params
 from taskiq_postgresql.drivers._psycopg_port import sql
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 
-__all__ = ["PsycopgDriver", "PsycopgListenDriver"]
+__all__ = ["PsycopgDriver"]
 
 
 async def _fetch_value(
@@ -280,20 +279,3 @@ class PsycopgDriver(PortQueryFacade[AsyncConnectionPool]):
             if cursor.rownumber is not None:
                 return await cursor.fetchall()
             return []
-
-
-class PsycopgListenDriver(PortListenFacade):
-    """Psycopg listen driver."""
-
-    def _new_port(self) -> _psycopg_port.PsycopgPortDriver:
-        # The options and the deadline as they are now, not as they were when
-        # the driver was built.
-        return _psycopg_port.PsycopgPortDriver(
-            listen_options=dict(self.connection_kwargs),
-            listen_probe_timeout=self.query_timeout,
-        )
-
-    @property
-    def connection(self) -> Optional[AsyncConnection[TupleRow]]:
-        """The psycopg connection that listens, or ``None`` while it is not open."""
-        return self._hold.native_connection()
