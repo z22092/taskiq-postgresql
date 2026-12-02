@@ -27,7 +27,7 @@ from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.messages import MessageStore
 from taskiq_postgresql.core.stores.results import ResultStore
 from taskiq_postgresql.core.stores.schedules import ScheduleStore
-from taskiq_postgresql.core.stores.schema import SchemaStore
+from taskiq_postgresql.core.stores.schema import SchemaStore, schema_store
 from taskiq_postgresql.core.stores.startup import Session
 from taskiq_postgresql.drivers._facade import PortQueryFacade
 from taskiq_postgresql.drivers._params import decode_value, encode_value
@@ -38,6 +38,7 @@ from tests.helpers import build_component
 Call = tuple[str, tuple[object, ...]]
 Answer = Callable[[Statement, tuple[object, ...]], list[Row]]
 
+FAKE_DSN = "postgresql://u@localhost/db"
 QUERY_TIMEOUT = 2.5
 # Not the query timeout, so a test can tell which of the two a call used.
 LEASE_TIMEOUT = 4.5
@@ -81,6 +82,50 @@ def store_over(held: list[FakeFacade]) -> Any:
     kind = cast("ComponentKind", facade.kind)
     schema = SchemaStore(kind, TableDeclaration.of_driver(facade), lambda: held[0])
     return stores[kind](schema, facade.component_table)
+
+
+def port_store(
+    held: list[FakePort],
+    kind: str = "result_backend",
+    table_name: str = "jobs",
+    *,
+    run_migrations: bool = False,
+    query_timeout: Optional[float] = QUERY_TIMEOUT,
+) -> Any:
+    """
+    Build the store of a component of ``kind`` over the driver ``held[0]``.
+
+    The driver is read from ``held`` at each use, as a component does, so a test
+    swaps it by replacing ``held[0]``. The store is the message, result or
+    schedule store of the kind, on the table the component of that kind
+    declares; its link has no connection string but ``FAKE_DSN``.
+
+    Args:
+        held: One driver; a test replaces it to swap the driver.
+        kind: The component kind.
+        table_name: The table the component declares.
+        run_migrations: Whether a start creates what the table lacks.
+        query_timeout: What the link's ``query_timeout`` is.
+
+    Returns:
+        The store; its schema store is ``store.schema`` and its link
+        ``store.link``.
+    """
+    stores = {
+        "broker": MessageStore,
+        "result_backend": ResultStore,
+        "scheduler_source": ScheduleStore,
+    }
+    component = build_component(kind, table_name=table_name)
+    schema = SchemaStore(
+        cast("ComponentKind", kind),
+        schema_store(component).declaration,
+        lambda: held[0],
+        dsn=FAKE_DSN,
+        run_migrations=run_migrations,
+    )
+    schema.link.query_timeout = query_timeout
+    return stores[kind](schema, component.columns)
 
 
 def catalog_text(schema: TableSchema, steps: int) -> str:
@@ -354,17 +399,17 @@ class FakeFacade(PortQueryFacade[Any]):
     ) -> None:
         # The declaration a component of this kind hands its driver.
         component = build_component(kind, table_name=table_name)
-        real = component.driver
+        declared = schema_store(component).declaration
         super().__init__(
-            real.connection_string,
-            real.table,
-            real.columns,
-            real.primary_key,
-            real.created_at,
-            real.index_columns,
+            component.dsn,
+            declared.table,
+            declared.columns,
+            declared.primary_key,
+            declared.created_at,
+            declared.index_columns,
             run_migrations,
         )
-        self.steps = real.steps
+        self.steps = declared.steps
         self.kind = kind
         self.component_kind = cast("ComponentKind", kind) if with_kind else None
         self.query_timeout = query_timeout

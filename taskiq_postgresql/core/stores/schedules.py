@@ -1,4 +1,4 @@
-"""The schedule store: the scheduler source's table, through its query driver."""
+"""The schedule store: the scheduler source's table, through the driver port."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 class _Statements(NamedTuple):
-    """What the store sends on the port, built for one driver's table."""
+    """What the store sends on the port, built for the component's table."""
 
     rows: Statement
     add: Statement
@@ -36,6 +36,7 @@ class ScheduleStore(TableStore):
         """
         super().__init__(schema)
         self._table = table
+        self._statements = self._build_statements(schema.declaration)
 
     def _build_statements(self, declaration: TableDeclaration) -> _Statements:
         columns = self._table
@@ -57,24 +58,21 @@ class ScheduleStore(TableStore):
             name.
         """
         columns = self._table
-        facade = self._facade()
-        if facade is not None:
-            found = await select_rows(
-                facade,
-                self._prepared(self._build_statements).rows,
-                [],
-                # The stored schedule as the adapter read it: asyncpg hands
-                # JSONB back as text, and the source reads it from there.
-                decode=False,
-            )
-            return [
-                {
-                    columns.primary_key.name: row[columns.primary_key.name],
-                    columns.schedule.name: row[columns.schedule.name],
-                }
-                for row in found
-            ]
-        return await self.driver.select([columns.primary_key, columns.schedule])
+        found = await select_rows(
+            self.link,
+            self._statements.rows,
+            [],
+            # The stored schedule as the adapter read it: asyncpg hands JSONB
+            # back as text, and the source reads it from there.
+            decode=False,
+        )
+        return [
+            {
+                columns.primary_key.name: row[columns.primary_key.name],
+                columns.schedule.name: row[columns.schedule.name],
+            }
+            for row in found
+        ]
 
     async def add(self, schedule_id: Any, task_name: str, schedule_json: str) -> None:
         """
@@ -85,20 +83,9 @@ class ScheduleStore(TableStore):
             task_name: The task it runs.
             schedule_json: The schedule as JSON.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            await execute_statement(
-                facade,
-                statements.add,
-                [schedule_id, task_name, schedule_json],
-            )
-            return
-        columns = self._table
-        # Without ``returning``, as the source has always called it and every
-        # bundled driver defaults it, though the abstract signature has none.
-        await self.driver.insert(  # ty: ignore[missing-argument]
-            [columns.primary_key, columns.task_name, columns.schedule],
+        await execute_statement(
+            self.link,
+            self._statements.add,
             [schedule_id, task_name, schedule_json],
         )
 
@@ -109,9 +96,4 @@ class ScheduleStore(TableStore):
         Args:
             schedule_id: The id of the schedule.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            await execute_statement(facade, statements.delete, [schedule_id])
-            return
-        await self.driver.delete(self._table.primary_key, schedule_id)
+        await execute_statement(self.link, self._statements.delete, [schedule_id])

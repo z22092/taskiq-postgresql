@@ -10,7 +10,6 @@ from taskiq.abc.serializer import TaskiqSerializer
 from taskiq.depends.progress_tracker import TaskProgress, TaskState
 from taskiq.serializers.pickle import PickleSerializer
 
-from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     Column,
@@ -23,7 +22,7 @@ from taskiq_postgresql.core.sql.catalog import (
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.results import ResultStore
-from taskiq_postgresql.core.stores.schema import SchemaStore, build_driver
+from taskiq_postgresql.core.stores.schema import SchemaStore, resolve_driver
 from taskiq_postgresql.utils import (
     Dsn,
     dsn_before_startup,
@@ -179,8 +178,6 @@ def _describe_failure(error: Exception) -> str:
 class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
     """Result backend for TaskIQ based on Asyncpg."""
 
-    pg_backend: QueryDriver
-
     def __init__(
         self,
         dsn: Dsn,
@@ -276,16 +273,15 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
             index_columns=[self.columns.primary_key],
             steps=results_steps(table.configured, self.columns),
         )
-        self.driver = build_driver(
-            "result_backend",
-            declaration,
-            driver,
-            dsn_before_startup(dsn),
-            run_migrations=run_migrations,
-            **connect_kwargs,
-        )
+        self.driver = resolve_driver(driver, **connect_kwargs)
         self._store = ResultStore(
-            SchemaStore("result_backend", declaration, lambda: self.driver),
+            SchemaStore(
+                "result_backend",
+                declaration,
+                lambda: self.driver,
+                dsn=dsn_before_startup(dsn),
+                run_migrations=run_migrations,
+            ),
             self.columns,
         )
 
@@ -313,8 +309,7 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
             TypeError: if the DSN callable returns ``None`` or an empty
                 string.
             SchemaNotReadyError: with ``run_migrations=False``, if the table
-                or one of its columns is missing; see
-                ``QueryDriver.on_startup``.
+                or one of its columns is missing.
         """
         # Binds again here, for a driver swapped in after the constructor.
         self._store.bind(self.dsn)

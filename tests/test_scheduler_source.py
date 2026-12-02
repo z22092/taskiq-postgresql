@@ -537,10 +537,10 @@ async def test_when_a_row_is_not_json__then_it_is_skipped(
     scheduler = PostgresqlSchedulerSource("postgresql://postgres@localhost:5432/x")
     row_id = uuid.uuid4()
 
-    async def select(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    async def rows() -> list[dict[str, Any]]:
         return [{"id": row_id, "schedule": "{not json"}]
 
-    monkeypatch.setattr(scheduler.driver, "select", select)
+    monkeypatch.setattr(scheduler._store, "rows", rows)
 
     with caplog.at_level(logging.WARNING):
         assert await scheduler.get_schedules() == []

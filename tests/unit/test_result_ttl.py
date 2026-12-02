@@ -2,9 +2,9 @@
 Deleting old results, without a database.
 
 The options the backend accepts at construction, and the timer that runs
-``cleanup()``. The calls ``cleanup()`` itself makes on its driver are pinned
-with the other driver calls, in ``test_component_driver_calls.py``; the timer
-runs here over the same recording driver.
+``cleanup()``. The statements ``cleanup()`` itself sends are pinned with the
+other statements the components send, in ``test_component_driver_calls.py``;
+the timer runs here over the same stand-in of the driver port.
 """
 
 import asyncio
@@ -16,11 +16,14 @@ from typing import Any
 
 import pytest
 
+from taskiq_postgresql.core.stores.schema import schema_store
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
+from tests.unit.fake_port import FakePort, catalog_text
 from tests.unit.test_component_driver_calls import (
     CLEANED,
     RESULTS_LOGGER,
-    RecordingDriver,
+    answer_catalog,
+    catalog_statement,
     fetches,
     make_result_backend,
 )
@@ -183,12 +186,21 @@ def with_clock(monkeypatch: pytest.MonkeyPatch, runs: int) -> FakeClock:
 
 def timer_backend(
     **options: Any,
-) -> tuple[PostgresqlResultBackend[Any], RecordingDriver]:
+) -> tuple[PostgresqlResultBackend[Any], FakePort]:
     """A backend with a ttl and an interval, over a driver that answers."""
     options = {"result_ttl": 60, "cleanup_interval": 10, **options}
-    backend, driver = make_result_backend(**options)
-    driver.fetch_row_returns = dict(CLEANED)
-    return backend, driver
+    backend, port = make_result_backend(**options)
+    schema = schema_store(backend).schema
+    read = catalog_statement(backend)
+
+    def answer(statement: Any, params: Any) -> list[dict[str, Any]]:
+        # The startup reads the catalog; every other statement is a cleanup.
+        if statement.text == read:
+            return [{"catalog": catalog_text(schema, len(schema.steps))}]
+        return [dict(CLEANED)]
+
+    port.connection_.answer = answer
+    return backend, port
 
 
 @pytest.mark.anyio
@@ -196,14 +208,14 @@ async def test_the_timer_when_it_starts__then_it_waits_a_jitter_then_the_interva
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = with_clock(monkeypatch, runs=3)
-    backend, driver = timer_backend()
+    backend, port = timer_backend()
 
     await backend.startup()
     await until(lambda: clock.parked)
 
     # The first wait is the jitter, within the interval; then the interval.
     assert clock.delays == [5.0, 10.0, 10.0, 10.0]
-    assert fetches(driver) == 3  # noqa: PLR2004
+    assert fetches(backend, port) == 3  # noqa: PLR2004
     await backend.shutdown()
 
 
@@ -235,17 +247,18 @@ async def test_the_timer_when_a_run_fails__then_it_logs_the_type_and_goes_on(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = with_clock(monkeypatch, runs=2)
-    backend, driver = timer_backend()
-    driver.fetch_row_raises = RuntimeError("postgresql://user:hunter2@host/db")
+    backend, port = timer_backend()
 
     with caplog.at_level(logging.INFO, logger=RESULTS_LOGGER):
         await backend.startup()
-        await until(lambda: fetches(driver) == 1)
-        driver.fetch_row_raises = None
+        # Set once the startup read the catalog; the timer has not run yet.
+        port.connection_.error = RuntimeError("postgresql://user:hunter2@host/db")
+        await until(lambda: fetches(backend, port) == 1)
+        port.connection_.error = None
         await until(lambda: clock.parked)
         await backend.shutdown()
 
-    assert fetches(driver) == 2  # noqa: PLR2004
+    assert fetches(backend, port) == 2  # noqa: PLR2004
     failures = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(failures) == 1
     assert "RuntimeError" in failures[0].getMessage()
@@ -277,29 +290,31 @@ async def test_the_timer_when_the_backend_shuts_down__then_it_stops_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = with_clock(monkeypatch, runs=1)
-    backend, driver = timer_backend()
+    backend, port = timer_backend()
     await backend.startup()
     await until(lambda: clock.parked)
     task = backend._cleanup_task
     assert task is not None
     stopped_when_closed: list[bool] = []
-    original = driver.on_shutdown
+    original = port.handle.release
 
-    async def on_shutdown() -> None:
+    async def release(*, timeout: Any) -> None:
         stopped_when_closed.append(task.done())
-        await original()
+        await original(timeout=timeout)
 
-    monkeypatch.setattr(driver, "on_shutdown", on_shutdown)
-    before = fetches(driver)
+    monkeypatch.setattr(port.handle, "release", release)
+    before = fetches(backend, port)
 
     await backend.shutdown()
     for _ in range(20):
         await asyncio.sleep(0)
 
     assert stopped_when_closed == [True]
-    assert fetches(driver) == before
+    assert fetches(backend, port) == before
     assert backend._cleanup_task is None
-    assert driver.calls[-1] == ("on_shutdown", (), {})
+    # The handle is the last thing given back: nothing runs on the pool after.
+    assert port.handle.releases == [None]
+    assert port.events[-1] == "pool.closed"
 
 
 @pytest.mark.anyio
@@ -334,7 +349,8 @@ async def test_the_timer_without_a_ttl_or_an_interval__then_there_is_none(
     options: dict[str, Any],
 ) -> None:
     clock = with_clock(monkeypatch, runs=5)
-    backend, driver = make_result_backend(**options)
+    backend, port = make_result_backend(**options)
+    answer_catalog(backend, port)
     tasks_before = asyncio.all_tasks()
 
     await backend.startup()
@@ -343,7 +359,9 @@ async def test_the_timer_without_a_ttl_or_an_interval__then_there_is_none(
 
     assert asyncio.all_tasks() == tasks_before
     assert clock.delays == []
-    assert driver.calls == [("on_startup", (), {})]
+    # The startup only checks the table: no cleanup statement is sent.
+    assert port.connection_.calls == [(catalog_statement(backend), ())]
+    assert fetches(backend, port) == 0
     await backend.shutdown()
 
 
@@ -381,11 +399,12 @@ async def warning_of(
 ) -> str:
     """Run the timer once over a driver that raises ``error``; return its warning."""
     clock = with_clock(monkeypatch, runs=1)
-    backend, driver = timer_backend()
-    driver.fetch_row_raises = error
+    backend, port = timer_backend()
 
     with caplog.at_level(logging.INFO, logger=RESULTS_LOGGER):
         await backend.startup()
+        # Set once the startup read the catalog; the timer has not run yet.
+        port.connection_.error = error
         await until(lambda: clock.parked)
         await backend.shutdown()
 
@@ -521,7 +540,7 @@ async def test_shutdown_when_the_wait_for_the_timer_raises__then_the_pool_is_clo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = with_clock(monkeypatch, runs=0)
-    backend, driver = timer_backend()
+    backend, port = timer_backend()
     await backend.startup()
     await until(lambda: clock.parked)
 
@@ -534,7 +553,9 @@ async def test_shutdown_when_the_wait_for_the_timer_raises__then_the_pool_is_clo
     with pytest.raises(RuntimeError, match="Event loop is closed"):
         await backend.shutdown()
 
-    assert driver.calls[-1] == ("on_shutdown", (), {})
+    assert port.handle.releases == [None]
+    assert port.handle.holders == 0
+    assert port.events[-1] == "pool.closed"
     assert backend._cleanup_task is None
 
 
@@ -543,7 +564,7 @@ async def test_shutdown_when_it_is_cancelled_while_it_waits__then_the_pool_is_cl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = with_clock(monkeypatch, runs=0)
-    backend, driver = timer_backend()
+    backend, port = timer_backend()
     await backend.startup()
     await until(lambda: clock.parked)
     waiting = asyncio.Event()
@@ -560,4 +581,6 @@ async def test_shutdown_when_it_is_cancelled_while_it_waits__then_the_pool_is_cl
     with pytest.raises(asyncio.CancelledError):
         await stopping
 
-    assert driver.calls[-1] == ("on_shutdown", (), {})
+    assert port.handle.releases == [None]
+    assert port.handle.holders == 0
+    assert port.events[-1] == "pool.closed"

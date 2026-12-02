@@ -52,6 +52,9 @@ class AsyncpgPortDriver(DefaultCodec, DriverBase):
 
     name = "asyncpg"
     capabilities = Capabilities(abort=True)
+    # Internal, read by the stores with getattr: asyncpg's acquire timeout is
+    # also the budget a cancelled query gets, so a lend waits query_timeout.
+    lease_follows_query_timeout = True
 
     def __init__(
         self,

@@ -99,6 +99,9 @@ class PsqlpyPortDriver(DriverBase):
 
     name = "psqlpy"
     capabilities = Capabilities(abort=False)
+    # Internal, read by the stores with getattr: psqlpy binds a value only once
+    # it is shaped, so a read's values are encoded before the lend.
+    encodes_before_lend = True
 
     def __init__(
         self,

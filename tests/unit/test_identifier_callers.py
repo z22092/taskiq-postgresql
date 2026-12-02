@@ -23,7 +23,7 @@ from taskiq_postgresql.migrations import (
     collect_schemas,
     table_schema,
 )
-from tests.helpers import FakeListenPort
+from tests.unit.fake_port import FakePort
 
 DSN = "postgresql://unused"
 
@@ -95,15 +95,15 @@ async def test_the_listener_receives_the_folded_channel() -> None:
         # The broker warns where the user wrote a mixed-case name.
         warnings.simplefilter("ignore")
         broker = PostgresqlBroker(DSN, channel_name="Jobs_Mixed")
-    port = FakeListenPort()
-    broker._listen_driver = port
+    port = FakePort()
+    broker.driver = port
     broker._store.bind(DSN)
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         await broker._store.listen_start(broker._channel)
 
-    (listener,) = port.listeners
+    (listener,) = port.handle.listeners
     assert listener.channel == Identifier.parse(
         "Jobs_Mixed",
         what="channel name",

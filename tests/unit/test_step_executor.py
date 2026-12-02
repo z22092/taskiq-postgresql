@@ -1,9 +1,8 @@
 """
-The step executor: one list of steps, run through a session or through the port.
+The step executor: one list of steps, run through the port.
 
-A step added to a table's declaration later must run on both runners with no
-other change, and the text each runner sends must be the text the migration
-description holds.
+A step added to a table's declaration later must run with no other change, and
+the text the runner sends must be the text the migration description holds.
 """
 
 from __future__ import annotations
@@ -18,11 +17,13 @@ from taskiq_postgresql.core.sql import Script
 from taskiq_postgresql.core.sql.catalog import (
     Column,
     DeclaredStep,
+    MigrationLockQuery,
     declared_step_script,
     declared_step_typed_script,
 )
 from taskiq_postgresql.core.stores import startup
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.core.stores.schema import schema_store
 from tests.helpers import build_component
 from tests.unit.fake_port import FakeConnection, FakePort
 
@@ -30,36 +31,14 @@ KINDS = ["broker", "result_backend", "scheduler_source"]
 Calls = list[tuple[str, tuple[Any, ...]]]
 
 
-class RecordingSession:
-    """What a driver lends a ``Session`` of: it records what it is sent."""
-
-    def __init__(self) -> None:
-        self.executed: Calls = []
-
-    async def fetch_value(self, query: str, *values: Any) -> Any:
-        """Fail: the executor reads nothing."""
-        raise AssertionError("no query is expected")
-
-    async def execute(self, query: str, *values: Any) -> Any:
-        """Record the statement and its values."""
-        self.executed.append((query, values))
-
-
 def declaration_of(kind: str) -> tuple[TableDeclaration, migrations.TableSchema]:
-    driver = build_component(kind, table_name="jobs").driver
-    return TableDeclaration.of_driver(driver), migrations.table_schema(driver)
+    store = schema_store(build_component(kind, table_name="jobs"))
+    return store.declaration, store.schema
 
 
-def lock_of(kind: str) -> tuple[str, tuple[str, ...]]:
-    lock = build_component(kind, table_name="jobs").driver.migration_lock_query
+def lock_of(declaration: TableDeclaration) -> tuple[str, tuple[str, ...]]:
+    lock = MigrationLockQuery(declaration.table)
     return lock.make_query(), tuple(lock.params())
-
-
-async def run_on_session(declaration: TableDeclaration) -> Calls:
-    session = RecordingSession()
-    runner = startup._SessionRunner(cast("startup.Session", session))
-    await startup._run_steps(declaration, runner)
-    return session.executed
 
 
 async def run_on_port(declaration: TableDeclaration) -> Calls:
@@ -97,7 +76,7 @@ async def test_both_runners_send_the_lock_the_tables_and_every_step(kind: str) -
     declaration, schema = declaration_of(kind)
     create, *indexes = schema.steps[0].statements
     expected = [
-        lock_of(kind),
+        lock_of(declaration),
         (create, ()),
         ("\n".join(f"{statement};" for statement in indexes), ()),
         *(
@@ -106,7 +85,6 @@ async def test_both_runners_send_the_lock_the_tables_and_every_step(kind: str) -
         ),
     ]
 
-    assert await run_on_session(declaration) == expected
     assert await run_on_port(declaration) == expected
 
 
@@ -119,13 +97,11 @@ async def test_a_step_added_to_the_declaration_runs_last_on_both_runners(
     extra = DeclaredStep(added_columns=[Column("extra", "TEXT", nullable=True)])
     longer = dataclasses.replace(declaration, steps=[*declaration.steps, extra])
 
-    before = await run_on_session(declaration)
-    on_session = await run_on_session(longer)
+    before = await run_on_port(declaration)
     on_port = await run_on_port(longer)
 
-    assert on_session == on_port
-    assert on_session[:-1] == before
-    assert on_session[-1] == (declared_step_script(declaration.table, extra), ())
+    assert on_port[:-1] == before
+    assert on_port[-1] == (declared_step_script(declaration.table, extra), ())
 
 
 @pytest.mark.anyio
@@ -139,5 +115,4 @@ async def test_a_step_that_declares_nothing_runs_nothing_on_either_runner(
         steps=[*declaration.steps, DeclaredStep()],
     )
 
-    assert await run_on_session(padded) == await run_on_session(declaration)
     assert await run_on_port(padded) == await run_on_port(declaration)

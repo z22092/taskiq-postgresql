@@ -1,12 +1,13 @@
 """
-A value no driver can bind raises the same type on the port as it does today.
+A value no driver can bind raises the same type through a store as on the port.
 
 ``not-a-uuid`` is no value for the result backend's ``UUID`` key. What each
 driver does with it differs (asyncpg and psycopg let the server refuse it,
 psqlpy fails while it shapes the bind, inside the lend for a write and before it
 for a read), and the stores must not change that: a caller that catches the type
-of today keeps catching it. The run of today is the oracle, so no type is
-written down here; each test runs an operation both ways and compares.
+keeps catching it. The oracle is the same statement and values sent straight to
+a connection lent by the component's driver, so no type is written down here;
+each test runs an operation both ways and compares.
 """
 
 from typing import Any, Awaitable, Callable
@@ -14,7 +15,7 @@ from typing import Any, Awaitable, Callable
 import pytest
 from taskiq import TaskiqResult
 
-from taskiq_postgresql.core.port.facade import port_of
+from taskiq_postgresql.core.port.codec import binds
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 
 pytestmark = pytest.mark.anyio
@@ -32,24 +33,43 @@ OPERATIONS: dict[str, Callable[[PostgresqlResultBackend[Any]], Awaitable[Any]]] 
 }
 
 
+def statement_of(backend: PostgresqlResultBackend[Any], operation: str) -> Any:
+    """Return the statement and the values the store sends for ``operation``."""
+    statements = backend._store._statements
+    data = b"data"
+    return {
+        "set_result": (statements.set, [BAD_ID, data]),
+        "is_result_ready": (statements.exists, [BAD_ID]),
+        "get_result": (statements.get, [BAD_ID]),
+        "get_progress": (statements.get_progress, [BAD_ID]),
+    }[operation]
+
+
 async def raised_by(
     backend: PostgresqlResultBackend[Any],
     operation: str,
-    monkeypatch: pytest.MonkeyPatch,
     *,
     path: str,
 ) -> type[BaseException]:
-    """Run ``operation`` on the way ``path`` names and return what it raised."""
-    with monkeypatch.context() as patch:
-        if path == "today":
-            # An instance attribute that names the class's own method: the
-            # legacy path, as ``test_path_characterization`` forces it.
-            patch.setattr(backend.driver, "select", backend.driver.select)
-            assert port_of(backend.driver) is None
-        else:
-            assert port_of(backend.driver) is backend.driver
-        with pytest.raises(Exception) as raised:
+    """Run ``operation`` the way ``path`` names and return what it raised."""
+    with pytest.raises(Exception) as raised:
+        if path == "store":
             await OPERATIONS[operation](backend)
+        else:
+            statement, values = statement_of(backend, operation)
+            link = backend._store.link
+            handle, driver = await link.port_handle()
+            # A select shapes its values ahead of the lend where the driver
+            # wants it, so the error is not the one the lend gives.
+            select = operation in {"get_result", "get_progress"}
+            ahead = (
+                binds(driver, statement, values)
+                if select and link.port_encodes_before_lend
+                else None
+            )
+            async with handle.connection(timeout=link.port_lease_timeout) as lent:
+                args = binds(driver, statement, values) if ahead is None else ahead
+                await lent.fetch(statement, args)
     return type(raised.value)
 
 
@@ -57,9 +77,8 @@ async def raised_by(
 async def test_a_bad_bind__raises_the_same_type_on_the_port_as_today(
     result_backend: PostgresqlResultBackend[Any],
     operation: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    today = await raised_by(result_backend, operation, monkeypatch, path="today")
-    port = await raised_by(result_backend, operation, monkeypatch, path="port")
+    port = await raised_by(result_backend, operation, path="port")
+    store = await raised_by(result_backend, operation, path="store")
 
-    assert port is today
+    assert store is port

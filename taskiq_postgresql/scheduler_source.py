@@ -20,7 +20,7 @@ from taskiq_postgresql.core.sql.catalog import (
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.schedules import ScheduleStore
-from taskiq_postgresql.core.stores.schema import SchemaStore, build_driver
+from taskiq_postgresql.core.stores.schema import SchemaStore, resolve_driver
 from taskiq_postgresql.utils import (
     Dsn,
     dsn_before_startup,
@@ -207,16 +207,15 @@ class PostgresqlSchedulerSource(ScheduleSource):
             created_at=self.columns.created_at,
             index_columns=[self.columns.primary_key, self.columns.task_name],
         )
-        self.driver = build_driver(
-            "scheduler_source",
-            declaration,
-            driver,
-            dsn_before_startup(dsn),
-            run_migrations=run_migrations,
-            **connect_kwargs,
-        )
+        self.driver = resolve_driver(driver, **connect_kwargs)
         self._store = ScheduleStore(
-            SchemaStore("scheduler_source", declaration, lambda: self.driver),
+            SchemaStore(
+                "scheduler_source",
+                declaration,
+                lambda: self.driver,
+                dsn=dsn_before_startup(dsn),
+                run_migrations=run_migrations,
+            ),
             self.columns,
         )
 
@@ -240,8 +239,7 @@ class PostgresqlSchedulerSource(ScheduleSource):
             TypeError: if the DSN callable returns ``None`` or an empty string.
             DatabaseConnectionError: if the connection to the database fails.
             SchemaNotReadyError: with ``run_migrations=False``, if the table
-                or one of its columns is missing; see
-                ``QueryDriver.on_startup``.
+                or one of its columns is missing.
         """
         # Binds again here, for a driver swapped in after the constructor.
         self._store.bind(self.dsn)

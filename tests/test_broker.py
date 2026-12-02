@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import Union
+from typing import Any, Union
 
 import pytest
 from taskiq import AckableMessage, BrokerMessage
@@ -514,17 +514,26 @@ async def test_when_a_claim_fails__then_listen_logs_it_and_retries_at_the_next_s
 ) -> None:
     """A failed claim is logged and tried again one poll_interval later."""
     loop = asyncio.get_running_loop()
-    real_fetch_row = broker.driver.fetch_row
+    real_claim_due = broker._store.claim_due
+    real_claim_by_id = broker._store.claim_by_id
     failures: list[int] = []
 
-    async def claim_failing_once(query: str, *values: object) -> object:
+    def fail_once() -> None:
         if not failures:
             failures.append(1)
             msg = "simulated claim failure"
             raise ConnectionError(msg)
-        return await real_fetch_row(query, *values)
 
-    monkeypatch.setattr(broker.driver, "fetch_row", claim_failing_once)
+    async def claim_due_failing_once(channel: str) -> object:
+        fail_once()
+        return await real_claim_due(channel)
+
+    async def claim_by_id_failing_once(channel: str, message_id: int) -> object:
+        fail_once()
+        return await real_claim_by_id(channel, message_id)
+
+    monkeypatch.setattr(broker._store, "claim_due", claim_due_failing_once)
+    monkeypatch.setattr(broker._store, "claim_by_id", claim_by_id_failing_once)
     await insert_due_later(broker, b"retried", 0.0)
 
     started = loop.time()
@@ -566,17 +575,14 @@ async def test_when_the_notify_fails_after_the_insert__then_kick_returns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The row is committed, so raising would make a retrying caller run it twice."""
-    real_execute = broker.driver.execute
     notifies: list[str] = []
 
-    async def execute_failing_notify(query: str, *values: object) -> object:
-        if "pg_notify" in query:
-            notifies.append(query)
-            msg = "simulated NOTIFY failure"
-            raise ConnectionError(msg)
-        return await real_execute(query, *values)
+    async def failing_notify(channel: object, message_id: object) -> None:
+        notifies.append(f"{channel} {message_id}")
+        msg = "simulated NOTIFY failure"
+        raise ConnectionError(msg)
 
-    monkeypatch.setattr(broker.driver, "execute", execute_failing_notify)
+    monkeypatch.setattr(broker._store, "notify", failing_notify)
     message = immediate_message(b"not-notified")
 
     await broker.kick(message)
@@ -600,24 +606,23 @@ async def test_when_the_insert_fails__then_kick_raises_and_sends_nothing_more(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A driver error on the INSERT reaches the caller; the library does not resend."""
-    real_insert = broker.driver.insert
-    real_execute = broker.driver.execute
+    real_insert = broker._store.insert
+    real_notify = broker._store.notify
     inserts: list[int] = []
     notifies: list[str] = []
 
-    async def counting_insert(*args: object, **kwargs: object) -> object:
+    async def counting_insert(*args: Any, **kwargs: Any) -> object:
         inserts.append(1)
-        return await real_insert(*args, **kwargs)  # type: ignore[arg-type]
+        return await real_insert(*args, **kwargs)
 
-    async def recording_execute(query: str, *values: object) -> object:
-        if "pg_notify" in query:
-            notifies.append(query)
-        return await real_execute(query, *values)
+    async def recording_notify(channel: Any, message_id: Any) -> None:
+        notifies.append(f"{channel} {message_id}")
+        await real_notify(channel, message_id)
 
     # A real error from the server: the table of a 0.4.x release.
     await run_sql(broker, f"ALTER TABLE {broker.table_name} DROP COLUMN channel")
-    monkeypatch.setattr(broker.driver, "insert", counting_insert)
-    monkeypatch.setattr(broker.driver, "execute", recording_execute)
+    monkeypatch.setattr(broker._store, "insert", counting_insert)
+    monkeypatch.setattr(broker._store, "notify", recording_notify)
 
     with pytest.raises(Exception, match='column "channel"'):
         await broker.kick(immediate_message(b"never-stored"))

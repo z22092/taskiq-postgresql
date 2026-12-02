@@ -28,6 +28,8 @@ from tests.helpers import (
     listen_backends,
     listen_is_open,
     pool_is_open,
+    pool_options,
+    swap_pool_options,
     terminate_backends,
     with_sslmode_allow,
 )
@@ -97,10 +99,7 @@ def with_one_pooled_connection(broker: PostgresqlBroker, driver: str) -> None:
         "asyncpg": {"min_size": 1, "max_size": 1},
         "psycopg": {"min_size": 1, "max_size": 1},
     }
-    broker.driver.connection_kwargs = {
-        **broker.driver.connection_kwargs,
-        **sizes[driver],
-    }
+    swap_pool_options(broker, {**pool_options(broker), **sizes[driver]})
 
 
 def messages(caplog: pytest.LogCaptureFixture, level: int, text: str) -> list[str]:
@@ -517,6 +516,10 @@ class StuckHandle:
         self._driver = driver
         self._real = real
 
+    def connection(self, *, timeout: Optional[float]) -> Any:
+        """Lend a connection of the real handle: the queries are not stuck."""
+        return self._real.connection(timeout=timeout)
+
     async def open(self) -> None:
         """Open the real handle."""
         await self._real.open()
@@ -537,6 +540,13 @@ class StuckListenPort:
         self._real = real
         self.name = real.name
         self.capabilities = real.capabilities
+        # The traits the stores read of the driver they run on.
+        self.lease_follows_query_timeout = getattr(
+            real,
+            "lease_follows_query_timeout",
+            False,
+        )
+        self.encodes_before_lend = getattr(real, "encodes_before_lend", False)
         self.reopening = asyncio.Event()
         self.cancelled = False
         self.never = asyncio.Event()
@@ -575,8 +585,11 @@ async def test_when_shutdown_meets_a_reopen_in_progress__then_it_cancels_it(
     try:
         await worker.kick(message_for(b"held"))
         await worker._store.listen_stop()
-        stuck = StuckListenPort(worker._listen_driver)
-        worker._listen_driver = stuck
+        # The store lets the driver go first, so the stuck driver is the one
+        # its next query and the reopening listener ask for a handle.
+        await worker._store.close()
+        stuck = StuckListenPort(worker.driver)
+        worker.driver = stuck
         await asyncio.wait_for(deliveries.__anext__(), timeout=3)
         await asyncio.wait_for(stuck.reopening.wait(), timeout=3)
         readers = set(worker._listen_readers)
@@ -614,8 +627,11 @@ async def test_when_a_reopen_hangs__then_it_is_given_up_after_query_timeout(
     await worker.startup()
     try:
         await worker._store.listen_stop()
-        stuck = StuckListenPort(worker._listen_driver)
-        worker._listen_driver = stuck
+        # The store lets the driver go first, so the stuck driver is the one
+        # its next query and the reopening listener ask for a handle.
+        await worker._store.close()
+        stuck = StuckListenPort(worker.driver)
+        worker.driver = stuck
         listening.append(collect(worker, []))
         await eventually(
             lambda: bool(messages(caplog, logging.WARNING, "Could not reopen")),

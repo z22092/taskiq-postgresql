@@ -10,6 +10,8 @@ import pytest
 
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
 from taskiq_postgresql.broker import PostgresqlBroker, _parse_message_id
+from taskiq_postgresql.core.sql.catalog import CreateIndexQuery, CreateTableQuery
+from taskiq_postgresql.core.stores.schema import schema_store
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
@@ -75,12 +77,15 @@ def test_default_schema(
     indexes: str,
     driver: str,
 ) -> None:
-    built_driver = component(DSN, driver=driver).driver
-    index_columns = built_driver.index_columns
+    declaration = schema_store(component(DSN, driver=driver)).declaration
+    index_columns = declaration.index_columns
     assert index_columns is not None
 
-    assert built_driver.create_table_query.make_query() == table
-    assert built_driver.create_index_query.make_query(index_columns) == indexes
+    # The scripts the startup flow runs, built from what the component declares.
+    create_table = CreateTableQuery(declaration.table, declaration.table_columns)
+    create_index = CreateIndexQuery(declaration.table)
+    assert create_table.script().text == table
+    assert create_index.script(index_columns).text == indexes
 
 
 def never_connected(driver: str) -> Any:

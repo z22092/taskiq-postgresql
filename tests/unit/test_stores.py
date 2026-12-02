@@ -1,9 +1,9 @@
 """
-The stores: each operation is one call on the query driver, and nothing else.
+The stores: each operation is one statement on the driver port, and nothing else.
 
-A driver that records what it is asked stands in for a real one, so no test
-here needs a database. The calls pinned are the ones the components made
-before the stores existed.
+A stand-in of the port records the text and the bound values of each statement
+a store sends, so no test here needs a database. The statements pinned are the
+ones the components sent before the stores existed.
 """
 
 from __future__ import annotations
@@ -14,172 +14,151 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import pytest
 from taskiq import BrokerMessage
-from typing_extensions import override
 
-from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.broker import Table as MessageTable
 from taskiq_postgresql.core.sql.catalog import (
+    CLEANUP_LOCK_NAMESPACE,
     ClaimByIdQuery,
     ClaimColumns,
     ClaimDueQuery,
-    Column,
-    PrimaryKeyColumn,
+    CleanupQuery,
+    DeleteByDateQuery,
+    DeleteQuery,
+    ExistsQuery,
+    InsertOrUpdateQuery,
+    InsertQuery,
+    SelectQuery,
+    catalog_read,
     notify_statement,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
-from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.messages import MessageStore
 from taskiq_postgresql.core.stores.results import ResultStore
 from taskiq_postgresql.core.stores.schedules import ScheduleStore
-from taskiq_postgresql.core.stores.schema import SchemaStore
+from taskiq_postgresql.core.stores.schema import SchemaStore, schema_store
 from taskiq_postgresql.exceptions import ResultIsMissingError
+from taskiq_postgresql.migrations import catalog_tables
 from taskiq_postgresql.result_backend import Table as ResultTable
 from taskiq_postgresql.scheduler_source import Table as ScheduleTable
+from tests.helpers import build_component
+from tests.unit.fake_port import FakePort, catalog_text
 
 if TYPE_CHECKING:
+    from taskiq_postgresql.core.port.protocol import Row
+    from taskiq_postgresql.core.sql import Statement
     from taskiq_postgresql.migrations import ComponentKind
 
 DSN = "postgresql://postgres@localhost:5432/postgres"
 OTHER_DSN = "postgresql://postgres@localhost:5432/other"
 
-Call = tuple[str, tuple[Any, ...]]
-
-# What the recording driver's insert returns, and a query timeout to hand over.
+# What the fake connection answers to an insert, and a query timeout to hand over.
 INSERTED_ID = 7
 QUERY_TIMEOUT = 12.5
 
 
-class RecordingDriver(QueryDriver):
-    """A query driver that records each call and answers with fixed values."""
+def _schema_store(
+    kind: ComponentKind,
+    held: list[FakePort],
+) -> tuple[SchemaStore, Any]:
+    """
+    Return the schema store of a component of ``kind`` over ``held[0]``, and its table.
 
-    def __init__(self, table: str = "taskiq_messages") -> None:
-        key = PrimaryKeyColumn(name="id", type_="SERIAL")
-        super().__init__(
-            DSN,
-            Identifier.parse(table, what="table name"),
-            columns=[Column("body", "TEXT")],
-            primary_key=key,
-            index_columns=[key],
-        )
-        self.calls: list[Call] = []
-        self.insert_returns: Any = INSERTED_ID
-        self.fetch_row_returns: Optional[dict[str, Any]] = None
-        self.select_returns: list[dict[str, Any]] = []
-        self.exists_returns = True
-        # The keywords a read was given, by call: only ``not_null`` is one, and
-        # each test asserts the keywords of its store, so none passes unseen.
-        self.keywords: list[tuple[str, dict[str, Any]]] = []
-
-    @override
-    async def __aenter__(self) -> Any:
-        return self
-
-    @override
-    async def __aexit__(self, *exc_info: object) -> None:
-        return None
-
-    @override
-    async def insert(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append(("insert", args))
-        assert kwargs == {}
-        return self.insert_returns
-
-    @override
-    async def insert_or_update(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append(("insert_or_update", args))
-        assert kwargs == {}
-
-    @override
-    async def delete(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append(("delete", args))
-        assert kwargs == {}
-
-    @override
-    async def fetch_row(self, query: str, *values: Any) -> Optional[dict[str, Any]]:
-        self.calls.append(("fetch_row", (query, *values)))
-        return self.fetch_row_returns
-
-    @override
-    async def delete_by_date(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append(("delete_by_date", args))
-        assert kwargs == {}
-
-    @override
-    async def select(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append(("select", args))
-        assert set(kwargs) <= {"not_null"}
-        self.keywords.append(("select", kwargs))
-        return self.select_returns
-
-    @override
-    async def exists(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append(("exists", args))
-        assert set(kwargs) <= {"not_null"}
-        self.keywords.append(("exists", kwargs))
-        return self.exists_returns
-
-    @override
-    async def execute(self, query: str, *values: Any) -> Any:
-        self.calls.append(("execute", (query, *values)))
-
-    @override
-    async def on_startup(self) -> None:
-        self.calls.append(("on_startup", ()))
-
-    @override
-    async def on_shutdown(self) -> None:
-        self.calls.append(("on_shutdown", ()))
-
-
-def _schema_store(kind: ComponentKind, held: list[RecordingDriver]) -> SchemaStore:
-    """Return a store over ``held[0]``, which a test replaces to swap the driver."""
-    return SchemaStore(kind, TableDeclaration.of_driver(held[0]), lambda: held[0])
+    ``held[0]`` is read at each use, as a component reads its driver, so a test
+    replaces it to swap the driver.
+    """
+    component = build_component(kind)
+    schema = SchemaStore(
+        kind,
+        schema_store(component).declaration,
+        lambda: held[0],
+        dsn=DSN,
+    )
+    return schema, component.columns
 
 
 def _message_store(
-    held: Optional[list[RecordingDriver]] = None,
-) -> tuple[MessageStore, RecordingDriver, MessageTable]:
-    columns = MessageTable(task_id=Column(name="task_id", type_="Uuid"))
-    driver = RecordingDriver() if held is None else held[0]
-    held = [driver] if held is None else held
-    return MessageStore(_schema_store("broker", held), columns), driver, columns
+    held: Optional[list[FakePort]] = None,
+) -> tuple[MessageStore, FakePort, MessageTable]:
+    held = [FakePort()] if held is None else held
+    schema, columns = _schema_store("broker", held)
+    return MessageStore(schema, columns), held[0], columns
+
+
+def _answers(port: FakePort, answers: list[Optional[dict[str, Any]]]) -> None:
+    """Make the fake connection answer from ``answers``, one per fetch."""
+    remaining = list(answers)
+
+    def answer(statement: Statement, params: tuple[object, ...]) -> list[Row]:
+        found = remaining.pop(0)
+        return [] if found is None else [found]
+
+    port.connection_.answer = answer
+
+
+async def _starts_and_closes(
+    store: Any,
+    port: FakePort,
+    kind: str,
+) -> None:
+    """Bind, start and close ``store``, and check what each step did."""
+    schema = store.schema.schema
+    port.connection_.rows = [{"catalog": catalog_text(schema, len(schema.steps))}]
+
+    store.bind(OTHER_DSN)
+    await store.start()
+    await store.close()
+
+    assert store.link.dsn == OTHER_DSN
+    assert store.schema.kind == kind
+    # A start that does not migrate reads the catalog once, on a handle opened
+    # for the string the store was bound to, and the close gives it back.
+    assert port.acquired == [OTHER_DSN]
+    assert port.connection_.calls == [
+        (catalog_read(catalog_tables([schema])).text, ()),
+    ]
+    assert port.connection_.kinds == ["fetch"]
+    assert port.handle.releases == [None]
+    assert port.events[-1] == "pool.closed"
 
 
 @pytest.mark.anyio
 async def test_a_message_is_inserted_with_its_channel_and_its_delay() -> None:
-    store, driver, columns = _message_store()
+    store, port, columns = _message_store()
+    port.connection_.rows = [{"id": INSERTED_ID}]
     message = BrokerMessage(
         task_id="task-1",
         task_name="tests:work",
         message=b"payload",
         labels={"a": "b"},
     )
+    insert = InsertQuery(store.schema.declaration.table).statement(
+        [
+            columns.task_id,
+            columns.task_name,
+            columns.message,
+            columns.labels,
+            columns.channel,
+            columns.not_before,
+        ],
+        [columns.primary_key],
+    )
 
     inserted = await store.insert(message, "MixedChannel", 2.5)
 
     assert inserted == INSERTED_ID
-    assert driver.calls == [
+    # The labels are bound as the JSON text the adapters send.
+    assert port.connection_.calls == [
         (
-            "insert",
-            (
-                [
-                    columns.task_id,
-                    columns.task_name,
-                    columns.message,
-                    columns.labels,
-                    columns.channel,
-                    columns.not_before,
-                ],
-                ["task-1", "tests:work", b"payload", {"a": "b"}, "MixedChannel", 2.5],
-                [columns.primary_key],
-            ),
+            insert.text,
+            ("task-1", "tests:work", b"payload", '{"a":"b"}', "MixedChannel", 2.5),
         ),
     ]
+    assert port.connection_.kinds == ["fetch"]
 
 
 @pytest.mark.anyio
 async def test_a_notify_sends_the_folded_channel_and_the_id_as_text() -> None:
-    store, driver, _ = _message_store()
+    store, port, _ = _message_store()
     with warnings.catch_warnings():
         # A mixed-case channel warns; the fold is what the call carries.
         warnings.simplefilter("ignore")
@@ -187,15 +166,18 @@ async def test_a_notify_sends_the_folded_channel_and_the_id_as_text() -> None:
 
     await store.notify(channel, 7)
 
-    assert driver.calls == [("execute", (notify_statement().text, "mixedchannel", "7"))]
+    assert port.connection_.calls == [
+        (notify_statement().text, ("mixedchannel", "7")),
+    ]
+    assert port.connection_.kinds == ["execute"]
 
 
 @pytest.mark.anyio
 async def test_a_due_claim_runs_the_claim_query_on_the_raw_channel() -> None:
-    store, driver, columns = _message_store()
-    driver.fetch_row_returns = {"message": b"claimed"}
+    store, port, columns = _message_store()
+    port.connection_.rows = [{"message": b"claimed"}]
     claim_columns = ClaimColumns(channel=columns.channel, not_before=columns.not_before)
-    query = ClaimDueQuery(driver.table).make_query(
+    query = ClaimDueQuery(store.schema.declaration.table).make_query(
         columns.primary_key,
         claim_columns,
         [columns.message],
@@ -204,15 +186,16 @@ async def test_a_due_claim_runs_the_claim_query_on_the_raw_channel() -> None:
     row = await store.claim_due("MixedChannel")
 
     assert row == {"message": b"claimed"}
-    assert driver.calls == [("fetch_row", (query, "MixedChannel"))]
+    assert port.connection_.calls == [(query, ("MixedChannel",))]
+    assert port.connection_.kinds == ["fetch"]
     assert store.claim_due_statement.text == query
 
 
 @pytest.mark.anyio
 async def test_a_claim_by_id_runs_the_claim_query_with_the_id() -> None:
-    store, driver, columns = _message_store()
+    store, port, columns = _message_store()
     claim_columns = ClaimColumns(channel=columns.channel, not_before=columns.not_before)
-    query = ClaimByIdQuery(driver.table).make_query(
+    query = ClaimByIdQuery(store.schema.declaration.table).make_query(
         columns.primary_key,
         claim_columns,
         [columns.message],
@@ -221,38 +204,33 @@ async def test_a_claim_by_id_runs_the_claim_query_with_the_id() -> None:
     row = await store.claim_by_id("MixedChannel", 42)
 
     assert row is None
-    assert driver.calls == [("fetch_row", (query, "MixedChannel", 42))]
+    assert port.connection_.calls == [(query, ("MixedChannel", 42))]
+    assert port.connection_.kinds == ["fetch"]
     assert store.claim_by_id_statement.text == query
 
 
 def test_configure_sets_the_query_timeout_on_the_driver() -> None:
-    store, driver, _ = _message_store()
+    store, _, _ = _message_store()
+    assert store.link.query_timeout is None
 
     store.configure(QUERY_TIMEOUT)
 
-    assert driver.query_timeout == QUERY_TIMEOUT
-    assert driver.component_kind is None
+    assert store.link.query_timeout == QUERY_TIMEOUT
 
 
 @pytest.mark.anyio
 async def test_a_message_store_binds_starts_and_closes_its_schema_store() -> None:
-    store, driver, _ = _message_store()
+    store, port, _ = _message_store()
 
-    store.bind("postgresql://postgres@localhost:5432/other")
-    await store.start()
-    await store.close()
-
-    assert driver.connection_string == "postgresql://postgres@localhost:5432/other"
-    assert driver.component_kind == "broker"
-    assert [name for name, _ in driver.calls] == ["on_startup", "on_shutdown"]
+    await _starts_and_closes(store, port, "broker")
 
 
 def test_a_message_store_follows_a_driver_that_was_swapped() -> None:
-    held = [RecordingDriver()]
-    store, driver, _ = _message_store(held)
-    other = RecordingDriver("other_messages")
+    held = [FakePort()]
+    store, port, _ = _message_store(held)
+    other = FakePort()
 
-    assert store.driver is driver
+    assert store.driver is port
 
     held[0] = other
 
@@ -261,107 +239,121 @@ def test_a_message_store_follows_a_driver_that_was_swapped() -> None:
 
 
 def _result_store(
-    held: Optional[list[RecordingDriver]] = None,
-) -> tuple[ResultStore, RecordingDriver, ResultTable]:
-    columns = ResultTable(primary_key=PrimaryKeyColumn(name="task_id", type_="Uuid"))
-    driver = RecordingDriver("taskiq_results") if held is None else held[0]
-    held = [driver] if held is None else held
-    return ResultStore(_schema_store("result_backend", held), columns), driver, columns
+    held: Optional[list[FakePort]] = None,
+) -> tuple[ResultStore, FakePort, ResultTable]:
+    held = [FakePort()] if held is None else held
+    schema, columns = _schema_store("result_backend", held)
+    return ResultStore(schema, columns), held[0], columns
 
 
 @pytest.mark.anyio
 async def test_a_result_is_upserted_by_task_id() -> None:
-    store, driver, columns = _result_store()
+    store, port, columns = _result_store()
+    key = columns.primary_key
+    upsert = InsertOrUpdateQuery(store.schema.declaration.table).statement(
+        [key, columns.result],
+        None,
+        [key],
+        on_conflict_update_columns=[columns.result, columns.updated_at],
+    )
 
     await store.set("task-1", b"data")
 
-    assert driver.calls == [
-        (
-            "insert_or_update",
-            (
-                [columns.primary_key, columns.result],
-                ["task-1", b"data"],
-                [columns.primary_key],
-                [columns.result, columns.updated_at],
-            ),
-        ),
-    ]
+    assert port.connection_.calls == [(upsert.text, ("task-1", b"data"))]
+    assert port.connection_.kinds == ["execute"]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("ready", [True, False])
 async def test_a_result_is_ready_when_the_driver_says_it_exists(ready: bool) -> None:
-    store, driver, columns = _result_store()
-    driver.exists_returns = ready
+    store, port, columns = _result_store()
+    port.connection_.rows = [{"?column?": 1}] if ready else []
+    declaration = store.schema.declaration
+    exists = ExistsQuery(declaration.table).statement(
+        declaration.primary_key,
+        [columns.result],
+    )
 
     assert await store.exists("task-1") is ready
 
     # A row that holds only progress has no result: it does not count.
-    assert driver.calls == [("exists", ("task-1",))]
-    assert driver.keywords == [("exists", {"not_null": [columns.result]})]
+    assert port.connection_.calls == [(exists.text, ("task-1",))]
+    assert "result IS NOT NULL" in exists.text
+    assert port.connection_.kinds == ["fetch"]
 
 
 @pytest.mark.anyio
 async def test_a_result_is_selected_by_task_id() -> None:
-    store, driver, columns = _result_store()
-    driver.select_returns = [{"result": b"data"}, {"result": b"other"}]
+    store, port, columns = _result_store()
+    port.connection_.rows = [{"result": b"data"}, {"result": b"other"}]
+    select = SelectQuery(store.schema.declaration.table).statement(
+        [columns.result],
+        [columns.primary_key],
+        [columns.result],
+    )
 
     assert await store.get("task-1") == b"data"
 
-    assert driver.calls == [
-        ("select", ([columns.result], [columns.primary_key], ["task-1"])),
-    ]
-    assert driver.keywords == [("select", {"not_null": [columns.result]})]
+    assert port.connection_.calls == [(select.text, ("task-1",))]
+    assert "result IS NOT NULL" in select.text
+    assert port.connection_.kinds == ["fetch"]
 
 
 @pytest.mark.anyio
 async def test_a_missing_result_raises_with_the_task_id() -> None:
-    store, driver, columns = _result_store()
+    store, port, columns = _result_store()
+    select = SelectQuery(store.schema.declaration.table).statement(
+        [columns.result],
+        [columns.primary_key],
+        [columns.result],
+    )
 
     with pytest.raises(ResultIsMissingError) as raised:
         await store.get("task-1")
 
     assert str(raised.value) == "Cannot find record with task_id = task-1 in PostgreSQL"
-    assert [name for name, _ in driver.calls] == ["select"]
-    assert driver.keywords == [("select", {"not_null": [columns.result]})]
+    assert port.connection_.calls == [(select.text, ("task-1",))]
+    assert "result IS NOT NULL" in select.text
 
 
 @pytest.mark.anyio
 async def test_progress_is_upserted_by_task_id_in_its_own_column() -> None:
-    store, driver, columns = _result_store()
+    store, port, columns = _result_store()
+    key = columns.primary_key
+    upsert = InsertOrUpdateQuery(store.schema.declaration.table).statement(
+        [key, columns.progress],
+        None,
+        [key],
+        on_conflict_update_columns=[columns.progress, columns.updated_at],
+    )
 
     await store.set_progress("task-1", b'{"state":"STARTED"}')
 
     # It names the progress column and not the result column, so the upsert
     # leaves a result already stored alone, and a result's upsert leaves the
     # progress alone.
-    assert driver.calls == [
-        (
-            "insert_or_update",
-            (
-                [columns.primary_key, columns.progress],
-                ["task-1", b'{"state":"STARTED"}'],
-                [columns.primary_key],
-                [columns.progress, columns.updated_at],
-            ),
-        ),
-    ]
+    assert port.connection_.calls == [(upsert.text, ("task-1", b'{"state":"STARTED"}'))]
+    assert "SET progress = EXCLUDED.progress" in upsert.text
+    assert "result" not in upsert.text.replace("taskiq_results", "")
     assert columns.progress.name == "progress"
     assert columns.progress.nullable
 
 
 @pytest.mark.anyio
 async def test_progress_is_selected_by_task_id() -> None:
-    store, driver, columns = _result_store()
-    driver.select_returns = [{"progress": b'{"state":"STARTED"}'}]
+    store, port, columns = _result_store()
+    port.connection_.rows = [{"progress": b'{"state":"STARTED"}'}]
+    select = SelectQuery(store.schema.declaration.table).statement(
+        [columns.progress],
+        [columns.primary_key],
+    )
 
     assert await store.get_progress("task-1") == b'{"state":"STARTED"}'
 
-    assert driver.calls == [
-        ("select", ([columns.progress], [columns.primary_key], ["task-1"])),
-    ]
+    assert port.connection_.calls == [(select.text, ("task-1",))]
     # No readiness check: a row with progress and no result has progress.
-    assert driver.keywords == [("select", {})]
+    assert "IS NOT NULL" not in select.text
+    assert port.connection_.kinds == ["fetch"]
 
 
 @pytest.mark.anyio
@@ -369,8 +361,8 @@ async def test_progress_is_selected_by_task_id() -> None:
 async def test_there_is_no_progress_without_a_row_or_with_a_null(
     returned: list[dict[str, Any]],
 ) -> None:
-    store, driver, _ = _result_store()
-    driver.select_returns = returned
+    store, port, _ = _result_store()
+    port.connection_.rows = returned
 
     assert await store.get_progress("task-1") is None
 
@@ -380,8 +372,8 @@ async def test_there_is_no_progress_without_a_row_or_with_a_null(
 async def test_progress_comes_back_as_bytes_whatever_the_driver_returns(
     returned: Any,
 ) -> None:
-    store, driver, _ = _result_store()
-    driver.select_returns = [{"progress": returned}]
+    store, port, _ = _result_store()
+    port.connection_.rows = [{"progress": returned}]
 
     found = await store.get_progress("task-1")
 
@@ -391,11 +383,13 @@ async def test_progress_comes_back_as_bytes_whatever_the_driver_returns(
 
 @pytest.mark.anyio
 async def test_a_result_is_deleted_by_task_id() -> None:
-    store, driver, columns = _result_store()
+    store, port, columns = _result_store()
+    delete = DeleteQuery(store.schema.declaration.table).statement(columns.primary_key)
 
     await store.delete("task-1")
 
-    assert driver.calls == [("delete", (columns.primary_key, "task-1"))]
+    assert port.connection_.calls == [(delete.text, ("task-1",))]
+    assert port.connection_.kinds == ["execute"]
 
 
 @pytest.mark.anyio
@@ -403,35 +397,21 @@ async def test_a_result_is_deleted_by_task_id() -> None:
 async def test_results_are_deleted_by_date_with_both_bounds_as_given(
     to_date: Optional[datetime],
 ) -> None:
-    store, driver, _ = _result_store()
+    store, port, _ = _result_store()
+    declaration = store.schema.declaration
+    delete = DeleteByDateQuery(declaration.table).statement(declaration.created_at)
     from_date = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     await store.delete_by_date(from_date, to_date)
 
-    assert driver.calls == [("delete_by_date", (from_date, to_date))]
-
-
-def _cleanup_answers(
-    driver: RecordingDriver,
-    monkeypatch: pytest.MonkeyPatch,
-    answers: list[Optional[dict[str, Any]]],
-) -> None:
-    """Make the driver's ``fetch_row`` answer from ``answers``, one per call."""
-    remaining = list(answers)
-
-    async def fetch_row(query: str, *values: Any) -> Optional[dict[str, Any]]:
-        driver.calls.append(("fetch_row", (query, *values)))
-        return remaining.pop(0)
-
-    monkeypatch.setattr(driver, "fetch_row", fetch_row)
+    assert port.connection_.calls == [(delete.text, (from_date, to_date))]
+    assert port.connection_.kinds == ["execute"]
 
 
 def test_a_result_store_builds_the_cleanup_statement_over_its_columns() -> None:
-    from taskiq_postgresql.core.sql.catalog import CleanupQuery  # noqa: PLC0415
+    store, _, columns = _result_store()
 
-    store, driver, columns = _result_store()
-
-    expected = CleanupQuery(driver.table).statement(
+    expected = CleanupQuery(store.schema.declaration.table).statement(
         columns.primary_key,
         columns.updated_at,
     )
@@ -440,43 +420,29 @@ def test_a_result_store_builds_the_cleanup_statement_over_its_columns() -> None:
 
 
 @pytest.mark.anyio
-async def test_a_cleanup_runs_the_statement_with_the_lock_and_the_limits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
-        CLEANUP_LOCK_NAMESPACE,
-    )
-
-    store, driver, _ = _result_store()
-    _cleanup_answers(driver, monkeypatch, [{"taken": True, "deleted": 2}])
+async def test_a_cleanup_runs_the_statement_with_the_lock_and_the_limits() -> None:
+    store, port, _ = _result_store()
+    _answers(port, [{"taken": True, "deleted": 2}])
 
     deleted = await store.cleanup(90, 5)
 
     assert deleted == 2  # noqa: PLR2004
     # The seconds travel as a float, the table name folded, as the lock's key.
-    assert driver.calls == [
+    assert port.connection_.calls == [
         (
-            "fetch_row",
-            (
-                store.cleanup_statement.text,
-                CLEANUP_LOCK_NAMESPACE,
-                "taskiq_results",
-                90.0,
-                5,
-            ),
+            store.cleanup_statement.text,
+            (CLEANUP_LOCK_NAMESPACE, "taskiq_results", 90.0, 5),
         ),
     ]
-    assert type(driver.calls[0][1][3]) is float
+    assert type(port.connection_.calls[0][1][2]) is float
+    assert port.connection_.kinds == ["fetch"]
 
 
 @pytest.mark.anyio
-async def test_a_cleanup_goes_on_while_each_batch_is_full_and_sums_them(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store, driver, _ = _result_store()
-    _cleanup_answers(
-        driver,
-        monkeypatch,
+async def test_a_cleanup_goes_on_while_each_batch_is_full_and_sums_them() -> None:
+    store, port, _ = _result_store()
+    _answers(
+        port,
         [
             {"taken": True, "deleted": 3},
             {"taken": True, "deleted": 3},
@@ -485,65 +451,52 @@ async def test_a_cleanup_goes_on_while_each_batch_is_full_and_sums_them(
     )
 
     assert await store.cleanup(60.0, 3) == 7  # noqa: PLR2004
-    assert [name for name, _ in driver.calls] == ["fetch_row"] * 3
+    assert port.connection_.kinds == ["fetch"] * 3
 
 
 @pytest.mark.anyio
-async def test_a_cleanup_stops_after_a_short_batch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store, driver, _ = _result_store()
-    _cleanup_answers(driver, monkeypatch, [{"taken": True, "deleted": 2}])
+async def test_a_cleanup_stops_after_a_short_batch() -> None:
+    store, port, _ = _result_store()
+    _answers(port, [{"taken": True, "deleted": 2}])
 
     assert await store.cleanup(60.0, 3) == 2  # noqa: PLR2004
-    assert len(driver.calls) == 1
+    assert len(port.connection_.calls) == 1
 
 
 @pytest.mark.anyio
-async def test_a_cleanup_whose_lock_is_held_deletes_nothing_and_stops(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store, driver, _ = _result_store()
-    _cleanup_answers(driver, monkeypatch, [{"taken": False, "deleted": 0}])
+async def test_a_cleanup_whose_lock_is_held_deletes_nothing_and_stops() -> None:
+    store, port, _ = _result_store()
+    _answers(port, [{"taken": False, "deleted": 0}])
 
     assert await store.cleanup(60.0, 3) == 0
-    assert len(driver.calls) == 1
+    assert len(port.connection_.calls) == 1
 
 
 @pytest.mark.anyio
-async def test_a_cleanup_keeps_what_it_deleted_when_the_lock_is_lost_midway(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store, driver, _ = _result_store()
-    _cleanup_answers(
-        driver,
-        monkeypatch,
+async def test_a_cleanup_keeps_what_it_deleted_when_the_lock_is_lost_midway() -> None:
+    store, port, _ = _result_store()
+    _answers(
+        port,
         [{"taken": True, "deleted": 3}, {"taken": False, "deleted": 0}],
     )
 
     assert await store.cleanup(60.0, 3) == 3  # noqa: PLR2004
-    assert len(driver.calls) == 2  # noqa: PLR2004
+    assert len(port.connection_.calls) == 2  # noqa: PLR2004
 
 
 @pytest.mark.anyio
 async def test_a_result_store_binds_starts_and_closes_its_schema_store() -> None:
-    store, driver, _ = _result_store()
+    store, port, _ = _result_store()
 
-    store.bind(OTHER_DSN)
-    await store.start()
-    await store.close()
-
-    assert driver.connection_string == OTHER_DSN
-    assert driver.component_kind == "result_backend"
-    assert [name for name, _ in driver.calls] == ["on_startup", "on_shutdown"]
+    await _starts_and_closes(store, port, "result_backend")
 
 
 def test_a_result_store_follows_a_driver_that_was_swapped() -> None:
-    held = [RecordingDriver()]
-    store, driver, _ = _result_store(held)
-    other = RecordingDriver("other_results")
+    held = [FakePort()]
+    store, port, _ = _result_store(held)
+    other = FakePort()
 
-    assert store.driver is driver
+    assert store.driver is port
 
     held[0] = other
 
@@ -552,77 +505,70 @@ def test_a_result_store_follows_a_driver_that_was_swapped() -> None:
 
 
 def _schedule_store(
-    held: Optional[list[RecordingDriver]] = None,
-) -> tuple[ScheduleStore, RecordingDriver, ScheduleTable]:
-    columns = ScheduleTable()
-    driver = RecordingDriver("taskiq_schedulers") if held is None else held[0]
-    held = [driver] if held is None else held
-    return (
-        ScheduleStore(_schema_store("scheduler_source", held), columns),
-        driver,
-        columns,
-    )
+    held: Optional[list[FakePort]] = None,
+) -> tuple[ScheduleStore, FakePort, ScheduleTable]:
+    held = [FakePort()] if held is None else held
+    schema, columns = _schema_store("scheduler_source", held)
+    return ScheduleStore(schema, columns), held[0], columns
 
 
 @pytest.mark.anyio
 async def test_the_schedules_are_selected_by_id_and_schedule() -> None:
-    store, driver, columns = _schedule_store()
-    driver.select_returns = [{"id": "schedule-1", "schedule": "{}"}]
+    store, port, columns = _schedule_store()
+    port.connection_.rows = [{"id": "schedule-1", "schedule": "{}"}]
+    select = SelectQuery(store.schema.declaration.table).statement(
+        [columns.primary_key, columns.schedule],
+    )
 
     rows = await store.rows()
 
     assert rows == [{"id": "schedule-1", "schedule": "{}"}]
-    assert driver.calls == [("select", ([columns.primary_key, columns.schedule],))]
-    # The schedules have no null check: the keyword is not passed at all, as
-    # before select and exists took it.
-    assert driver.keywords == [("select", {})]
+    assert port.connection_.calls == [(select.text, ())]
+    # The schedules have no null check: the statement has no condition at all.
+    assert "WHERE" not in select.text
+    assert port.connection_.kinds == ["fetch"]
 
 
 @pytest.mark.anyio
 async def test_a_schedule_is_inserted_without_returning() -> None:
-    store, driver, columns = _schedule_store()
+    store, port, columns = _schedule_store()
+    insert = InsertQuery(store.schema.declaration.table).statement(
+        [columns.primary_key, columns.task_name, columns.schedule],
+    )
 
     await store.add("schedule-1", "tests:work", '{"cron": "* * * * *"}')
 
-    assert driver.calls == [
-        (
-            "insert",
-            (
-                [columns.primary_key, columns.task_name, columns.schedule],
-                ["schedule-1", "tests:work", '{"cron": "* * * * *"}'],
-            ),
-        ),
+    assert port.connection_.calls == [
+        (insert.text, ("schedule-1", "tests:work", '{"cron": "* * * * *"}')),
     ]
+    assert "RETURNING" not in insert.text
+    assert port.connection_.kinds == ["execute"]
 
 
 @pytest.mark.anyio
 async def test_a_schedule_is_deleted_by_id() -> None:
-    store, driver, columns = _schedule_store()
+    store, port, columns = _schedule_store()
+    delete = DeleteQuery(store.schema.declaration.table).statement(columns.primary_key)
 
     await store.delete("schedule-1")
 
-    assert driver.calls == [("delete", (columns.primary_key, "schedule-1"))]
+    assert port.connection_.calls == [(delete.text, ("schedule-1",))]
+    assert port.connection_.kinds == ["execute"]
 
 
 @pytest.mark.anyio
 async def test_a_schedule_store_binds_starts_and_closes_its_schema_store() -> None:
-    store, driver, _ = _schedule_store()
+    store, port, _ = _schedule_store()
 
-    store.bind(OTHER_DSN)
-    await store.start()
-    await store.close()
-
-    assert driver.connection_string == OTHER_DSN
-    assert driver.component_kind == "scheduler_source"
-    assert [name for name, _ in driver.calls] == ["on_startup", "on_shutdown"]
+    await _starts_and_closes(store, port, "scheduler_source")
 
 
 def test_a_schedule_store_follows_a_driver_that_was_swapped() -> None:
-    held = [RecordingDriver()]
-    store, driver, _ = _schedule_store(held)
-    other = RecordingDriver("other_schedulers")
+    held = [FakePort()]
+    store, port, _ = _schedule_store(held)
+    other = FakePort()
 
-    assert store.driver is driver
+    assert store.driver is port
 
     held[0] = other
 

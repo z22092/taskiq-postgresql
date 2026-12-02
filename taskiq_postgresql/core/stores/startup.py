@@ -1,14 +1,15 @@
 """
-The startup flow the bundled query drivers run.
+The startup flow of a table.
 
-``start_table`` checks or migrates the table; a driver lends it only its own
-primitives, a ``Session`` on one connection in one transaction. ``start_port``
-is the same flow on the driver port, for a facade that runs on it. With the
-component's kind, one read-only catalog query, compared with the table's
-description (``plan_migration``), tells what the table lacks. A driver that
-migrates skips the lock and the DDL when no step is pending; one that does not
-migrate refuses to start without the table or one of its columns. Both log what
-only slows the component down or needs a person.
+``start_store`` checks or migrates the table of a store on the driver port,
+through a connection of the store's handle. ``start_table`` is the same flow
+for a query driver's own primitives, a ``Session`` on one connection in one
+transaction, and ``start_port`` for a facade that runs on the port; both go
+with the facades. With the component's kind, one read-only catalog query,
+compared with the table's description (``plan_migration``), tells what the
+table lacks. A start that migrates skips the lock and the DDL when no step is
+pending; one that does not migrate refuses to start without the table or one of
+its columns. Both log what only slows the component down or needs a person.
 
 Both paths run one flow (``_start``) and one list of steps (``_run_steps``);
 what differs is only how a statement reaches the server (``_SessionRunner`` or
@@ -40,7 +41,7 @@ from taskiq_postgresql.core.sql.catalog import (
     declared_step_typed_script,
 )
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
-from taskiq_postgresql.core.stores.port_calls import fetch_first
+from taskiq_postgresql.core.stores.port_calls import Lender, fetch_first
 from taskiq_postgresql.exceptions import HOW_TO_MIGRATE, SchemaNotReadyError
 
 if TYPE_CHECKING:
@@ -103,6 +104,38 @@ async def start_table(
         schema,
         run_migrations=run_migrations,
         flow=_SessionFlow(fetch_value, session),
+    )
+
+
+async def start_store(
+    lender: Lender,
+    declaration: TableDeclaration,
+    schema: TableSchema,
+    *,
+    run_migrations: bool,
+) -> None:
+    """
+    Check the table of a store, or migrate it, on the driver port.
+
+    The statements of the catalog go to a connection of the lender's handle.
+    The handle is opened when the flow first needs a connection.
+
+    Args:
+        lender: The store's link to its driver: the handle and the deadlines.
+        declaration: The table, as the component declares it.
+        schema: Its description.
+        run_migrations: Whether to create what the table lacks.
+
+    Raises:
+        SchemaNotReadyError: without ``run_migrations``, when the table or a
+            column is missing, or a problem no step fixes keeps the component
+            from working.
+    """
+    await _start(
+        declaration,
+        schema,
+        run_migrations=run_migrations,
+        flow=_PortFlow(lender),
     )
 
 
@@ -363,21 +396,21 @@ class _PortRunner:
 
 
 class _PortFlow:
-    """The flow over a facade that runs on the port."""
+    """The flow over a lender that runs on the port."""
 
-    def __init__(self, facade: PortFacade) -> None:
-        self._facade = facade
+    def __init__(self, lender: Lender) -> None:
+        self._lender = lender
 
     async def read(self, statement: Statement) -> Any:
-        return _first_column(statement, await fetch_first(self._facade, statement, []))
+        return _first_column(statement, await fetch_first(self._lender, statement, []))
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[_Runner, None]:
         # The handle is opened here, when a transaction is needed, and not by
-        # start_port: a start that checks nothing opens no pool.
-        handle, port = await self._facade.port_handle()
+        # start_store: a start that checks nothing opens no pool.
+        handle, port = await self._lender.port_handle()
         async with (
-            handle.connection(timeout=self._facade.port_lease_timeout) as connection,
+            handle.connection(timeout=self._lender.port_lease_timeout) as connection,
             connection.transaction() as inner,
         ):
             yield _PortRunner(port, inner)

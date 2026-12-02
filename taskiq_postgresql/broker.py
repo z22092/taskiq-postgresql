@@ -43,7 +43,6 @@ from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.messages import MessageStore
 from taskiq_postgresql.core.stores.schema import (
     SchemaStore,
-    build_driver,
     close_quietly,
     resolve_driver,
 )
@@ -372,26 +371,29 @@ class PostgresqlBroker(AsyncBroker):
             index_columns=[self.columns.primary_key],
             steps=[claim_step(self.table_name, self.columns)],
         )
-        self.driver = build_driver(
-            "broker",
-            declaration,
-            driver,
-            dsn_before_startup(dsn),
-            run_migrations=run_migrations,
-            **self.connection_kwargs,
-        )
-        listen_options: dict[str, Any] = {
+        driver_options: dict[str, Any] = {
             "listen_options": dict(self.connection_kwargs),
         }
         if driver in ("psqlpy", "psycopg"):
             # The deadline of the first LISTEN is the bundled drivers' option,
             # which asyncpg has no use for.
-            listen_options["listen_probe_timeout"] = self.query_timeout
-        self._listen_driver: Driver = resolve_driver(driver, **listen_options)
+            driver_options["listen_probe_timeout"] = self.query_timeout
+        # One driver for the queries and the LISTEN connection: the store and
+        # the listener each hold a handle of it, and the last one closes the pool.
+        self.driver: Driver = resolve_driver(
+            driver,
+            **driver_options,
+            **self.connection_kwargs,
+        )
         self._store = MessageStore(
-            SchemaStore("broker", declaration, lambda: self.driver),
+            SchemaStore(
+                "broker",
+                declaration,
+                lambda: self.driver,
+                dsn=dsn_before_startup(dsn),
+                run_migrations=run_migrations,
+            ),
             self.columns,
-            lambda: self._listen_driver,
         )
         # The text of the claims, which tests read.
         self._claim_due_query = self._store.claim_due_statement.text
@@ -423,8 +425,7 @@ class PostgresqlBroker(AsyncBroker):
         Raises:
             TypeError: if the DSN callable returns ``None`` or an empty string.
             SchemaNotReadyError: with ``run_migrations=False``, if the table
-                or one of its columns is missing; see
-                ``QueryDriver.on_startup``.
+                or one of its columns is missing.
         """
         # Resolved once, so the pool and the LISTEN connection use the same server.
         dsn = self.dsn

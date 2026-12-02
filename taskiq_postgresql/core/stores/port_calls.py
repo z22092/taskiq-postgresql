@@ -1,33 +1,173 @@
 """
 One statement on the driver port, as the stores and the startup flow send it.
 
-A facade that runs on the port hands out its handle and its codec (the
-``PortFacade`` of ``taskiq_postgresql.core.port.facade``); a call lends one
-connection, encodes the values by the types of the statement, runs it and
-decodes the rows. The module names no driver.
+A ``PortLink`` joins the driver of a component to the connection string it
+uses and holds the handle between them; a call lends one connection, encodes
+the values by the types of the statement, runs it and decodes the rows. The
+module names no driver.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from typing import Any, Optional
+from collections.abc import Callable, Sequence
+from typing import Any, Optional, Protocol
 
 from taskiq_postgresql.core.port.codec import binds, rows
 from taskiq_postgresql.core.port.deadlines import bounded
-from taskiq_postgresql.core.port.facade import PortFacade
-from taskiq_postgresql.core.port.protocol import Connection, Driver, Row
+from taskiq_postgresql.core.port.hold import HandleHold
+from taskiq_postgresql.core.port.protocol import Connection, Driver, Handle, Row
 from taskiq_postgresql.core.sql import Statement
 from taskiq_postgresql.core.sql.identifier import excerpt
+from taskiq_postgresql.exceptions import DatabaseConnectionError
 
 logger = logging.getLogger(__name__)
+
+NO_DSN_YET = (
+    "No connection string yet: a callable DSN is resolved by "
+    "startup(), so call startup() before using the component."
+)
+"""What a link says when asked for a connection before the string is bound."""
 
 # What the first row is until the query has returned, None being an answer too.
 _NOT_READ: Any = object()
 
 
+class Lender(Protocol):
+    """What a call needs to lend a connection: the deadlines and the handle."""
+
+    @property
+    def query_timeout(self) -> Optional[float]:
+        """Seconds a query may take before it is aborted; ``None`` for no deadline."""
+        ...
+
+    @property
+    def port_lease_timeout(self) -> Optional[float]:
+        """Seconds the lend of a connection may wait; ``None`` for no deadline."""
+        ...
+
+    @property
+    def port_encodes_before_lend(self) -> bool:
+        """
+        Whether a read's values are encoded before the lend.
+
+        When they are, an error they raise is not the one the lend gives.
+        """
+        ...
+
+    async def port_handle(self) -> tuple[Handle, Driver]:
+        """Open the handle, if it is not open, and return it with its codec."""
+        ...
+
+
+class PortLink:
+    """
+    The driver a component uses, the connection string and the handle held.
+
+    The driver is read at each use, so a driver a component is given instead is
+    the one used; a handle is held for one driver and one string.
+
+    Attributes:
+        query_timeout: Seconds a query and a close may take before the
+            connection is given up; ``None`` for no deadline. The broker sets
+            it; the other components leave it ``None``.
+        dsn: The connection string, as the component bound it.
+    """
+
+    def __init__(self, driver_of: Callable[[], Driver], dsn: str = "") -> None:
+        """
+        Build a link that holds no handle.
+
+        Args:
+            driver_of: Returns the driver in use.
+            dsn: The connection string until the component binds another one.
+        """
+        self._driver_of = driver_of
+        self.query_timeout: Optional[float] = None
+        self.dsn = dsn
+        self._hold: Optional[HandleHold] = None
+        self._made_for: Optional[tuple[Driver, str]] = None
+
+    @property
+    def driver(self) -> Driver:
+        """The driver in use."""
+        return self._driver_of()
+
+    def _current(self) -> HandleHold:
+        """Return the hold of the driver and the string in use."""
+        driver, dsn = self._driver_of(), self.dsn
+        hold, made = self._hold, self._made_for
+        # A hold that has a handle keeps it, as a pool stays open for the
+        # string it was made with; one without is made again for what is now.
+        if (
+            hold is None
+            or made is None
+            or made[0] is not driver
+            or (hold.handle is None and made[1] != dsn)
+        ):
+            hold = self._hold = HandleHold(driver, dsn)
+            self._made_for = (driver, dsn)
+        return hold
+
+    @property
+    def port_lease_timeout(self) -> Optional[float]:
+        """
+        Seconds the lend of a connection may wait.
+
+        ``query_timeout`` for a driver whose pool takes its wait from it
+        (``lease_follows_query_timeout``, an internal trait of the driver's
+        class); ``None``, the pool's own wait, for any other.
+        """
+        follows = getattr(self.driver, "lease_follows_query_timeout", False)
+        return self.query_timeout if follows else None
+
+    @property
+    def port_encodes_before_lend(self) -> bool:
+        """Whether the driver wants a read's values encoded before the lend."""
+        return bool(getattr(self.driver, "encodes_before_lend", False))
+
+    def ensure_bound(self) -> None:
+        """
+        Refuse to go on while the link has no connection string.
+
+        An empty string would make a driver connect to the local defaults.
+
+        Raises:
+            DatabaseConnectionError: if the string is empty: a callable DSN is
+                resolved by ``startup()``.
+        """
+        if not self.dsn:
+            raise DatabaseConnectionError(NO_DSN_YET)
+
+    async def port_handle(self) -> tuple[Handle, Driver]:
+        """
+        Open the handle, if it is not open, and return it with the driver.
+
+        Raises:
+            DatabaseConnectionError: if the link has no connection string yet,
+                or the handle could not be opened.
+        """
+        self.ensure_bound()
+        return await self._current().enter(self.query_timeout)
+
+    def current_pool(self) -> Optional[Any]:
+        """Return the native pool, or ``None`` while none is open."""
+        hold = self._hold
+        return None if hold is None else hold.current_pool()
+
+    async def release(self) -> None:
+        """
+        Give the handle back, which closes the pool unless a listener holds one.
+
+        By force once ``query_timeout`` runs out, where the driver can.
+        """
+        hold = self._hold
+        if hold is not None:
+            await hold.release(self.query_timeout)
+
+
 async def fetch_first(
-    facade: PortFacade,
+    lender: Lender,
     statement: Statement,
     values: Sequence[object],
 ) -> Optional[Row]:
@@ -35,14 +175,14 @@ async def fetch_first(
     Run ``statement`` on one lent connection and return its first row.
 
     The values are encoded inside the lend, so an error they raise is the one
-    the lend gives, as the facade's own methods give it. The query is bounded
-    by ``query_timeout`` when the driver can abort one connection, and runs
-    with no deadline when it cannot. A row read before the connection is given
-    back is delivered even if giving it back fails: the query is done, and a
-    claim's ``DELETE`` has already taken the row it returned.
+    the lend gives. The query is bounded by ``query_timeout`` when the driver
+    can abort one connection, and runs with no deadline when it cannot. A row
+    read before the connection is given back is delivered even if giving it
+    back fails: the query is done, and a claim's ``DELETE`` has already taken
+    the row it returned.
 
     Args:
-        facade: The driver, on the port.
+        lender: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
 
@@ -54,12 +194,12 @@ async def fetch_first(
             ``query_timeout``.
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
-    handle, port = await facade.port_handle()
+    handle, port = await lender.port_handle()
     first: Any = _NOT_READ
     try:
-        async with handle.connection(timeout=facade.port_lease_timeout) as connection:
+        async with handle.connection(timeout=lender.port_lease_timeout) as connection:
             found = await _fetch(
-                facade,
+                lender,
                 port,
                 connection,
                 statement,
@@ -78,7 +218,7 @@ async def fetch_first(
 
 
 async def fetch_rows(
-    facade: PortFacade,
+    lender: Lender,
     statement: Statement,
     values: Sequence[object],
 ) -> list[Row]:
@@ -89,7 +229,7 @@ async def fetch_rows(
     does.
 
     Args:
-        facade: The driver, on the port.
+        lender: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
 
@@ -99,11 +239,11 @@ async def fetch_rows(
     Raises:
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
-    return await _fetch_rows(facade, statement, values, early=False, decode=True)
+    return await _fetch_rows(lender, statement, values, early=False, decode=True)
 
 
 async def select_rows(
-    facade: PortFacade,
+    lender: Lender,
     statement: Statement,
     values: Sequence[object],
     *,
@@ -112,11 +252,11 @@ async def select_rows(
     """
     Run a ``SELECT`` on one lent connection and return every row, with no deadline.
 
-    Where the values are encoded is the facade's to say (``port_encodes_before_lend``):
-    it is where its own ``select`` shapes them, ahead of the lend or inside it.
+    Where the values are encoded is the lender's to say (``port_encodes_before_lend``):
+    ahead of the lend or inside it, as the driver's own binding wants.
 
     Args:
-        facade: The driver, on the port.
+        lender: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
         decode: Decode each column by its type; ``False`` returns the driver's
@@ -130,32 +270,32 @@ async def select_rows(
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
     return await _fetch_rows(
-        facade,
+        lender,
         statement,
         values,
-        early=facade.port_encodes_before_lend,
+        early=lender.port_encodes_before_lend,
         decode=decode,
     )
 
 
 async def _fetch_rows(
-    facade: PortFacade,
+    lender: Lender,
     statement: Statement,
     values: Sequence[object],
     *,
     early: bool,
     decode: bool,
 ) -> list[Row]:
-    handle, port = await facade.port_handle()
+    handle, port = await lender.port_handle()
     ahead = binds(port, statement, values) if early else None
-    async with handle.connection(timeout=facade.port_lease_timeout) as connection:
+    async with handle.connection(timeout=lender.port_lease_timeout) as connection:
         args = binds(port, statement, values) if ahead is None else ahead
         found = await connection.fetch(statement, args)
         return rows(port, statement, found) if decode else found
 
 
 async def execute_statement(
-    facade: PortFacade,
+    lender: Lender,
     statement: Statement,
     values: Sequence[object],
 ) -> None:
@@ -163,20 +303,20 @@ async def execute_statement(
     Run ``statement`` on one lent connection and discard its rows, with no deadline.
 
     Args:
-        facade: The driver, on the port.
+        lender: The store's link to its driver, which lends the connection.
         statement: The statement of the catalog.
         values: The values to bind, in the order of ``statement.params``.
 
     Raises:
         ValueError: if ``values`` do not match the binds of ``statement``.
     """
-    handle, port = await facade.port_handle()
-    async with handle.connection(timeout=facade.port_lease_timeout) as connection:
+    handle, port = await lender.port_handle()
+    async with handle.connection(timeout=lender.port_lease_timeout) as connection:
         await connection.execute(statement, binds(port, statement, values))
 
 
 async def _fetch(
-    facade: PortFacade,
+    lender: Lender,
     port: Driver,
     connection: Connection,
     statement: Statement,
@@ -185,4 +325,4 @@ async def _fetch(
     answer = connection.fetch(statement, args)
     if not port.capabilities.abort:
         return await answer
-    return await bounded(answer, facade.query_timeout, connection.abort)
+    return await bounded(answer, lender.query_timeout, connection.abort)

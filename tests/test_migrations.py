@@ -28,6 +28,7 @@ from tests.helpers import (
     close_component,
     declaration_of,
     run_sql,
+    swap_pool_options,
 )
 
 if TYPE_CHECKING:
@@ -357,9 +358,9 @@ async def test_startup_migrates_with_the_smallest_pool(
     admin: Connection,
 ) -> None:
     component = build_component(kind, postgresql_dsn, postgres_table, driver)
-    # Set on the query driver only: the broker hands its connection_kwargs to
-    # the LISTEN driver too, which takes no pool options.
-    component.driver.connection_kwargs = SMALLEST_POOL[driver]
+    # Pool options go to the driver, not to the broker's connection_kwargs,
+    # which its LISTEN connection takes too and which has no pool options.
+    swap_pool_options(component, SMALLEST_POOL[driver])
     try:
         await asyncio.wait_for(component.startup(), WAIT_SECONDS)
 
@@ -764,7 +765,7 @@ async def test_concurrent_startups_upgrade_a_0_4_table(
         for _ in range(8)
     ]
     for component in components:
-        component.driver.connection_kwargs = SMALL_POOL[driver]
+        swap_pool_options(component, SMALL_POOL[driver])
     try:
         outcomes = await asyncio.gather(
             *(component.startup() for component in components),
@@ -801,7 +802,7 @@ async def test_concurrent_first_startups_all_succeed(
             build_component(kind, postgresql_dsn, table, driver) for _ in range(8)
         ]
         for component in components:
-            component.driver.connection_kwargs = SMALL_POOL[driver]
+            swap_pool_options(component, SMALL_POOL[driver])
         try:
             outcomes = await asyncio.gather(
                 *(component.startup() for component in components),

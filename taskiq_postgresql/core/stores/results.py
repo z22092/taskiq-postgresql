@@ -1,4 +1,4 @@
-"""The result store: the result backend's table, through its query driver."""
+"""The result store: the result backend's table, through the driver port."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 class _Statements(NamedTuple):
-    """What the store sends on the port, built for one driver's table."""
+    """What the store sends on the port, built for the component's table."""
 
     set: Statement
     exists: Statement
@@ -61,12 +61,7 @@ class ResultStore(TableStore):
 
     def __init__(self, schema: SchemaStore, table: Table) -> None:
         """
-        Hold the store of the table and its columns.
-
-        The cleanup statement is built once, here, for the driver the
-        component was made with, as the path of today builds it; a swapped
-        driver does not rebuild it (see ``TableStore._prepared`` for what is
-        built per driver).
+        Hold the store of the table and its columns, and build its statements.
 
         Args:
             schema: The store of the table.
@@ -75,6 +70,7 @@ class ResultStore(TableStore):
         super().__init__(schema)
         self._table = table
         self._identifier = schema.declaration.table
+        self._statements = self._build_statements(schema.declaration)
         self.cleanup_statement = CleanupQuery(self._identifier).statement(
             table.primary_key,
             table.updated_at,
@@ -123,23 +119,7 @@ class ResultStore(TableStore):
             task_id: The id of the task.
             data: The serialized result.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            await execute_statement(facade, statements.set, [task_id, data])
-            return
-        columns = self._table
-        # ``updated_at`` is updated but not inserted, so ``EXCLUDED.updated_at``
-        # is the column's ``DEFAULT NOW()`` and that renews the clock. Listing
-        # it among the inserted columns would make the renewal a bind.
-        # Without ``returning``, as the backend has always called it and every
-        # bundled driver defaults it, though the abstract signature has none.
-        await self.driver.insert_or_update(  # ty: ignore[missing-argument]
-            [columns.primary_key, columns.result],
-            [task_id, data],
-            [columns.primary_key],
-            [columns.result, columns.updated_at],
-        )
+        await execute_statement(self.link, self._statements.set, [task_id, data])
 
     async def exists(self, task_id: Any) -> bool:
         """
@@ -152,11 +132,7 @@ class ResultStore(TableStore):
             Whether there is a row for the task with a result in it: a row that
             holds only progress is not a result yet.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            return bool(await fetch_rows(facade, statements.exists, [task_id]))
-        return await self.driver.exists(task_id, not_null=[self._table.result])
+        return bool(await fetch_rows(self.link, self._statements.exists, [task_id]))
 
     async def get(self, task_id: Any) -> Any:
         """
@@ -172,23 +148,10 @@ class ResultStore(TableStore):
             ResultIsMissingError: if no result is stored for the task, also
                 when its row holds only progress.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            found = await select_rows(facade, statements.get, [task_id])
-            if not found:
-                raise _missing(task_id)
-            return found[0]["result"]
-        columns = self._table
-        rows = await self.driver.select(
-            [columns.result],
-            [columns.primary_key],
-            [task_id],
-            not_null=[columns.result],
-        )
-        if len(rows) == 0:
+        found = await select_rows(self.link, self._statements.get, [task_id])
+        if not found:
             raise _missing(task_id)
-        return next(iter(rows))["result"]
+        return found[0]["result"]
 
     async def set_progress(self, task_id: Any, data: bytes) -> None:
         """
@@ -203,18 +166,10 @@ class ResultStore(TableStore):
             task_id: The id of the task.
             data: The serialized progress.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            await execute_statement(facade, statements.set_progress, [task_id, data])
-            return
-        columns = self._table
-        # Without ``returning``, as ``set`` calls it: see the comment there.
-        await self.driver.insert_or_update(  # ty: ignore[missing-argument]
-            [columns.primary_key, columns.progress],
+        await execute_statement(
+            self.link,
+            self._statements.set_progress,
             [task_id, data],
-            [columns.primary_key],
-            [columns.progress, columns.updated_at],
         )
 
     async def get_progress(self, task_id: Any) -> Optional[bytes]:
@@ -228,18 +183,8 @@ class ResultStore(TableStore):
             The serialized progress, or ``None`` when the task has no row or
             its row holds no progress.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            found = await select_rows(facade, statements.get_progress, [task_id])
-            return self._progress_of(found)
-        columns = self._table
-        rows = await self.driver.select(
-            [columns.progress],
-            [columns.primary_key],
-            [task_id],
-        )
-        return self._progress_of(rows)
+        found = await select_rows(self.link, self._statements.get_progress, [task_id])
+        return self._progress_of(found)
 
     @staticmethod
     def _progress_of(rows: Sequence[Row]) -> Optional[bytes]:
@@ -256,12 +201,7 @@ class ResultStore(TableStore):
         Args:
             task_id: The id of the task.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            await execute_statement(facade, statements.delete, [task_id])
-            return
-        await self.driver.delete(self._table.primary_key, task_id)
+        await execute_statement(self.link, self._statements.delete, [task_id])
 
     async def delete_by_date(
         self,
@@ -276,16 +216,11 @@ class ResultStore(TableStore):
             to_date: Delete only results created at or before it; ``None``
                 sets no upper bound.
         """
-        facade = self._facade()
-        if facade is not None:
-            statements = self._prepared(self._build_statements)
-            await execute_statement(
-                facade,
-                statements.delete_by_date,
-                [from_date, to_date],
-            )
-            return
-        await self.driver.delete_by_date(from_date, to_date)
+        await execute_statement(
+            self.link,
+            self._statements.delete_by_date,
+            [from_date, to_date],
+        )
 
     async def cleanup(self, seconds: float, batch_size: int) -> int:
         """
@@ -309,7 +244,7 @@ class ResultStore(TableStore):
         while True:
             row = await self._cleanup_batch(seconds, batch_size)
             # The statement is an aggregate and always yields one row; ``None``
-            # is only the ``Optional`` of the driver's ``fetch_row`` contract.
+            # is only the ``Optional`` of ``fetch_first``.
             if row is None or not row["taken"]:
                 return total
             deleted = int(row["deleted"])
@@ -321,8 +256,8 @@ class ResultStore(TableStore):
         """
         Run one batch of the cleanup and return its one row.
 
-        Bounded like the driver's ``fetch_row``: by ``query_timeout`` when the
-        driver sets one, so by default not at all. A batch given up may still
+        Bounded by ``query_timeout`` when the store has one, so by default not
+        at all. A batch given up may still
         commit on the server; those rows were due for deletion anyway, so only
         the count of this run is lost.
 
@@ -333,22 +268,13 @@ class ResultStore(TableStore):
         Returns:
             ``taken`` and ``deleted``, or ``None`` when no row came back.
         """
-        facade = self._facade()
-        if facade is not None:
-            return await fetch_first(
-                facade,
-                self.cleanup_statement,
-                [
-                    CLEANUP_LOCK_NAMESPACE,
-                    self._identifier.name,
-                    float(seconds),
-                    batch_size,
-                ],
-            )
-        return await self.driver.fetch_row(
-            self.cleanup_statement.text,
-            CLEANUP_LOCK_NAMESPACE,
-            self._identifier.name,
-            float(seconds),
-            batch_size,
+        return await fetch_first(
+            self.link,
+            self.cleanup_statement,
+            [
+                CLEANUP_LOCK_NAMESPACE,
+                self._identifier.name,
+                float(seconds),
+                batch_size,
+            ],
         )

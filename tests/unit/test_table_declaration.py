@@ -17,8 +17,14 @@ from typing_extensions import override
 from taskiq_postgresql import migrations
 from taskiq_postgresql.abc.driver import QueryDriver
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
-from taskiq_postgresql.core.sql.catalog import AddedIndex, CreatedAtColumn
+from taskiq_postgresql.core.sql.catalog import (
+    AddedIndex,
+    CreatedAtColumn,
+    CreateIndexQuery,
+    CreateTableQuery,
+)
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.core.stores.schema import schema_store
 from taskiq_postgresql.migrations import declared_schema, table_schema
 from tests.helpers import build_component
 
@@ -89,29 +95,42 @@ def test_a_declaration_read_from_a_driver_describes_the_kind(
     kind: str,
     field: Optional[str],
 ) -> None:
-    driver = build_component(kind, table_name="jobs", field=field).driver
-    driver.component_kind = kind  # type: ignore[assignment]
+    component = build_component(kind, table_name="jobs", field=field)
 
-    assert declared_schema(kind, TableDeclaration.of_driver(driver)) == (
+    assert declared_schema(kind, schema_store(component).declaration) == (
         table_schema(kind, table_name="jobs", field_for_task_id=field)
     )
 
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_of_driver_returns_the_objects_the_driver_keeps(kind: str) -> None:
-    driver = build_component(kind).driver
+    component = build_component(kind)
+    store = schema_store(component)
 
-    declaration = TableDeclaration.of_driver(driver)
+    declaration = store.declaration
 
-    assert declaration.table is driver.table
-    assert declaration.primary_key is driver.primary_key
-    assert declaration.columns is driver.columns
-    assert declaration.created_at is driver.created_at
-    assert declaration.index_columns is driver.index_columns
-    assert declaration.steps is driver.steps
-    # What the steps add, flattened, is what the driver keeps as its own.
-    assert declaration.added_columns == tuple(driver.added_columns)
-    assert declaration.added_indexes == tuple(driver.added_indexes)
+    # The store hands out the one declaration of the component, not a copy.
+    assert schema_store(component).declaration is declaration
+    assert declaration.primary_key is component.columns.primary_key
+    assert declaration.index_columns is not None
+    assert declaration.index_columns[0] is declaration.primary_key
+    assert declaration.table_columns[0] is declaration.primary_key
+    assert declaration.table_columns[-1] is declaration.created_at
+    first_name = {
+        "broker": "task_id",
+        "result_backend": "result",
+        "scheduler_source": "task_name",
+    }[kind]
+    assert declaration.columns[0] is getattr(component.columns, first_name)
+    # What the steps add, flattened, is what the declaration holds as its own.
+    assert declaration.added_columns == tuple(
+        column for step in declaration.steps for column in step.added_columns
+    )
+    assert declaration.added_indexes == tuple(
+        index for step in declaration.steps for index in step.added_indexes
+    )
+    # The schema the store describes is built from these very objects.
+    assert store.schema == declared_schema(store.kind, declaration)
 
 
 def test_of_driver_keeps_no_index_columns_as_none() -> None:
@@ -174,18 +193,18 @@ def test_a_driver_is_described_by_its_own_builders(
     kind: str,
     field: Optional[str],
 ) -> None:
-    driver = build_component(kind, table_name="jobs", field=field).driver
-    driver.component_kind = kind  # type: ignore[assignment]
+    component = build_component(kind, table_name="jobs", field=field)
+    declaration = schema_store(component).declaration
 
     expected = migrations._schema(
         kind,  # type: ignore[arg-type]
-        driver.create_table_query,
-        driver.create_index_query,
-        driver.index_columns or (),
-        steps=driver.steps,
+        CreateTableQuery(declaration.table, declaration.table_columns),
+        CreateIndexQuery(declaration.table),
+        declaration.index_columns or (),
+        steps=declaration.steps,
     )
 
-    assert table_schema(driver) == expected
+    assert table_schema(component) == expected
 
 
 # --- the steps are an ordered list on the declaration --------------------------
@@ -452,8 +471,10 @@ def test_the_statements_of_a_step_are_the_script_run_migrations_executes() -> No
         declared_step_statements,
     )
 
-    driver = build_component("result_backend", table_name="jobs").driver
-    step, step_3 = driver.steps
+    declaration = schema_store(
+        build_component("result_backend", table_name="jobs"),
+    ).declaration
+    step, step_3 = declaration.steps
     # The third-party drivers that import the builders from abc.query keep them.
     assert Reexported is DeclaredStep
 

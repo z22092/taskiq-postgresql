@@ -540,7 +540,7 @@ async def test_a_refused_length_collides_as_predicted(
     # off for the build only, to run the DDL it would otherwise stop.
     with monkeypatch.context() as unchecked:
         unchecked.setattr(
-            "taskiq_postgresql.abc.driver.check_table_objects",
+            "taskiq_postgresql.core.stores.schema.check_table_objects",
             lambda *args, **kwargs: None,
         )
         component = family.build(table)

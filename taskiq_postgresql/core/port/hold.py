@@ -1,10 +1,11 @@
 """
 What the core holds of a driver while it uses it.
 
-``ListenHold`` keeps the handle and the listener of one ``LISTEN`` connection
-for as long as it listens. It asks the driver for a handle of its own, so the
-holders of one driver (a store and this hold) each give theirs back and the
-last one closes the pool.
+``HandleHold`` keeps the handle of a store's pool for as long as the store is
+open. ``ListenHold`` keeps the handle and the listener of one ``LISTEN``
+connection for as long as it listens. Each asks the driver for a handle of its
+own, so the holders of one driver (a store and a listener) each give theirs
+back and the last one closes the pool.
 
 This module depends on the protocols of the port and on nothing a driver
 defines.
@@ -14,12 +15,121 @@ from collections.abc import AsyncGenerator
 from math import inf
 from typing import Any, Optional
 
-from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
+from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN, connection_error
+from taskiq_postgresql.core.port.handle import HandleBase, LoopLock
 from taskiq_postgresql.core.port.health import notifications
 from taskiq_postgresql.core.port.protocol import Driver, Handle, Listener
 from taskiq_postgresql.core.sql import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
+
+
+class HandleHold:
+    """The handle a store holds, and the driver that made it."""
+
+    def __init__(self, driver: Driver, dsn_source: Dsn) -> None:
+        """
+        Build a hold with no handle.
+
+        Args:
+            driver: the driver that makes the handle.
+            dsn_source: the connection string, or the callable that returns
+                it; the same object each time, since a handle tells two
+                callables apart by identity.
+        """
+        self._driver = driver
+        self._dsn_source = dsn_source
+        self._handle: Optional[Handle] = None
+        self._opening = LoopLock()
+
+    @property
+    def handle(self) -> Optional[Handle]:
+        """The handle held, or ``None``."""
+        return self._handle
+
+    def current_pool(self) -> Optional[Any]:
+        """Return the native pool, or ``None`` when none was made."""
+        handle = self._handle
+        # The pool is the handle base's own: a handle that is not one has none
+        # the core can see.
+        return handle.current_pool() if isinstance(handle, HandleBase) else None
+
+    def redacted(self, error: Exception) -> DatabaseConnectionError:
+        """
+        Return ``error`` as a connection error without the string or password.
+
+        The string is read from the handle, in a frame that returns, so the
+        caller keeps it in no local. The result has no cause; ``guarded`` and
+        ``redacting`` raise it (see ``taskiq_postgresql.core.port.errors``).
+        """
+        handle = self._handle
+        if isinstance(handle, HandleBase):
+            return handle.redacted(error)
+        return connection_error(error, "")
+
+    async def enter(self, timeout: Optional[float]) -> tuple[Handle, Driver]:
+        """
+        Hold a handle with its native pool made; do nothing when one is held.
+
+        Concurrent first calls open one handle.
+
+        Args:
+            timeout: seconds a close may take, if opening fails and the
+                holder is given back.
+
+        Returns:
+            The handle and the driver that made it.
+
+        Raises:
+            DatabaseConnectionError: if the connection string is missing or
+                unreadable, or the pool could not be made. Nothing is held
+                then.
+        """
+        held = self._held()
+        if held is not None:
+            return held
+        async with self._opening.get():
+            held = self._held()
+            if held is None:
+                held = await self._open(timeout)
+            return held
+
+    def _held(self) -> Optional[tuple[Handle, Driver]]:
+        handle = self._handle
+        return None if handle is None else (handle, self._driver)
+
+    async def _open(self, timeout: Optional[float]) -> tuple[Handle, Driver]:
+        handle = self._driver.acquire(self._dsn_source)
+        try:
+            await handle.open()
+            if isinstance(handle, HandleBase):
+                # The pool is made now, where the first query would make it.
+                await handle.native_pool()
+        except BaseException:
+            # No holder may outlive a failed entry, or the next one would
+            # find a handle that was never opened and a count above zero.
+            await handle.release(timeout=timeout)
+            raise
+        self._handle = handle
+        return handle, self._driver
+
+    async def release(self, timeout: Optional[float]) -> None:
+        """
+        Give the handle back, which closes its pool; do nothing when none is held.
+
+        Args:
+            timeout: seconds the close may take before the pool is closed by
+                force.
+        """
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            await handle.release(timeout=timeout)
+
+    def forget(self) -> None:
+        """Let go of the handle and its pool without closing anything."""
+        handle, self._handle = self._handle, None
+        if isinstance(handle, HandleBase):
+            handle._forget()  # noqa: SLF001  # the hold and its handle are one unit
 
 
 class ListenHold:

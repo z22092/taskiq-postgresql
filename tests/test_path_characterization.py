@@ -2,10 +2,8 @@
 Every data operation of the three components, with the literal values it returns.
 
 The expected values are the ones the components return today, on each driver.
-Each test runs once per way the operation reaches the database: ``port`` is the
-current way of the stores, and ``today`` pins the legacy query-driver way by
-giving the driver instance its own ``select``. Both ways must give the same
-values, so the assertions never follow a change of path.
+Each test runs once per way the operation reaches the database; the stores have
+one way left, ``port``, and the assertions never follow a change of it.
 """
 
 import asyncio
@@ -31,19 +29,15 @@ LISTEN_WAIT = 10.0
 EXECUTION_TIME = 1.5
 
 
-@pytest.fixture(params=["port", "today"])
+@pytest.fixture(params=["port"])
 def path(request: pytest.FixtureRequest) -> str:
     """The way an operation reaches the database."""
     return request.param
 
 
 def on_path(component: Any, path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``component`` use the way ``path`` names."""
-    if path == "today":
-        # An instance attribute that names the class's own method: the legacy
-        # path, and a mark a store can read to know it was asked for.
-        monkeypatch.setattr(component.driver, "select", component.driver.select)
-        assert "select" in vars(component.driver)
+    """Make ``component`` use the way ``path`` names: only the port is left."""
+    assert path == "port"
 
 
 def message(payload: bytes, **labels: str) -> BrokerMessage:

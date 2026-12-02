@@ -21,6 +21,7 @@ from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
 from taskiq_postgresql.core.port.hold import ListenHold
 from taskiq_postgresql.core.sql.catalog import notify_statement
 from taskiq_postgresql.core.sql.identifier import IdentifierError, as_identifier
+from taskiq_postgresql.core.stores import messages
 from taskiq_postgresql.core.stores.schema import resolve_driver
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 from tests.helpers import (
@@ -232,24 +233,27 @@ async def test_a_listen_driver_built_with_mixed_case_receives_the_folded_notify(
 async def test_a_kick_sends_the_notify_statement_with_the_channel_and_id_as_binds(
     broker: PostgresqlBroker,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The values reach the server as binds: tests/test_driver_binds.py proves
     # that for every driver. Here the broker is held to what it hands over.
     executed: list[tuple[Any, ...]] = []
     inserted: list[int] = []
-    execute = broker.driver.execute
-    insert = broker.driver.insert
+    execute = messages.execute_statement
+    fetch_rows = messages.fetch_rows
+    key = broker.columns.primary_key.name
 
-    async def spy_execute(*args: Any) -> Any:
-        executed.append(args)
-        return await execute(*args)
+    async def spy_execute(link: Any, statement: Any, values: Any) -> Any:
+        executed.append((statement.text, *values))
+        return await execute(link, statement, values)
 
-    async def spy_insert(*args: Any) -> int:
-        inserted.append(await insert(*args))
-        return inserted[-1]
+    async def spy_insert(link: Any, statement: Any, values: Any) -> Any:
+        rows = await fetch_rows(link, statement, values)
+        inserted.append(rows[0][key])
+        return rows
 
-    broker.driver.execute = spy_execute  # type: ignore[method-assign]
-    broker.driver.insert = spy_insert  # type: ignore[method-assign]
+    monkeypatch.setattr(messages, "execute_statement", spy_execute)
+    monkeypatch.setattr(messages, "fetch_rows", spy_insert)
 
     with caplog.at_level(logging.WARNING):
         await broker.kick(message_for(b"binds"))

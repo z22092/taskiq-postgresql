@@ -12,13 +12,21 @@ each payload, and ``None`` after ``idle`` seconds without one, so that the
 health check loop lives in the core (``health.notifications``) instead of in
 each driver.
 
-``timeout`` of ``stop``, ``ping`` and ``release`` is optional, since a driver's
-``query_timeout`` can be ``None``, which means no deadline.
+``timeout`` of ``connection``, ``stop``, ``ping`` and ``release`` is optional,
+since a driver's ``query_timeout`` can be ``None``, which means no deadline.
 """
 
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Callable, NamedTuple, Optional, Protocol, Union
+from typing import (
+    Any,
+    Callable,
+    NamedTuple,
+    Optional,
+    Protocol,
+    Union,
+    runtime_checkable,
+)
 
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
 
@@ -92,9 +100,13 @@ class Handle(Protocol):
     def connection(
         self,
         *,
-        timeout: float,
+        timeout: Optional[float],
     ) -> AbstractAsyncContextManager[Connection]:
-        """Lend a connection, waiting at most ``timeout`` seconds for one."""
+        """
+        Lend a connection, waiting at most ``timeout`` seconds for one.
+
+        ``None`` waits for as long as it takes.
+        """
         ...
 
     def listener(self, channel: Identifier) -> Listener:
@@ -118,8 +130,14 @@ class Codec(Protocol):
         ...
 
 
+@runtime_checkable
 class Driver(Codec, Protocol):
-    """A PostgreSQL driver, as the core sees it."""
+    """
+    A PostgreSQL driver, as the core sees it.
+
+    ``isinstance`` tells whether an object has the members of a driver: the
+    names and types of its methods are not checked.
+    """
 
     name: str
     capabilities: Capabilities

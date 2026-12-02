@@ -524,37 +524,54 @@ def declaration_of(component: Component) -> TableDeclaration:
 
 def pool_is_open(component: Component) -> bool:
     """Whether ``component`` holds an open pool of query connections."""
-    return getattr(component.driver, "pool", None) is not None
+    return schema_store(component).link.current_pool() is not None
 
 
 def listen_is_open(broker: PostgresqlBroker) -> bool:
     """Whether ``broker`` holds an open ``LISTEN`` connection."""
-    return broker._store.listen_connection() is not None
+    listening = broker._store._listening
+    return listening is not None and listening.native_connection() is not None
 
 
 def run_migrations_flag(component: Component) -> bool:
-    """The ``run_migrations`` flag the component's driver would start with."""
-    return component.driver.run_migrations
+    """The ``run_migrations`` flag the component would start with."""
+    return schema_store(component).run_migrations
 
 
 def connection_string_of(component: Component) -> str:
     """The connection string the component's query connections use."""
-    return component.driver.connection_string
+    return schema_store(component).link.dsn
 
 
 def listen_connection_string_of(broker: PostgresqlBroker) -> str:
     """The connection string the broker's ``LISTEN`` connection uses."""
-    return broker._store._listen_dsn
+    return broker._store.link.dsn
 
 
 def pool_options(component: Component) -> dict[str, Any]:
     """The options the component hands its pool."""
-    return dict(component.driver.connection_kwargs)
+    return dict(component.driver._pool_options)  # type: ignore[attr-defined]
 
 
 def listen_options(broker: PostgresqlBroker) -> dict[str, Any]:
     """The options the broker hands its ``LISTEN`` connection."""
-    return dict(broker._listen_driver._listen_options)  # type: ignore[attr-defined]
+    return dict(broker.driver._listen_options)  # type: ignore[attr-defined]
+
+
+def swap_pool_options(component: Component, options: dict[str, Any]) -> None:
+    """
+    Give ``component`` a driver of its class whose pool takes ``options``.
+
+    The listener's options and the deadline of its first ``LISTEN`` are kept. Call
+    it before the component starts: the driver it had is let go as it is.
+    """
+    current = component.driver
+    kept: dict[str, Any] = {}
+    if hasattr(current, "_listen_options"):
+        kept["listen_options"] = dict(current._listen_options)
+    if hasattr(current, "_listen_probe_timeout"):
+        kept["listen_probe_timeout"] = current._listen_probe_timeout
+    component.driver = type(current)(**kept, **options)
 
 
 def driver_class_name(component: Component) -> str:
@@ -581,9 +598,9 @@ def library_of(component: Component) -> str:
 
 
 def recovery_settings(broker: PostgresqlBroker) -> dict[str, float]:
-    """The recovery settings the broker handed its query and ``LISTEN`` drivers."""
+    """The recovery settings the broker handed its store and its listener."""
     return {
-        "query_timeout": broker.driver.query_timeout,
+        "query_timeout": broker._store.link.query_timeout,
         "listen_health_check_interval": broker._store._health_check_interval,
         "listen_query_timeout": broker._store._query_timeout,
     }
@@ -591,9 +608,10 @@ def recovery_settings(broker: PostgresqlBroker) -> dict[str, float]:
 
 async def open_and_close_pool(component: Component) -> None:
     """Open the pool with the options the component holds, check it, close it."""
-    async with component.driver:
-        assert pool_is_open(component)
-    await component.driver.on_shutdown()
+    store = schema_store(component)
+    await store.link.port_handle()
+    assert pool_is_open(component)
+    await store.close()
 
 
 async def open_and_close_listen(broker: PostgresqlBroker) -> None:
@@ -709,90 +727,3 @@ def can_abort(driver: str) -> bool:
     module = importlib.import_module(f"taskiq_postgresql.drivers._{driver}_port")
     adapter = getattr(module, f"{driver.capitalize()}PortDriver")
     return bool(adapter.capabilities.abort)
-
-
-# A driver of the port that connects to nothing, for the tests that only need
-# to see what a component asks of the listener it is given.
-
-
-class FakeListener:
-    """A listener that records its start and stop in a shared log."""
-
-    def __init__(self, events: list[str], channel: Any) -> None:
-        self.events = events
-        self.channel = channel
-        self.fail_start: Optional[BaseException] = None
-
-    async def start(self) -> None:
-        """Record the start, or fail as told."""
-        self.events.append("listen.on_startup")
-        if self.fail_start is not None:
-            raise self.fail_start
-
-    async def stop(self, *, timeout: Optional[float]) -> None:
-        """Record the stop."""
-        self.events.append("listen.on_shutdown")
-
-    async def ping(self, *, timeout: Optional[float]) -> None:
-        """Answer the probe."""
-
-    async def receive(self, *, idle: float) -> AsyncIterator[Optional[str]]:
-        """Never used: no test of the fake reads a payload."""
-        raise NotImplementedError
-        yield None
-
-
-class FakeListenHandle:
-    """What a ``FakeListenPort`` hands out; it counts its holders."""
-
-    def __init__(self, driver: "FakeListenPort") -> None:
-        self.driver = driver
-        self.holders = 1
-        self.opened = 0
-
-    async def open(self) -> None:
-        """Count an open."""
-        self.opened += 1
-
-    def listener(self, channel: Any) -> FakeListener:
-        """Build the listener of ``channel``, the one the driver was told to."""
-        listener = FakeListener(self.driver.events, channel)
-        listener.fail_start = self.driver.fail_start
-        self.driver.listeners.append(listener)
-        return listener
-
-    async def release(self, *, timeout: Optional[float]) -> None:
-        """Give one holder back."""
-        self.holders -= 1
-
-
-class FakeListenPort:
-    """A driver of the port whose handles only make ``FakeListener`` objects."""
-
-    name = "fake"
-
-    def __init__(self, events: Optional[list[str]] = None) -> None:
-        # Imported here: the port is the only thing the fake stands in for.
-        from taskiq_postgresql.core.port.protocol import Capabilities  # noqa: PLC0415
-
-        self.capabilities = Capabilities(abort=False)
-        self.events: list[str] = [] if events is None else events
-        self.acquired: list[Any] = []
-        self.handles: list[FakeListenHandle] = []
-        self.listeners: list[FakeListener] = []
-        self.fail_start: Optional[BaseException] = None
-
-    def encode(self, value: object, type_: object) -> object:
-        """Never used."""
-        return value
-
-    def decode(self, value: object, type_: object) -> object:
-        """Never used."""
-        return value
-
-    def acquire(self, dsn_source: Any) -> FakeListenHandle:
-        """Record the source and hand out a handle with one holder."""
-        self.acquired.append(dsn_source)
-        handle = FakeListenHandle(self)
-        self.handles.append(handle)
-        return handle
