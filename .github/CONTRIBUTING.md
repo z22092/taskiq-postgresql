@@ -399,7 +399,8 @@ loads it by name, so this repository needs no change.
 2. **Never build SQL**: The core hands the driver `Statement` and `Script`
    objects and the values to bind. The core calls `Driver.encode` on each value
    before it reaches the `Connection` and `Driver.decode` on each column of
-   the rows that come back, so a `Connection` receives values that are already
+   the rows that come back that the statement declares (`Statement.columns`;
+   any other key is kept as received), so a `Connection` receives values that are already
    encoded. A driver runs the statements it is given; it does not write,
    format or concatenate SQL text.
 3. **Register it by name**: Declare a factory that returns a `Driver` under
@@ -428,8 +429,8 @@ loads it by name, so this repository needs no change.
 6. **Document it**: Say in your README which extra and which PostgreSQL
    versions it needs.
 
-A driver that joins this repository also touches every place that spells out
-the bundled names:
+A driver that joins this repository also touches the places that spell out the
+bundled names, among them:
 
 - `pyproject.toml`: a line in
   `[project.entry-points."taskiq_postgresql.drivers"]` and an extra (run
@@ -451,6 +452,10 @@ the bundled names:
   `taskiq_postgresql/drivers/_<name>_port.py` that its `adapter_class` fixture
   imports, with the class `<Name>Driver`, and an entry in `SMALLEST_POOL` (also
   in `tests/test_migrations.py`) with the smallest pool the driver accepts.
+- `tests/helpers.py`: `run_script` picks the driver's own library by name, and
+  the conformance fixtures use it.
+- The docstrings of `PostgresqlBroker`, `PostgresqlResultBackend` and
+  `PostgresqlSchedulerSource`, which list the names `driver=` accepts.
 - `README.md`: a section for the driver.
 
 #### Plugins are dangerous functionality
