@@ -397,9 +397,11 @@ loads it by name, so this repository needs no change.
    bundled drivers in `taskiq_postgresql/drivers/` show one way to build on
    them.
 2. **Never build SQL**: The core hands the driver `Statement` and `Script`
-   objects and the values to bind. A driver runs them and encodes the values
-   with its `encode` and `decode`; it does not write, format or concatenate
-   SQL text.
+   objects and the values to bind. The core calls `Driver.encode` on each value
+   before it reaches the `Connection` and `Driver.decode` on each column of
+   the rows that come back, so a `Connection` receives values that are already
+   encoded. A driver runs the statements it is given; it does not write,
+   format or concatenate SQL text.
 3. **Register it by name**: Declare a factory that returns a `Driver` under
    the `taskiq_postgresql.drivers` entry-point group in your own
    `pyproject.toml`:
@@ -426,12 +428,30 @@ loads it by name, so this repository needs no change.
 6. **Document it**: Say in your README which extra and which PostgreSQL
    versions it needs.
 
-A driver that joins this repository also gets a line in
-`[project.entry-points."taskiq_postgresql.drivers"]` of `pyproject.toml`, an
-entry in the `BUNDLED` table of `taskiq_postgresql/core/registry.py` (a test
-keeps the two equal; run `make sync` after the change), an extra, its name in
-the `driver` fixture of `tests/conftest.py` so every test runs on it, and a
-section in the README.
+A driver that joins this repository also touches every place that spells out
+the bundled names:
+
+- `pyproject.toml`: a line in
+  `[project.entry-points."taskiq_postgresql.drivers"]` and an extra (run
+  `make sync` afterwards).
+- `taskiq_postgresql/core/registry.py`: the `BUNDLED` table (a test keeps it
+  equal to the entry points).
+- `taskiq_postgresql/drivers/__init__.py`: the `_NAMES` table and the
+  `TYPE_CHECKING` import and `__all__`, so the class can be imported from
+  `taskiq_postgresql.drivers`.
+- `taskiq_postgresql/utils/libs_available.py` and `_catalog_driver` in
+  `taskiq_postgresql/core/stores/schema.py`: the CLI reads the catalog with the
+  first bundled driver installed, and never picks one that is not listed there.
+- `PostgresqlBroker` in `taskiq_postgresql/broker.py`: the names that receive
+  `listen_probe_timeout` when a driver is chosen by name (`psqlpy` and
+  `psycopg` today), if the new driver has that option.
+- `tests/conftest.py`: the name in the `driver` fixture, so every test runs on
+  it.
+- `tests/test_port_conformance.py`: the adapter module
+  `taskiq_postgresql/drivers/_<name>_port.py` that its `adapter_class` fixture
+  imports, with the class `<Name>Driver`, and an entry in `SMALLEST_POOL` (also
+  in `tests/test_migrations.py`) with the smallest pool the driver accepts.
+- `README.md`: a section for the driver.
 
 #### Plugins are dangerous functionality
 
