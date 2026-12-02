@@ -7,7 +7,9 @@ from typing import Any
 import pytest
 
 from taskiq_postgresql.broker import PostgresqlBroker
+from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.migrations import table_schema
+from tests.helpers import word
 from tests.unit.fake_port import FakePort, catalog_text
 
 DSN = "postgresql://u@localhost/db"
@@ -64,3 +66,26 @@ async def test_the_store_release_leaves_the_listener_s_handle_open(
     assert handle.holders == 0
     assert port.events.count("pool.closed") == 1
     assert port.events.index("pool.closed") > port.events.index("listen.on_shutdown")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("driver", ["asyncpg", "psqlpy", "psycopg"])
+async def test_the_listener_before_startup_is_refused_without_the_string(
+    driver: str,
+) -> None:
+    secret = word()
+    # A callable DSN is resolved by startup(): until then the link has none, and
+    # an empty string would make a driver connect to the local defaults.
+    broker = PostgresqlBroker(
+        lambda: f"postgresql://u:{secret}@h/d",
+        driver=driver,  # ty: ignore[invalid-argument-type]
+    )
+
+    with pytest.raises(DatabaseConnectionError) as raised:
+        await broker._store.listen_start(broker._channel)
+
+    assert str(raised.value).startswith("No connection string yet")
+    assert "call startup() before using the component" in str(raised.value)
+    assert secret not in str(raised.value)
+    assert secret not in repr(raised.value)
+    assert broker._store._listening is None

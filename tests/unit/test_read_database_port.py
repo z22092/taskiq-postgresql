@@ -101,7 +101,7 @@ async def test_the_pool_the_read_opened__is_closed() -> None:
     assert port.events[-1] == "pool.closed"
 
 
-async def test_a_pool_that_never_opened__is_left_alone() -> None:
+async def test_a_pool_that_cannot_be_made__gives_its_holder_back() -> None:
     port, store = built()
 
     async def refuse() -> None:

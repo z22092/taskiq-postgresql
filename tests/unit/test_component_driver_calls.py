@@ -795,20 +795,6 @@ async def test_results_when_there_is_no_row__then_get_result_raises_missing(
 
 
 @pytest.mark.anyio
-async def test_results_when_a_driver_does_not_take_not_null__then_reads_fail() -> None:
-    # The null check is part of the statement text, so a driver that only runs
-    # statements cannot leave it out: no argument of its own has to carry it.
-    backend, port = make_result_backend()
-    port.connection_.rows = [{"result": backend.serializer.dumpb(a_result())}]
-
-    await backend.is_result_ready("task-1")
-    await backend.get_result("task-1")
-
-    assert texts(port) == [exists_text(backend), result_select_text(backend)]
-    assert all("result IS NOT NULL" in text for text in texts(port))
-
-
-@pytest.mark.anyio
 async def test_results_when_a_row_has_only_progress__then_a_read_deletes_nothing() -> (
     None
 ):

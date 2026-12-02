@@ -1,21 +1,24 @@
 """
-A value no driver can bind raises the same type through a store as on the port.
+A value no driver can bind raises the same type through a store as it always did.
 
 ``not-a-uuid`` is no value for the result backend's ``UUID`` key. What each
-driver does with it differs (asyncpg and psycopg let the server refuse it,
-psqlpy fails while it shapes the bind, inside the lend for a write and before it
-for a read), and the stores must not change that: a caller that catches the type
-keeps catching it. The oracle is the same statement and values sent straight to
-a connection lent by the component's driver, so no type is written down here;
-each test runs an operation both ways and compares.
+driver does with it differs, and the stores must not change that: a caller that
+catches the type keeps catching it. The types are written down here, the ones
+each driver raised before the stores ran on the port: asyncpg refuses the value
+while it encodes the argument (``DataError``); psycopg's error comes out of the
+lend as a ``DatabaseConnectionError``; psqlpy fails while it shapes the bind
+(a ``ValueError``), which a write and ``is_result_ready`` do inside the lend,
+so it comes out as a ``DatabaseConnectionError``, and ``get_result`` and
+``get_progress`` do before it, so it stays a ``ValueError``.
 """
 
 from typing import Any, Awaitable, Callable
 
 import pytest
+from asyncpg.exceptions import DataError
 from taskiq import TaskiqResult
 
-from taskiq_postgresql.core.port.codec import binds
+from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 
 pytestmark = pytest.mark.anyio
@@ -33,52 +36,26 @@ OPERATIONS: dict[str, Callable[[PostgresqlResultBackend[Any]], Awaitable[Any]]] 
 }
 
 
-def statement_of(backend: PostgresqlResultBackend[Any], operation: str) -> Any:
-    """Return the statement and the values the store sends for ``operation``."""
-    statements = backend._store._statements
-    data = b"data"
-    return {
-        "set_result": (statements.set, [BAD_ID, data]),
-        "is_result_ready": (statements.exists, [BAD_ID]),
-        "get_result": (statements.get, [BAD_ID]),
-        "get_progress": (statements.get_progress, [BAD_ID]),
-    }[operation]
-
-
-async def raised_by(
-    backend: PostgresqlResultBackend[Any],
-    operation: str,
-    *,
-    path: str,
-) -> type[BaseException]:
-    """Run ``operation`` the way ``path`` names and return what it raised."""
-    with pytest.raises(Exception) as raised:
-        if path == "store":
-            await OPERATIONS[operation](backend)
-        else:
-            statement, values = statement_of(backend, operation)
-            link = backend._store.link
-            handle, driver = await link.port_handle()
-            # A select shapes its values ahead of the lend where the driver
-            # wants it, so the error is not the one the lend gives.
-            select = operation in {"get_result", "get_progress"}
-            ahead = (
-                binds(driver, statement, values)
-                if select and link.port_encodes_before_lend
-                else None
-            )
-            async with handle.connection(timeout=link.port_lease_timeout) as lent:
-                args = binds(driver, statement, values) if ahead is None else ahead
-                await lent.fetch(statement, args)
-    return type(raised.value)
+# The type each driver raised for each operation, by the driver's name.
+EXPECTED: dict[str, dict[str, type[BaseException]]] = {
+    "asyncpg": dict.fromkeys(OPERATIONS, DataError),
+    "psycopg": dict.fromkeys(OPERATIONS, DatabaseConnectionError),
+    "psqlpy": {
+        "set_result": DatabaseConnectionError,
+        "is_result_ready": DatabaseConnectionError,
+        "get_result": ValueError,
+        "get_progress": ValueError,
+    },
+}
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
 async def test_a_bad_bind__raises_the_same_type_on_the_port_as_today(
     result_backend: PostgresqlResultBackend[Any],
     operation: str,
+    driver: str,
 ) -> None:
-    port = await raised_by(result_backend, operation, path="port")
-    store = await raised_by(result_backend, operation, path="store")
+    with pytest.raises(Exception) as raised:
+        await OPERATIONS[operation](result_backend)
 
-    assert store is port
+    assert type(raised.value) is EXPECTED[driver][operation]
