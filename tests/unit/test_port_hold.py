@@ -8,6 +8,7 @@ it makes and closes the pool, what an error says) is proved here of
 """
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -374,7 +375,12 @@ async def test_when_the_listener_and_the_release_both_fail__then_both_errors_are
     async def failing_stop(*, timeout: Any) -> None:
         raise RuntimeError("could not close")
 
+    finished: list[str] = []
+
     async def failing_release(*, timeout: Any) -> None:
+        # A real release closes the pool, which takes a while, and then fails.
+        await asyncio.sleep(0.05)
+        finished.append("release")
         raise release_error
 
     listener.stop = failing_stop  # type: ignore[method-assign]
@@ -386,3 +392,130 @@ async def test_when_the_listener_and_the_release_both_fail__then_both_errors_are
     # The listener's error is the one raised; the release's error rides on it.
     assert raised.value.__cause__ is release_error
     assert hold.listener is None
+    # The release ran to the end before the error was raised.
+    assert finished == ["release"]
+
+
+class _SqlstateError(Exception):
+    """An error that carries a SQLSTATE, as the drivers' own errors do."""
+
+    def __init__(self, text: str, sqlstate: str) -> None:
+        super().__init__(text)
+        self.sqlstate = sqlstate
+
+
+def _error_with_cause() -> RuntimeError:
+    try:
+        try:
+            raise ValueError("inner")
+        except ValueError as inner:
+            raise RuntimeError("could not close") from inner
+    except RuntimeError as error:
+        return error
+
+
+def _error_with_context() -> RuntimeError:
+    try:
+        try:
+            raise ValueError("inner")
+        except ValueError:
+            raise RuntimeError("could not close")  # noqa: B904
+    except RuntimeError as error:
+        return error
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("make", [_error_with_cause, _error_with_context])
+async def test_when_only_the_listener_fails__then_its_own_chain_is_kept(
+    make: Any,
+) -> None:
+    hold, port = _slow_listen_hold(0.0)
+    await hold.start(_channel(), None)
+    listener = hold.listener
+    assert listener is not None
+    failure = make()
+    cause, context = failure.__cause__, failure.__context__
+    suppressed = failure.__suppress_context__
+
+    async def failing_stop(*, timeout: Any) -> None:
+        raise failure
+
+    listener.stop = failing_stop  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="could not close") as raised:
+        await hold.stop(None)
+
+    assert raised.value is failure
+    assert raised.value.__cause__ is cause
+    assert raised.value.__context__ is context
+    assert raised.value.__suppress_context__ is suppressed
+    assert port.handle.holders == 0
+
+
+@pytest.mark.anyio
+async def test_when_both_fail_and_the_listener_error_has_a_cause__then_it_is_kept_and_the_release_is_logged(  # noqa: E501
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hold, port = _slow_listen_hold(0.0)
+    await hold.start(_channel(), None)
+    listener = hold.listener
+    assert listener is not None
+    failure = _error_with_cause()
+    cause = failure.__cause__
+    secret = word()
+    state = "57P01"
+    finished: list[str] = []
+
+    async def failing_stop(*, timeout: Any) -> None:
+        raise failure
+
+    async def failing_release(*, timeout: Any) -> None:
+        await asyncio.sleep(0.05)
+        finished.append("release")
+        raise _SqlstateError(f"cannot close postgresql://u:{secret}@h/d", state)
+
+    listener.stop = failing_stop  # type: ignore[method-assign]
+    port.handle.release = failing_release  # type: ignore[method-assign]
+
+    with (
+        caplog.at_level(logging.WARNING, logger="taskiq_postgresql.core.port.hold"),
+        pytest.raises(RuntimeError, match="could not close") as raised,
+    ):
+        await hold.stop(None)
+
+    assert raised.value is failure
+    assert raised.value.__cause__ is cause
+    assert finished == ["release"]
+    records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(records) == 1
+    text = records[0].getMessage()
+    # The type and the SQLSTATE say what failed; the text and the traceback
+    # may carry the connection string, so neither is logged.
+    assert "_SqlstateError" in text
+    assert state in text
+    assert secret not in text
+    assert records[0].exc_info is None
+    assert secret not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_when_the_listener_stop_cancels_itself__then_the_release_finishes_and_it_propagates() -> (  # noqa: E501
+    None
+):
+    hold, port = _slow_listen_hold(0.05)
+    await hold.start(_channel(), None)
+    listener = hold.listener
+    assert listener is not None
+    before = asyncio.all_tasks()
+
+    async def cancelling_stop(*, timeout: Any) -> None:
+        raise asyncio.CancelledError
+
+    listener.stop = cancelling_stop  # type: ignore[method-assign]
+
+    with pytest.raises(asyncio.CancelledError):
+        await hold.stop(None)
+
+    assert port.handle.holders == 0
+    assert "pool.closed" in port.events
+    assert asyncio.all_tasks() - before == set()
