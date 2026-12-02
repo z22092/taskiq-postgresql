@@ -12,7 +12,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any, Generic, Optional, TypeVar
+from typing import Any, Generic, Optional, TypeVar, cast
 
 from taskiq_postgresql.core.port.errors import connection_error
 from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Listener
@@ -193,7 +193,9 @@ class HandleBase(ABC, Generic[P, N]):
         pool, failure = await self._attempt()
         if failure is not None:
             raise failure
-        return pool  # ty: ignore[invalid-return-type]  # set whenever failure is None
+        # _attempt returns a pool whenever failure is None. A cast, not an
+        # ignore comment, because ty renames its rules between releases.
+        return cast("P", pool)
 
     async def _attempt(self) -> "tuple[Optional[P], Optional[Exception]]":
         # The redacted error is returned and raised by the caller, outside
