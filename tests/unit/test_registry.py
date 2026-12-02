@@ -200,7 +200,6 @@ def test_a_bundled_driver_whose_package_is_missing_names_its_extra(
         + " " * 17
         + f"Please install it with `pip install taskiq-postgresql[{name}]`."
     )
-    assert isinstance(missing.value.__cause__, ImportError)
 
 
 def test_listing_the_drivers_loads_none() -> None:

@@ -115,7 +115,8 @@ class Registry:
                 several installed packages register it, with their names.
             ImportError: if the plugin cannot be imported, usually because
                 its optional dependency is missing; the message says what to
-                install, and the import error is the cause.
+                install, and the import error is the cause (a bundled
+                driver's message has no cause: it is the whole report).
             TypeError: if the entry point does not name a callable.
         """
         entry_point = self._select(name)
@@ -123,7 +124,9 @@ class Registry:
             loaded = entry_point.load()
         except ImportError as error:
             if self._bundled_missing is not None and name in self._bundled:
-                raise ImportError(self._bundled_missing(name)) from error
+                # The text is the whole report for a bundled driver: the failed
+                # import behind it names a module the user cannot act on.
+                raise ImportError(self._bundled_missing(name)) from None
             raise ImportError(self._install_hint(entry_point, error)) from error
         if not callable(loaded):
             raise TypeError(

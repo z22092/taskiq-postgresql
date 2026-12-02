@@ -25,6 +25,42 @@ from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
 
 
+async def _finish(
+    releasing: "asyncio.Future[None]",
+    stopping: "Optional[asyncio.Future[None]]",
+) -> Optional[asyncio.CancelledError]:
+    """
+    Wait until both futures are done, whatever happens to the caller.
+
+    A cancelled caller cancels the listener's stop but still waits for the
+    release, since an abandoned release leaves the pool open and its
+    connections with it. ``asyncio.wait`` leaves its futures running when it is
+    cancelled, so no task outlives this call.
+
+    Returns:
+        The cancellation the caller received, to raise once both are done, or
+        ``None``.
+    """
+    cancelled: Optional[asyncio.CancelledError] = None
+    pending = {future for future in (releasing, stopping) if future is not None}
+    while pending:
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError as error:
+            cancelled = error
+            if stopping is not None:
+                stopping.cancel()
+        pending = {future for future in pending if not future.done()}
+    return cancelled
+
+
+def _error_of(future: "Optional[asyncio.Future[None]]") -> Optional[BaseException]:
+    """Return the error a finished future ended with; its outcome is read either way."""
+    if future is None or future.cancelled():
+        return None
+    return future.exception()
+
+
 class HandleHold:
     """The handle a store holds, and the driver that made it."""
 
@@ -197,6 +233,11 @@ class ListenHold:
         whole ``timeout`` on a connection that does not answer, and one after
         the other they would take twice as long as the store's own close.
 
+        The release always runs to the end, also when this call is cancelled:
+        the cancellation stops the listener's close and is raised once the
+        release is done. When both fail, the listener's error is raised with
+        the release's error as its ``__cause__``.
+
         Args:
             timeout: seconds the close may take before it is done by force.
         """
@@ -204,16 +245,25 @@ class ListenHold:
         self._handle = self._listener = None
         if handle is None:
             return
-        stopping = [] if listener is None else [listener.stop(timeout=timeout)]
-        outcomes = await asyncio.gather(
-            *stopping,
-            handle.release(timeout=timeout),
-            return_exceptions=True,
+        # The listener's close is scheduled first, so it takes its first step
+        # before the release does, as it did under gather.
+        stopping = (
+            None
+            if listener is None
+            else asyncio.ensure_future(listener.stop(timeout=timeout))
         )
-        # The listener's error first, as when it was closed before the release.
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                raise outcome
+        releasing = asyncio.ensure_future(handle.release(timeout=timeout))
+        cancelled = await _finish(releasing, stopping)
+        listener_error = _error_of(stopping)
+        release_error = _error_of(releasing)
+        if cancelled is not None:
+            raise cancelled
+        if listener_error is not None:
+            # The listener's error first, as when it was closed before the
+            # release; the release's error, if any, rides on it as its cause.
+            raise listener_error from release_error
+        if release_error is not None:
+            raise release_error
 
     async def payloads(
         self,
