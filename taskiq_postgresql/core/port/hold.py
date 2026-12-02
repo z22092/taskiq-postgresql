@@ -12,9 +12,10 @@ defines.
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from math import inf
-from typing import Any, Optional
+from typing import Any, Final, Optional
 
 from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN, connection_error
 from taskiq_postgresql.core.port.handle import HandleBase, LoopLock
@@ -23,6 +24,10 @@ from taskiq_postgresql.core.port.protocol import Driver, Handle, Listener
 from taskiq_postgresql.core.sql import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
+
+logger = logging.getLogger(__name__)
+
+_SQLSTATE_LENGTH: Final = 5
 
 
 async def _finish(
@@ -55,10 +60,31 @@ async def _finish(
 
 
 def _error_of(future: "Optional[asyncio.Future[None]]") -> Optional[BaseException]:
-    """Return the error a finished future ended with; its outcome is read either way."""
-    if future is None or future.cancelled():
+    """
+    Return the error a finished future ended with, or ``None``.
+
+    A future its own coroutine cancelled ends with its ``CancelledError``,
+    which counts as an error here: the caller was not the one to cancel it.
+    """
+    if future is None:
         return None
-    return future.exception()
+    try:
+        return future.exception()
+    except asyncio.CancelledError as error:
+        return error
+
+
+def _summary(error: BaseException) -> str:
+    """
+    Return the type of ``error`` and its SQLSTATE, and nothing it says.
+
+    The text of a driver's error may carry the connection string, and the log
+    is not the place the port's errors are redacted.
+    """
+    state = getattr(error, "sqlstate", None)
+    if isinstance(state, str) and len(state) == _SQLSTATE_LENGTH:
+        return f"{type(error).__name__} (SQLSTATE {state})"
+    return type(error).__name__
 
 
 class HandleHold:
@@ -259,9 +285,19 @@ class ListenHold:
         if cancelled is not None:
             raise cancelled
         if listener_error is not None:
+            if release_error is None:
+                # Raised as it is, with its own cause and context.
+                raise listener_error
             # The listener's error first, as when it was closed before the
-            # release; the release's error, if any, rides on it as its cause.
-            raise listener_error from release_error
+            # release. The release's error rides on it as its cause, unless
+            # it has one of its own, which is worth more: that one is logged.
+            if listener_error.__cause__ is None:
+                raise listener_error from release_error
+            logger.warning(
+                "the handle release failed too, after the listener stop: %s",
+                _summary(release_error),
+            )
+            raise listener_error
         if release_error is not None:
             raise release_error
 
