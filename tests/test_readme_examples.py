@@ -59,6 +59,7 @@ from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend, migrati
 from taskiq_postgresql.cli import PostgresqlCMD
 from taskiq_postgresql.contrib.alembic import alembic_format
 from taskiq_postgresql.contrib.sqlalchemy import add_taskiq_tables
+from taskiq_postgresql.drivers import PsqlpyDriver, PsycopgDriver
 from taskiq_postgresql.migrations import (
     FormatOptions,
     migration_statements,
@@ -111,6 +112,15 @@ ALEMBIC_SECTION = "alembic"
 DJANGO_SECTION = "django"
 DEFAULT_TABLES = {"taskiq_messages", "taskiq_results", "taskiq_schedulers"}
 README_ROLE = "taskiq_worker"
+# The class each bundled driver name stands for, as the README writes it.
+DRIVER_CLASSES = {
+    "asyncpg": "AsyncpgDriver",
+    "psqlpy": "PsqlpyDriver",
+    "psycopg": "PsycopgDriver",
+}
+COMPONENTS = 3
+# The quickstart names the class once to import it and once in each component.
+CLASS_NAMES_IN_THE_QUICKSTART = COMPONENTS + 1
 
 # One pass over headings and fences, so a block knows its section and a "# ..."
 # comment inside a fence is never read as a heading.
@@ -164,6 +174,22 @@ def _scripts() -> dict[str, str]:
     return {
         block.id: block.source for block in _blocks("python") if block.id in SCRIPTS
     }
+
+
+def _app_for(driver: str) -> str:
+    """
+    Return the quickstart's ``app.py`` run on ``driver``.
+
+    The README shows the asyncpg instance in each of the three components, so
+    the swap changes the class and keeps the count: the three drivers all run
+    the same quickstart, and a README that stopped writing the instances would
+    fail here instead of running on the default.
+    """
+    source = _scripts()["app.py"]
+    assert source.count("AsyncpgDriver") == CLASS_NAMES_IN_THE_QUICKSTART
+    assert source.count("driver=AsyncpgDriver()") == COMPONENTS
+    assert source.count("from taskiq_postgresql.drivers import AsyncpgDriver\n") == 1
+    return source.replace("AsyncpgDriver", DRIVER_CLASSES[driver])
 
 
 def _other_blocks() -> list[Block]:
@@ -361,6 +387,23 @@ def test_when_a_tls_block_runs__then_all_three_components_hold_its_options(
     monkeypatch.setenv("POSTGRESQL_URL", scratch_dsn)
     namespace = _run_block(block, ca_file)
     broker = namespace["broker"]
+    # Each component is handed an instance of the block's driver, so the
+    # options the block shows go to the constructor of the driver.
+    driver_class = DRIVER_CLASSES[library_of(broker)]
+    passed = [
+        keyword.value
+        for call in ast.walk(ast.parse(block.source))
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id.startswith("Postgresql")
+        for keyword in call.keywords
+        if keyword.arg == "driver"
+    ]
+    assert len(passed) == COMPONENTS
+    for value in passed:
+        assert isinstance(value, ast.Call)
+        assert isinstance(value.func, ast.Name)
+        assert value.func.id == driver_class
     held = [
         pool_options(broker),
         listen_options(broker),
@@ -514,6 +557,60 @@ def test_when_a_constructor_table_is_read__then_the_driver_type_names_str_and_dr
     assert "str" in annotation
     assert "Driver" in annotation
     assert types["driver"] == "`str` or `Driver`"
+
+
+def _section_text(heading: str) -> str:
+    """Return the README text under ``heading``, up to the next heading."""
+    text = README.read_text(encoding="utf-8")
+    start = re.search(rf"^#{{2,3}} {re.escape(heading)}$", text, re.MULTILINE)
+    assert start is not None, heading
+    rest = text[start.end() :]
+    end = re.search(r"^#{2,3} ", rest, re.MULTILINE)
+    return rest[: end.start()] if end else rest
+
+
+def _prose(section: str) -> list[str]:
+    """Return the paragraphs of ``section`` outside its code blocks, on one line."""
+    outside = re.sub(r"^```.*?^```$", "", section, flags=re.DOTALL | re.MULTILINE)
+    return [" ".join(part.split()) for part in outside.split("\n\n") if part.strip()]
+
+
+def test_when_the_quickstart_is_read__then_the_default_name_is_the_asyncpg_driver_instance() -> (  # noqa: E501
+    None
+):
+    """The README says the default name is the by-name form of ``AsyncpgDriver()``."""
+    for component in (
+        PostgresqlBroker,
+        PostgresqlResultBackend,
+        PostgresqlSchedulerSource,
+    ):
+        assert inspect.signature(component).parameters["driver"].default == "asyncpg"
+    paragraphs = [
+        paragraph
+        for paragraph in _prose(_section_text("Quickstart"))
+        if '"asyncpg"' in paragraph and "AsyncpgDriver()" in paragraph
+    ]
+    assert len(paragraphs) == 1, paragraphs
+    assert "default" in paragraphs[0]
+
+
+def test_when_the_driver_options_are_read__then_an_instance_has_its_own_first_listen_deadline() -> (  # noqa: E501
+    None
+):
+    """With an instance the first ``LISTEN`` waits for the driver's own deadline."""
+    deadlines = {
+        driver: inspect.signature(driver).parameters["listen_probe_timeout"].default
+        for driver in (PsqlpyDriver, PsycopgDriver)
+    }
+    assert set(deadlines.values()) == {30.0}
+    paragraphs = [
+        paragraph
+        for paragraph in _prose(_section_text("Driver options"))
+        if "listen_probe_timeout" in paragraph
+    ]
+    assert len(paragraphs) == 1, paragraphs
+    assert "query_timeout" in paragraphs[0]
+    assert f"{30.0:g} s" in paragraphs[0]
 
 
 UNUSED_ARGUMENTS = ("max_retry_attempts", "pool_kwargs")
@@ -721,11 +818,7 @@ def test_when_the_quickstart_is_followed__then_a_task_runs_and_a_schedule_is_sto
     tmp_path: Path,
 ) -> None:
     scripts = _scripts()
-    assert scripts["app.py"].count('driver="asyncpg"') == 3  # noqa: PLR2004
-    scripts["app.py"] = scripts["app.py"].replace(
-        'driver="asyncpg"',
-        f'driver="{driver}"',
-    )
+    scripts["app.py"] = _app_for(driver)
     for name, source in scripts.items():
         (tmp_path / name).write_text(source, encoding="utf-8")
     env = _environment(scratch_dsn)
@@ -795,12 +888,7 @@ def _default_schemas() -> list[migrations.TableSchema]:
 
 def _write_app(directory: Path, driver: str) -> None:
     """Write the quickstart's ``app.py`` with ``driver`` in place of asyncpg."""
-    source = _scripts()["app.py"]
-    assert source.count('driver="asyncpg"') == 3  # noqa: PLR2004
-    (directory / "app.py").write_text(
-        source.replace('driver="asyncpg"', f'driver="{driver}"'),
-        encoding="utf-8",
-    )
+    (directory / "app.py").write_text(_app_for(driver), encoding="utf-8")
 
 
 async def _tables(dsn: str) -> set[str]:
