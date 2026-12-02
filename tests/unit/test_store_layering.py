@@ -6,7 +6,9 @@ A component talks to the database through its store, and the CLI and
 ``__init__`` of the three component classes, where there are exactly two: the
 assignment of the driver they build, which stays an attribute anyone may
 patch or replace, and the read inside the function handed to the schema store.
-``listen_driver`` is another attribute name and is not covered.
+The driver a broker listens with is held the same way (its name is in
+``LISTEN_DRIVER_NAMES``): read only in the ``__init__``, so a broker listens
+through its store.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ COMPONENT_CLASSES = frozenset(
     {"PostgresqlBroker", "PostgresqlResultBackend", "PostgresqlSchedulerSource"},
 )
 CLI_FORBIDDEN_NAMES = frozenset({"QueryDriver", "get_db_driver"})
+LISTEN_DRIVER_NAMES = frozenset({"listen_driver", "_listen_driver"})
 
 
 def _driver_attributes(tree: ast.AST) -> list[ast.Attribute]:
@@ -59,6 +62,32 @@ def test_nothing_reads_the_query_driver_outside_the_init(name: str) -> None:
         f"{name} reaches the query driver at "
         + ", ".join(f"taskiq_postgresql/{name}:{line}" for line in lines)
         + "; go through the store"
+    )
+
+
+def _listen_driver_outside_the_init(path: Path) -> list[int]:
+    """Line numbers of the listen driver's attribute outside a component's init."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    allowed = {id(child) for init in _component_inits(tree) for child in ast.walk(init)}
+    return sorted(
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr in LISTEN_DRIVER_NAMES
+        and id(node) not in allowed
+    )
+
+
+def test_no_source_reads_a_listen_driver() -> None:
+    hits = [
+        f"taskiq_postgresql/{name}:{line}"
+        for name in SOURCES
+        for line in _listen_driver_outside_the_init(PACKAGE / name)
+    ]
+    assert not hits, (
+        "a source reaches the listen driver at "
+        + ", ".join(hits)
+        + "; listen through the store"
     )
 
 

@@ -31,6 +31,7 @@ from taskiq_postgresql.drivers._asyncpg import AsyncpgDriver
 from taskiq_postgresql.exceptions import ResultIsMissingError, SchemaNotReadyError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
+from tests.helpers import FakeListenDriver as FakePortListener
 from tests.helpers import word
 
 DSN = "postgresql://u@localhost/db"
@@ -677,6 +678,32 @@ async def test_broker_when_it_shuts_down__then_both_drivers_are_closed() -> None
 
     assert driver.calls == [("on_shutdown", (), {})]
     assert events == ["listen.on_shutdown"]
+
+
+@pytest.mark.anyio
+async def test_the_broker_listens_through_its_store() -> None:
+    broker, _, _ = make_broker()
+    port = FakePortListener()
+    broker._listen_driver = port
+    store = broker._store
+    store.bind(DSN)
+
+    await store.listen_start(broker._channel)
+
+    # The listener holds a handle of its own, on the dsn the store was bound to
+    # and the channel as the database folds it.
+    assert port.acquired == [DSN]
+    assert [listener.channel.name for listener in port.listeners] == ["mixedchannel"]
+    assert [handle.holders for handle in port.handles] == [1]
+    assert port.events == ["listen.on_startup"]
+
+    await store.listen_stop()
+
+    assert port.events == ["listen.on_startup", "listen.on_shutdown"]
+    assert [handle.holders for handle in port.handles] == [0]
+    # Stopping what is stopped does nothing.
+    await store.listen_stop()
+    assert port.events == ["listen.on_startup", "listen.on_shutdown"]
 
 
 """The calls of the result backend."""

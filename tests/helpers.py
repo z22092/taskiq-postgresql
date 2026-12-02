@@ -707,3 +707,90 @@ def can_abort(driver: str) -> bool:
     module = importlib.import_module(f"taskiq_postgresql.drivers._{driver}_port")
     adapter = getattr(module, f"{driver.capitalize()}PortDriver")
     return bool(adapter.capabilities.abort)
+
+
+# A driver of the port that connects to nothing, for the tests that only need
+# to see what a component asks of the listener it is given.
+
+
+class FakeListener:
+    """A listener that records its start and stop in a shared log."""
+
+    def __init__(self, events: list[str], channel: Any) -> None:
+        self.events = events
+        self.channel = channel
+        self.fail_start: Optional[BaseException] = None
+
+    async def start(self) -> None:
+        """Record the start, or fail as told."""
+        self.events.append("listen.on_startup")
+        if self.fail_start is not None:
+            raise self.fail_start
+
+    async def stop(self, *, timeout: Optional[float]) -> None:
+        """Record the stop."""
+        self.events.append("listen.on_shutdown")
+
+    async def ping(self, *, timeout: Optional[float]) -> None:
+        """Answer the probe."""
+
+    async def receive(self, *, idle: float) -> AsyncIterator[Optional[str]]:
+        """Never used: no test of the fake reads a payload."""
+        raise NotImplementedError
+        yield None
+
+
+class FakeListenHandle:
+    """What a ``FakeListenDriver`` hands out; it counts its holders."""
+
+    def __init__(self, driver: "FakeListenDriver") -> None:
+        self.driver = driver
+        self.holders = 1
+        self.opened = 0
+
+    async def open(self) -> None:
+        """Count an open."""
+        self.opened += 1
+
+    def listener(self, channel: Any) -> FakeListener:
+        """Build the listener of ``channel``, the one the driver was told to."""
+        listener = FakeListener(self.driver.events, channel)
+        listener.fail_start = self.driver.fail_start
+        self.driver.listeners.append(listener)
+        return listener
+
+    async def release(self, *, timeout: Optional[float]) -> None:
+        """Give one holder back."""
+        self.holders -= 1
+
+
+class FakeListenDriver:
+    """A driver of the port whose handles only make ``FakeListener`` objects."""
+
+    name = "fake"
+
+    def __init__(self, events: Optional[list[str]] = None) -> None:
+        # Imported here: the port is the only thing the fake stands in for.
+        from taskiq_postgresql.core.port.protocol import Capabilities  # noqa: PLC0415
+
+        self.capabilities = Capabilities(abort=False)
+        self.events: list[str] = [] if events is None else events
+        self.acquired: list[Any] = []
+        self.handles: list[FakeListenHandle] = []
+        self.listeners: list[FakeListener] = []
+        self.fail_start: Optional[BaseException] = None
+
+    def encode(self, value: object, type_: object) -> object:
+        """Never used."""
+        return value
+
+    def decode(self, value: object, type_: object) -> object:
+        """Never used."""
+        return value
+
+    def acquire(self, dsn_source: Any) -> FakeListenHandle:
+        """Record the source and hand out a handle with one holder."""
+        self.acquired.append(dsn_source)
+        handle = FakeListenHandle(self)
+        self.handles.append(handle)
+        return handle
