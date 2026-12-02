@@ -160,7 +160,9 @@ def test_a_non_bundled_name_this_package_and_another_declare_is_refused(
     # bundled table does.
     register(
         monkeypatch,
-        FakeEntryPoint("tables", never_loaded, dist=FakeDistribution("taskiq-postgresql")),
+        FakeEntryPoint(
+            "tables", never_loaded, dist=FakeDistribution("taskiq-postgresql")
+        ),
         FakeEntryPoint("tables", never_loaded, dist=FakeDistribution("acme-tables")),
     )
 

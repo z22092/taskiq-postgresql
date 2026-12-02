@@ -43,6 +43,7 @@ from typing import (
 )
 
 from taskiq_postgresql.abc.driver import QueryDriver
+from taskiq_postgresql.core.registry import BUNDLED, FORMATS_GROUP, Registry
 from taskiq_postgresql.core.sql.catalog import (
     CatalogTable,
     Column,
@@ -178,7 +179,7 @@ ProblemCode = Literal[
 ]
 """What is wrong with an object in a way no migration step fixes."""
 
-MIGRATION_FORMATS_GROUP: Final = "taskiq_postgresql.migration_formats"
+MIGRATION_FORMATS_GROUP: Final = FORMATS_GROUP
 """The entry-point group that ``taskiq postgresql generate --format`` reads."""
 
 DEFAULT_LOCK_TIMEOUT: Final = 10
@@ -1627,16 +1628,16 @@ def available_formats() -> list[str]:
     Returns:
         The format names, sorted.
     """
-    return sorted({entry_point.name for entry_point in _entry_points()})
+    return _format_registry().names()
 
 
 def load_format(name: str) -> MigrationFormat:
     """
     Load a migration format registered under ``MIGRATION_FORMATS_GROUP``.
 
-    A format this package registers, such as ``sql``, is always the one
-    loaded, whatever else registers its name. Any other name must be
-    registered by one installed package only.
+    A format this package ships, such as ``sql``, is always the one loaded,
+    whatever else registers its name. Any other name must be registered by
+    one installed package only, and only that entry point is loaded.
 
     Args:
         name: The entry-point name, for example ``"sql"``.
@@ -1647,63 +1648,31 @@ def load_format(name: str) -> MigrationFormat:
     Raises:
         UnknownMigrationFormatError: if no installed package registers ``name``;
             the error lists the available formats.
-        AmbiguousMigrationFormatError: if several installed packages, none of
-            them this one, register ``name``; the error names them.
+        AmbiguousMigrationFormatError: if several installed packages register
+            ``name`` and this package does not ship it; the error names them.
         ImportError: if the format cannot be imported, usually because its
             optional dependency is missing; the message says what to install.
         TypeError: if the entry point does not name a callable.
     """
-    found = [entry_point for entry_point in _entry_points() if entry_point.name == name]
-    if not found:
-        raise UnknownMigrationFormatError(name, available_formats())
-    own = [
-        entry_point
-        for entry_point in found
-        if _distribution_name(entry_point) == _DISTRIBUTION
-    ]
-    # Otherwise the order of sys.path would choose, and an installed package
-    # could replace a format without anyone noticing.
-    if not own and len(found) > 1:
-        raise AmbiguousMigrationFormatError(
-            name,
-            sorted(
-                _distribution_name(entry_point) or "<unknown>" for entry_point in found
-            ),
-        )
-    entry_point = (own or found)[0]
-    try:
-        loaded = entry_point.load()
-    except ImportError as error:
-        raise ImportError(_install_hint(entry_point, error)) from error
-    if not callable(loaded):
-        raise TypeError(
-            f"the migration format {name!r} names {type(loaded).__name__}, "
-            "not a callable",
-        )
-    return loaded
+    return _format_registry().load(name)
+
+
+def _format_registry() -> Registry:
+    # Built on each call, so ``_entry_points`` is read when it is used and a
+    # test can swap it.
+    return Registry(
+        MIGRATION_FORMATS_GROUP,
+        "migration format",
+        BUNDLED[MIGRATION_FORMATS_GROUP],
+        UnknownMigrationFormatError,
+        AmbiguousMigrationFormatError,
+        _entry_points,
+    )
 
 
 def _entry_points() -> Iterable[Any]:
     """Return the entry points of ``MIGRATION_FORMATS_GROUP``, unloaded."""
     return entry_points(group=MIGRATION_FORMATS_GROUP)
-
-
-def _distribution_name(entry_point: Any) -> Optional[str]:
-    # An EntryPoint built by hand, rather than read from an installed
-    # package, has no distribution.
-    distribution = getattr(entry_point, "dist", None)
-    return None if distribution is None else distribution.name
-
-
-def _install_hint(entry_point: Any, error: ImportError) -> str:
-    package = _distribution_name(entry_point) or _DISTRIBUTION
-    # A format's optional dependencies go in an extra named after the format,
-    # unless the entry point names its extras.
-    extra = ",".join(getattr(entry_point, "extras", None) or [entry_point.name])
-    return (
-        f"Migration format {entry_point.name!r} is not installed ({error}). "
-        f"Please install it with `pip install '{package}[{extra}]'`."
-    )
 
 
 def _component_kind(kind: object) -> ComponentKind:

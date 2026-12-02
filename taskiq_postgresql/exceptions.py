@@ -1,4 +1,6 @@
-from typing import TYPE_CHECKING, Final, Sequence
+from typing import TYPE_CHECKING, Final, Iterable, Sequence
+
+from taskiq_postgresql.core.sql.identifier import excerpt
 
 if TYPE_CHECKING:
     from taskiq_postgresql.migrations import PendingStep, SchemaProblem
@@ -23,6 +25,47 @@ class BaseTaskiqAsyncpgError(Exception):
 
 class DatabaseConnectionError(BaseTaskiqAsyncpgError):
     """Error if cannot connect to PostgreSQL."""
+
+
+class UnknownDriverError(LookupError, ValueError):
+    """
+    No installed package registers the driver asked for.
+
+    A ``ValueError`` too, so code that caught the error for an unsupported
+    driver name keeps catching it.
+
+    Attributes:
+        driver_name: The name asked for.
+        available: The driver names available.
+    """
+
+    def __init__(self, driver_name: str, available: Iterable[str]) -> None:
+        self.driver_name = driver_name
+        self.available = tuple(available)
+        # The name comes from configuration: keep it on one line and cut.
+        super().__init__(
+            f"unknown driver {excerpt(driver_name)}; available drivers: "
+            f"{', '.join(self.available) or 'none'}",
+        )
+
+
+class AmbiguousDriverError(LookupError):
+    """
+    Several installed packages register the driver asked for.
+
+    Attributes:
+        driver_name: The name asked for.
+        distributions: The packages that register it, sorted.
+    """
+
+    def __init__(self, driver_name: str, distributions: Iterable[str]) -> None:
+        self.driver_name = driver_name
+        self.distributions = tuple(distributions)
+        super().__init__(
+            f"driver {driver_name!r} is registered by several installed "
+            f"packages: {', '.join(self.distributions)}; uninstall all but "
+            "one of them",
+        )
 
 
 class ResultIsMissingError(BaseTaskiqAsyncpgError):

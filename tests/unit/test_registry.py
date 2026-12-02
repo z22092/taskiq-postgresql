@@ -18,6 +18,7 @@ from taskiq_postgresql.core.registry import (
 from taskiq_postgresql.exceptions import AmbiguousDriverError, UnknownDriverError
 
 PLANTED_MODULE = "tests.unit.planted_plugin"
+MAX_MESSAGE = 250
 
 
 @dataclass
@@ -74,12 +75,14 @@ def test_a_bundled_name_wins_over_an_entry_point_that_claims_this_package() -> N
     assert registry.load("psycopg").__name__ == "PsycopgPortDriver"
 
 
-def test_a_name_loads_only_its_entry_point_and_a_planted_failing_one_is_never_imported() -> (
+def test_a_name_loads_only_its_entry_point_and_a_planted_failing_one_is_never_imported() -> (  # noqa: E501
     None
 ):
     sys.modules.pop(PLANTED_MODULE, None)
     entries = [
-        EntryPoint(name="planted", value=f"{PLANTED_MODULE}:nothing", group=DRIVERS_GROUP),
+        EntryPoint(
+            name="planted", value=f"{PLANTED_MODULE}:nothing", group=DRIVERS_GROUP
+        ),
         EntryPoint(name="acme", value=f"{__name__}:acme_factory", group=DRIVERS_GROUP),
     ]
     registry = driver_registry(lambda: entries)
@@ -141,7 +144,7 @@ def test_an_unknown_driver_lists_the_available_ones() -> None:
 
 
 def test_an_unknown_driver_name_is_quoted_with_repr_and_cut() -> None:
-    registry = driver_registry(lambda: [])
+    registry = driver_registry(list)
 
     with pytest.raises(UnknownDriverError) as unknown:
         registry.load("line\nbreak" + "x" * 500)
@@ -149,7 +152,7 @@ def test_an_unknown_driver_name_is_quoted_with_repr_and_cut() -> None:
     message = str(unknown.value)
     assert "\n" not in message
     assert message.startswith("unknown driver 'line\\nbreak")
-    assert len(message) < 250
+    assert len(message) < MAX_MESSAGE
     assert "x" * 200 not in message
 
 
