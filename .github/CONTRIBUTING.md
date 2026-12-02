@@ -386,11 +386,70 @@ Use the feature request template and include:
 
 ### Adding New Drivers
 
-1. **Create driver module**: Add to `taskiq_postgresql/drivers/`
-2. **Implement interfaces**: Inherit from `QueryDriver` and `ListenDriver`
-3. **Add detection**: Update `libs_available.py`
-4. **Write tests**: Test all functionality
-5. **Update documentation**: Add to README and examples
+A driver is a class that implements the protocols published by
+`taskiq_postgresql.core.port` (`Driver`, `Handle`, `Connection`, `Listener`
+and `Capabilities`; `Row`, `Statement`, `Script`, `ParamType` and `Identifier`
+are the types they mention). It can live in its own package: the registry
+loads it by name, so this repository needs no change.
+
+1. **Implement the protocols**: Structurally, with no base class from this
+   package. `HandleBase` and `DriverBase` are internal and may change; the
+   bundled drivers in `taskiq_postgresql/drivers/` show one way to build on
+   them.
+2. **Never build SQL**: The core hands the driver `Statement` and `Script`
+   objects and the values to bind. A driver runs them and encodes the values
+   with its `encode` and `decode`; it does not write, format or concatenate
+   SQL text.
+3. **Register it by name**: Declare a factory that returns a `Driver` under
+   the `taskiq_postgresql.drivers` entry-point group in your own
+   `pyproject.toml`:
+
+   ```toml
+   [project.entry-points."taskiq_postgresql.drivers"]
+   acme = "acme_postgresql:AcmeDriver"
+   ```
+
+   A user selects it with `driver="acme"`. The component calls the factory
+   with the connection options it received: the keyword arguments as they
+   are, plus `listen_options=` for the broker. Only the components take a
+   name; the CLI has no `--driver` and reads the catalog with the first
+   bundled driver installed.
+4. **Prove it with the conformance tests**: `tests/test_port_conformance.py`
+   and `tests/test_port_listener.py` state what every adapter must do (lend a
+   connection, bind and decode, abort, deadlines, redacted connection errors,
+   and the listener). They run on a real PostgreSQL once per bundled driver and
+   are not published as a package, so copy their checks for your driver. A
+   driver that cannot drop one connection without waiting for the server
+   declares `Capabilities(abort=False)`.
+5. **Keep secrets out of errors**: No connection string and no password in an
+   exception, a `repr` or a log line.
+6. **Document it**: Say in your README which extra and which PostgreSQL
+   versions it needs.
+
+A driver that joins this repository also gets a line in
+`[project.entry-points."taskiq_postgresql.drivers"]` of `pyproject.toml`, an
+entry in the `BUNDLED` table of `taskiq_postgresql/core/registry.py` (a test
+keeps the two equal; run `make sync` after the change), an extra, its name in
+the `driver` fixture of `tests/conftest.py` so every test runs on it, and a
+section in the README.
+
+#### Plugins are dangerous functionality
+
+A driver registered by entry point runs in the worker, in the same process and
+with the same rights as the application, and it sees every connection string
+and every payload. The registry narrows what loads; it does not isolate what
+loaded:
+
+- A bundled name (`asyncpg`, `psqlpy`, `psycopg`) resolves inside this package
+  before any entry point is read, so no installed package can replace it.
+- Any other name loads only the entry point with that exact name; a broken or
+  hostile entry point under another name is never imported.
+- A name registered by two or more installed packages is an error that names
+  them: uninstall all but one.
+
+Install only drivers from packages you trust, from the index you expect, and
+pin their versions. Review a pull request that adds or changes a driver as you
+would review the worker's own code.
 
 ### Performance Considerations
 
