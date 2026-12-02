@@ -10,6 +10,7 @@ from taskiq.abc.serializer import TaskiqSerializer
 from taskiq.depends.progress_tracker import TaskProgress, TaskState
 from taskiq.serializers.pickle import PickleSerializer
 
+from taskiq_postgresql.core.port.protocol import Driver
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     Column,
@@ -22,7 +23,11 @@ from taskiq_postgresql.core.sql.catalog import (
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.results import ResultStore
-from taskiq_postgresql.core.stores.schema import SchemaStore, resolve_driver
+from taskiq_postgresql.core.stores.schema import (
+    SchemaStore,
+    check_driver_choice,
+    resolve_driver,
+)
 from taskiq_postgresql.utils import (
     Dsn,
     dsn_before_startup,
@@ -185,7 +190,7 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
         table_name: str = "taskiq_results",
         field_for_task_id: Literal["VarChar", "Text", "Uuid"] = "Uuid",
         serializer: Optional[TaskiqSerializer] = None,
-        driver: Literal["asyncpg", "psqlpy", "psycopg"] = "asyncpg",
+        driver: Union[str, Driver] = "asyncpg",
         run_migrations: bool = False,
         store_progress: bool = True,
         result_ttl: Optional[Union[float, timedelta]] = None,
@@ -204,7 +209,9 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
             field_for_task_id: SQL type of the ``task_id`` column.
             serializer: serializer of the results; ``PickleSerializer`` when
                 ``None``.
-            driver: driver to use.
+            driver: name of the driver ("asyncpg", "psqlpy", "psycopg", or one
+                an installed package registers), or a driver instance, which is
+                used as it is: pass its connection options to its constructor.
             run_migrations: create the table and its index on startup; without
                 it, startup() only checks that they exist.
             store_progress: whether ``set_progress`` writes the progress of a
@@ -226,10 +233,14 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
             cleanup_batch_size: the most rows one cleanup statement deletes,
                 from 1 to 2147483647; a cleanup repeats it while batches are
                 full.
-            connect_kwargs: additional arguments for nats `ConnectionPool` class.
+            connect_kwargs: additional arguments for the connection pool of a
+                driver given by name; with an instance, pass them to its
+                constructor.
 
         Raises:
-            TypeError: if ``dsn`` is ``None``, empty or blank.
+            TypeError: if ``dsn`` is ``None``, empty or blank, ``driver`` is
+                neither a name nor a driver instance, or it is an instance and
+                ``connect_kwargs`` is not empty.
             ValueError: if ``result_ttl`` or ``cleanup_interval`` is not a
                 finite number of seconds above zero, ``result_ttl`` is more
                 than 100 years, or ``cleanup_batch_size`` is not an int from
@@ -272,6 +283,11 @@ class PostgresqlResultBackend(AsyncResultBackend[_ReturnType]):
             created_at=CreatedAtColumn(),
             index_columns=[self.columns.primary_key],
             steps=results_steps(table.configured, self.columns),
+        )
+        check_driver_choice(
+            driver,
+            type(self).__name__,
+            has_options=bool(connect_kwargs),
         )
         self.driver = resolve_driver(driver, **connect_kwargs)
         self._store = ResultStore(

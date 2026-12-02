@@ -24,6 +24,7 @@ from typing import (
     Literal,
     Optional,
     TypeVar,
+    Union,
 )
 
 from taskiq import AckableMessage, AsyncBroker, AsyncResultBackend, BrokerMessage
@@ -43,6 +44,7 @@ from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.messages import MessageStore
 from taskiq_postgresql.core.stores.schema import (
     SchemaStore,
+    check_driver_choice,
     close_quietly,
     resolve_driver,
 )
@@ -265,7 +267,7 @@ class PostgresqlBroker(AsyncBroker):
         field_for_task_id: Literal["VarChar", "Text", "Uuid"] = "Uuid",
         channel_name: str = "taskiq",
         table_name: str = "taskiq_messages",
-        driver: Literal["asyncpg", "psqlpy", "psycopg"] = "asyncpg",
+        driver: Union[str, Driver] = "asyncpg",
         max_retry_attempts: int = 5,
         connection_kwargs: dict[str, Any] | None = None,
         pool_kwargs: dict[str, Any] | None = None,
@@ -291,12 +293,16 @@ class PostgresqlBroker(AsyncBroker):
                 Name of the channel to listen on.
             table_name (str, optional): \
                 Name of the table to store messages.
-            driver (Literal["asyncpg"], optional): \
-                Driver to use. Defaults to "asyncpg".
+            driver (str | Driver, optional): \
+                Name of the driver ("asyncpg", "psqlpy", "psycopg", or one \
+                an installed package registers), or a driver instance, which \
+                is used as it is: pass its connection options to its \
+                constructor. Defaults to "asyncpg".
             max_retry_attempts (int, optional): \
                 Maximum number of message processing attempts.
             connection_kwargs (dict[str, Any] | None, optional): \
-                Additional arguments for asyncpg connection.
+                Additional arguments for the connection of a driver given by \
+                name; with an instance, pass them to its constructor.
             pool_kwargs (dict[str, Any] | None, optional): \
                 Additional arguments for asyncpg pool creation.
             run_migrations (bool, optional): \
@@ -316,7 +322,9 @@ class PostgresqlBroker(AsyncBroker):
                 up. Defaults to 30.0.
 
         Raises:
-            TypeError: if ``dsn`` is ``None``, empty or blank.
+            TypeError: if ``dsn`` is ``None``, empty or blank, ``driver`` is \
+                neither a name nor a driver instance, or it is an instance \
+                and ``connection_kwargs`` is not empty.
             ValueError: if ``poll_interval``, ``health_check_interval`` or \
                 ``query_timeout`` is not a finite number of seconds above \
                 zero.
@@ -371,13 +379,20 @@ class PostgresqlBroker(AsyncBroker):
             index_columns=[self.columns.primary_key],
             steps=[claim_step(self.table_name, self.columns)],
         )
-        driver_options: dict[str, Any] = {
-            "listen_options": dict(self.connection_kwargs),
-        }
-        if driver in ("psqlpy", "psycopg"):
-            # The deadline of the first LISTEN is the bundled drivers' option,
-            # which asyncpg has no use for.
-            driver_options["listen_probe_timeout"] = self.query_timeout
+        check_driver_choice(
+            driver,
+            type(self).__name__,
+            has_options=bool(self.connection_kwargs),
+        )
+        # An instance was built with its own options, the deadline of its first
+        # LISTEN among them: only a driver found by name is given these.
+        driver_options: dict[str, Any] = {}
+        if isinstance(driver, str):
+            driver_options["listen_options"] = dict(self.connection_kwargs)
+            if driver in ("psqlpy", "psycopg"):
+                # The deadline of the first LISTEN is the bundled drivers'
+                # option, which asyncpg has no use for.
+                driver_options["listen_probe_timeout"] = self.query_timeout
         # One driver for the queries and the LISTEN connection: the store and
         # the listener each hold a handle of it, and the last one closes the pool.
         self.driver: Driver = resolve_driver(

@@ -4,13 +4,14 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from logging import getLogger
-from typing import Any, Final, Literal, Optional
+from typing import Any, Final, Optional, Union
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 from taskiq import ScheduledTask, ScheduleSource
 from taskiq.abc.broker import AsyncBroker
 
+from taskiq_postgresql.core.port.protocol import Driver
 from taskiq_postgresql.core.sql.catalog import (
     Column,
     CreatedAtColumn,
@@ -20,7 +21,11 @@ from taskiq_postgresql.core.sql.catalog import (
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.schedules import ScheduleStore
-from taskiq_postgresql.core.stores.schema import SchemaStore, resolve_driver
+from taskiq_postgresql.core.stores.schema import (
+    SchemaStore,
+    check_driver_choice,
+    resolve_driver,
+)
 from taskiq_postgresql.utils import (
     Dsn,
     dsn_before_startup,
@@ -133,7 +138,7 @@ class PostgresqlSchedulerSource(ScheduleSource):
         self,
         dsn: Dsn,
         table_name: str = "taskiq_schedulers",
-        driver: Literal["asyncpg", "psqlpy", "psycopg"] = "asyncpg",
+        driver: Union[str, Driver] = "asyncpg",
         startup_schedule: Optional[dict[str, list[dict[str, Any]]]] = None,
         broker: Optional[AsyncBroker] = None,
         run_migrations: bool = False,
@@ -152,8 +157,9 @@ class PostgresqlSchedulerSource(ScheduleSource):
                 "postgres://user@host:port/database"
             table_name: Name of the table to store scheduled tasks. Will be created
                 automatically if it doesn't exist. Defaults to "taskiq_schedulers".
-            driver: Database driver to use for connections. Currently only "asyncpg"
-                is supported.
+            driver: Name of the database driver ("asyncpg", "psqlpy", "psycopg", or
+                one an installed package registers), or a driver instance, which is
+                used as it is: pass its connection options to its constructor.
             startup_schedule: Dictionary of task schedules to automatically add when
                 the scheduler starts up. Format: {task_name: [schedule_configs]}.
                 Each schedule_config should contain 'cron' or 'time' keys along with
@@ -163,7 +169,9 @@ class PostgresqlSchedulerSource(ScheduleSource):
             run_migrations: Create the table and indexes on startup. Defaults to
                 False: startup() then only checks that they exist.
             **connect_kwargs: Additional keyword arguments passed to the database
-                connection pool. These are driver-specific connection parameters.
+                connection pool of a driver given by name. These are driver-specific
+                connection parameters; with an instance, pass them to its
+                constructor.
 
         Example:
             ```python
@@ -185,7 +193,9 @@ class PostgresqlSchedulerSource(ScheduleSource):
             during the startup() method call.
 
         Raises:
-            TypeError: if ``dsn`` is ``None``, empty or blank.
+            TypeError: if ``dsn`` is ``None``, empty or blank, ``driver`` is
+                neither a name nor a driver instance, or it is an instance and
+                ``connect_kwargs`` is not empty.
         """
         # stacklevel 3: the warning points at the line that built the source.
         table = Identifier.parse(table_name, what="table name", stacklevel=3)
@@ -206,6 +216,11 @@ class PostgresqlSchedulerSource(ScheduleSource):
             ],
             created_at=self.columns.created_at,
             index_columns=[self.columns.primary_key, self.columns.task_name],
+        )
+        check_driver_choice(
+            driver,
+            type(self).__name__,
+            has_options=bool(connect_kwargs),
         )
         self.driver = resolve_driver(driver, **connect_kwargs)
         self._store = ScheduleStore(

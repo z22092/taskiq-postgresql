@@ -172,7 +172,7 @@ once, at startup, for all three components and all drivers; if it returns
 | `field_for_task_id` | `"VarChar"`, `"Text"` or `"Uuid"` | `"Uuid"` | SQL type of the `task_id` column. |
 | `channel_name` | `str` | `"taskiq"` | `LISTEN`/`NOTIFY` channel, also stored with each message: a worker's sweep takes only the messages of its own channel. Use a different one per queue that shares a database. |
 | `table_name` | `str` | `"taskiq_messages"` | Table that holds pending messages. |
-| `driver` | `"asyncpg"`, `"psqlpy"` or `"psycopg"` | `"asyncpg"` | Database driver. |
+| `driver` | `str` or `Driver` | `"asyncpg"` | Database driver. |
 | `max_retry_attempts` | `int` | `5` | Accepted for compatibility, currently unused. |
 | `connection_kwargs` | `dict` or `None` | `None` | Keyword arguments for the driver's pool and for its `LISTEN` connection, so each option must be valid for both. |
 | `pool_kwargs` | `dict` or `None` | `None` | Accepted for compatibility, currently unused. Use `connection_kwargs`. |
@@ -190,7 +190,7 @@ once, at startup, for all three components and all drivers; if it returns
 | `table_name` | `str` | `"taskiq_results"` | Table that holds results. |
 | `field_for_task_id` | `"VarChar"`, `"Text"` or `"Uuid"` | `"Uuid"` | SQL type of the `task_id` column. |
 | `serializer` | `TaskiqSerializer` or `None` | `None` | Result serializer; `None` means `PickleSerializer()`; see the note below before changing it. |
-| `driver` | `"asyncpg"`, `"psqlpy"` or `"psycopg"` | `"asyncpg"` | Database driver. |
+| `driver` | `str` or `Driver` | `"asyncpg"` | Database driver. |
 | `run_migrations` | `bool` | `False` | Create the table and index on startup, add the `progress` column, make `result` accept `NULL`, and add the `updated_at` column with its index. Off, startup only checks them; see [Check at startup](#check-at-startup). |
 | `store_progress` | `bool` | `True` | When `False`, `set_progress` writes nothing; reading progress and the table do not change. See [Task progress](#task-progress). |
 | `result_ttl` | `float`, `timedelta` or `None` | `None` | Delete results not written for this long, in seconds or as a `timedelta`; `None` deletes nothing. See [Cleaning up old results](#cleaning-up-old-results). |
@@ -452,7 +452,7 @@ it again.
 |---|---|---|---|
 | `dsn` | `str` or `Callable[[], str]` | required | Connection string. |
 | `table_name` | `str` | `"taskiq_schedulers"` | Table that holds schedules. |
-| `driver` | `"asyncpg"`, `"psqlpy"` or `"psycopg"` | `"asyncpg"` | Database driver. |
+| `driver` | `str` or `Driver` | `"asyncpg"` | Database driver. |
 | `startup_schedule` | `dict[str, list[dict]]` or `None` | `None` | Schedules to insert on startup, keyed by task name. Each entry needs `cron` or `time` and may have `args`, `kwargs` and `cron_offset`. A task that already has a stored schedule is skipped, and so is a task the broker does not know. |
 | `broker` | `AsyncBroker` or `None` | `None` | Needed only with `startup_schedule`, to look the tasks up. |
 | `run_migrations` | `bool` | `False` | Create the table and indexes on startup. Off, startup only checks them; see [Check at startup](#check-at-startup). |
