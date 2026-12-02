@@ -424,6 +424,19 @@ def _readme_table(heading: str) -> list[tuple[str, Any]]:
     return rows
 
 
+def _readme_types(heading: str) -> dict[str, str]:
+    """Return the type cell of every row of the table under ``heading``."""
+    text = README.read_text(encoding="utf-8")
+    section = text.split(f"### {heading}\n", 1)[1].split("\n#", 1)[0]
+    types = {}
+    for line in section.splitlines():
+        if not line.startswith("| `"):
+            continue
+        name, type_, *_ = (cell.strip() for cell in line.strip("|").split("|"))
+        types[name.strip("`")] = type_
+    return types
+
+
 def _signature_rows(component: type) -> list[tuple[str, Any]]:
     rows: list[tuple[str, Any]] = []
     for parameter in inspect.signature(component).parameters.values():
@@ -482,6 +495,25 @@ def test_when_a_constructor_table_is_read__then_it_matches_the_signature(
     component: type,
 ) -> None:
     assert _readme_table(component.__name__) == _signature_rows(component)
+
+
+@pytest.mark.parametrize(
+    "component",
+    [PostgresqlBroker, PostgresqlResultBackend, PostgresqlSchedulerSource],
+    ids=lambda component: component.__name__,
+)
+def test_when_a_constructor_table_is_read__then_the_driver_type_names_str_and_driver(
+    component: type,
+) -> None:
+    """The type cell of ``driver`` says what the annotation does."""
+    types = _readme_types(component.__name__)
+    # The rows read are the signature's, so the cell below is the one of the
+    # real `driver` row and not of whatever the parse found.
+    assert list(types) == [name for name, _ in _signature_rows(component)]
+    annotation = str(inspect.signature(component).parameters["driver"].annotation)
+    assert "str" in annotation
+    assert "Driver" in annotation
+    assert types["driver"] == "`str` or `Driver`"
 
 
 UNUSED_ARGUMENTS = ("max_retry_attempts", "pool_kwargs")
