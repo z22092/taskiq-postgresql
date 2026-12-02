@@ -194,8 +194,12 @@ def test_a_bundled_driver_whose_package_is_missing_names_its_extra(
     with pytest.raises(ImportError) as missing:
         driver_registry(never_looked_up).load(name)
 
-    assert f"Driver {name!r} is not installed" in str(missing.value)
-    assert f"pip install 'taskiq-postgresql[{name}]'" in str(missing.value)
+    # The text the CLI and the users have always seen for a bundled driver.
+    assert str(missing.value) == (
+        f"{name} is not installed."
+        + " " * 17
+        + f"Please install it with `pip install taskiq-postgresql[{name}]`."
+    )
     assert isinstance(missing.value.__cause__, ImportError)
 
 

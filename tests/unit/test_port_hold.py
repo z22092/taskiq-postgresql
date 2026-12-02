@@ -12,8 +12,10 @@ from typing import Any
 
 import pytest
 
-from taskiq_postgresql.core.port.hold import HandleHold
+from taskiq_postgresql.core.port.hold import HandleHold, ListenHold
+from taskiq_postgresql.core.sql.identifier import as_identifier
 from tests.helpers import word
+from tests.unit.fake_port import FakePort
 from tests.unit.test_port_facades import DSN, Facades, facades, holders
 
 __all__ = ["facades"]
@@ -241,3 +243,61 @@ async def test_a_second_hold_of_one_driver_holds_its_own_handle_and_the_last_clo
     assert facades.pools.made[0].closed == 0
     await listener.release(None)
     assert facades.pools.made[0].closed == 1
+
+
+def _slow_listen_hold(delay: float) -> tuple[ListenHold, FakePort]:
+    """A hold whose listener and handle each take ``delay`` seconds to let go."""
+    port = FakePort()
+    real_release = port.handle.release
+
+    async def slow_release(*, timeout: Any) -> None:
+        await asyncio.sleep(delay)
+        await real_release(timeout=timeout)
+
+    port.handle.release = slow_release  # type: ignore[method-assign]
+    return ListenHold(port, DSN), port
+
+
+@pytest.mark.anyio
+async def test_the_listener_and_the_last_handle_close_at_once() -> None:
+    delay = 0.3
+    hold, port = _slow_listen_hold(delay)
+    await hold.start(as_identifier("channel", what="channel name"), None)
+    listener = hold.listener
+    assert listener is not None
+    real_stop = listener.stop
+
+    async def slow_stop(*, timeout: Any) -> None:
+        await asyncio.sleep(delay)
+        await real_stop(timeout=timeout)
+
+    listener.stop = slow_stop  # type: ignore[method-assign]
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    await hold.stop(1.0)
+    took = loop.time() - started
+
+    # One after the other they would take twice the delay.
+    assert took < delay * 1.5
+    assert port.handle.holders == 0
+    assert port.events.index("listen.on_shutdown") < port.events.index("pool.closed")
+
+
+@pytest.mark.anyio
+async def test_when_the_listener_fails_to_stop__then_the_handle_goes_back() -> None:
+    hold, port = _slow_listen_hold(0.0)
+    await hold.start(as_identifier("channel", what="channel name"), None)
+    listener = hold.listener
+    assert listener is not None
+
+    async def failing_stop(*, timeout: Any) -> None:
+        raise RuntimeError("could not close")
+
+    listener.stop = failing_stop  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="could not close"):
+        await hold.stop(None)
+
+    assert port.handle.holders == 0
+    assert hold.listener is None

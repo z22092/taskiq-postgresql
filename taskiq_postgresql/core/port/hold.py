@@ -11,6 +11,7 @@ This module depends on the protocols of the port and on nothing a driver
 defines.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator
 from math import inf
 from typing import Any, Optional
@@ -189,7 +190,12 @@ class ListenHold:
 
     async def stop(self, timeout: Optional[float]) -> None:
         """
-        Close the listener, then give the handle back; do nothing when not listening.
+        Close the listener and give the handle back; do nothing when not listening.
+
+        The two go at once: when this is the last holder of the handle, closing
+        its pool and closing the connection of the listener each may take the
+        whole ``timeout`` on a connection that does not answer, and one after
+        the other they would take twice as long as the store's own close.
 
         Args:
             timeout: seconds the close may take before it is done by force.
@@ -198,11 +204,16 @@ class ListenHold:
         self._handle = self._listener = None
         if handle is None:
             return
-        try:
-            if listener is not None:
-                await listener.stop(timeout=timeout)
-        finally:
-            await handle.release(timeout=timeout)
+        stopping = [] if listener is None else [listener.stop(timeout=timeout)]
+        outcomes = await asyncio.gather(
+            *stopping,
+            handle.release(timeout=timeout),
+            return_exceptions=True,
+        )
+        # The listener's error first, as when it was closed before the release.
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
 
     async def payloads(
         self,

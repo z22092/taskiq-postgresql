@@ -71,9 +71,9 @@ from tests.helpers import (
     assert_exited_cleanly,
     create_database,
     declaration_of,
-    driver_class_name,
     drop_database,
     in_database,
+    library_of,
     listen_options,
     new_database,
     open_and_close_listen,
@@ -341,9 +341,9 @@ def test_when_the_driver_options_block_runs__then_the_options_connect(
 # What each driver receives from the TLS blocks: asyncpg and psqlpy take
 # keyword arguments, psycopg reads everything from the DSN.
 TLS_OPTIONS = {
-    "AsyncpgDriver": {"ssl"},
-    "PsycopgDriver": set(),
-    "PsqlpyDriver": {"ssl_mode", "ca_file"},
+    "asyncpg": {"ssl"},
+    "psycopg": set(),
+    "psqlpy": {"ssl_mode", "ca_file"},
 }
 
 
@@ -367,7 +367,7 @@ def test_when_a_tls_block_runs__then_all_three_components_hold_its_options(
         pool_options(namespace["result_backend"]),
         pool_options(namespace["scheduler_source"]),
     ]
-    expected = TLS_OPTIONS[driver_class_name(broker)]
+    expected = TLS_OPTIONS[library_of(broker)]
     for options in held:
         assert set(options) == expected
     if "ssl" in expected:

@@ -48,6 +48,9 @@ installed metadata at run time: a distribution can claim this package's name.
 ErrorFactory = Callable[[str, Sequence[str]], Exception]
 """Builds the error for a name nobody registers, or that several packages do."""
 
+MissingFactory = Callable[[str], str]
+"""Builds the message for a bundled name whose package cannot be imported."""
+
 
 class Registry:
     """
@@ -59,6 +62,9 @@ class Registry:
         bundled: The names this package ships, to ``module:attribute``.
         lookup: Returns the entry points of the group, unloaded; called on
             every use. Defaults to the installed entry points of ``group``.
+        bundled_missing: Builds the message of the ``ImportError`` for a
+            bundled name whose package is missing; without it the message
+            names the entry point's distribution and extra, as for any name.
         unknown_error: Builds the error for an unknown name, from the name
             and the available ones.
         ambiguous_error: Builds the error for a name several packages
@@ -73,6 +79,7 @@ class Registry:
         unknown_error: ErrorFactory,
         ambiguous_error: ErrorFactory,
         lookup: Optional[Callable[[], Iterable[Any]]] = None,
+        bundled_missing: Optional[MissingFactory] = None,
     ) -> None:
         self.group = group
         self.noun = noun
@@ -80,6 +87,7 @@ class Registry:
         self._unknown_error = unknown_error
         self._ambiguous_error = ambiguous_error
         self._lookup = lookup or (lambda: entry_points(group=group))
+        self._bundled_missing = bundled_missing
 
     def names(self) -> list[str]:
         """
@@ -114,6 +122,8 @@ class Registry:
         try:
             loaded = entry_point.load()
         except ImportError as error:
+            if self._bundled_missing is not None and name in self._bundled:
+                raise ImportError(self._bundled_missing(name)) from error
             raise ImportError(self._install_hint(entry_point, error)) from error
         if not callable(loaded):
             raise TypeError(
@@ -171,6 +181,17 @@ def driver_registry(lookup: Optional[Callable[[], Iterable[Any]]] = None) -> Reg
         UnknownDriverError,
         AmbiguousDriverError,
         lookup,
+        _bundled_driver_missing,
+    )
+
+
+def _bundled_driver_missing(name: str) -> str:
+    # The text users and the CLI have always seen for a bundled driver; the
+    # run of spaces in it is part of what a script that matches it reads.
+    return (
+        f"{name} is not installed. "
+        "               "
+        f" Please install it with `pip install taskiq-postgresql[{name}]`."
     )
 
 
