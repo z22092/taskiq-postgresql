@@ -261,8 +261,11 @@ class ListenHold:
 
         The release always runs to the end, also when this call is cancelled:
         the cancellation stops the listener's close and is raised once the
-        release is done. When both fail, the listener's error is raised with
-        the release's error as its ``__cause__``.
+        release is done. A ``CancelledError`` either child raises on its own
+        is raised the same way, ahead of the other child's error. When both
+        fail, the listener's error is raised with the release's error as its
+        ``__cause__``, unless it has one of its own, and then the release's
+        error is logged.
 
         Args:
             timeout: seconds the close may take before it is done by force.
@@ -284,6 +287,11 @@ class ListenHold:
         release_error = _error_of(releasing)
         if cancelled is not None:
             raise cancelled
+        # A cancellation a child raised on its own dominates the other child's
+        # error, as one the caller sent does: it is not a failure to chain.
+        for error in (listener_error, release_error):
+            if isinstance(error, asyncio.CancelledError):
+                raise error
         if listener_error is not None:
             if release_error is None:
                 # Raised as it is, with its own cause and context.
