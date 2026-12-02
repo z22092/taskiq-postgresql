@@ -99,12 +99,34 @@ def test_the_declaration_of_a_component_is_its_one_set_of_objects(kind: str) -> 
     assert store.schema == declared_schema(store.kind, declaration)
 
 
-def test_a_declaration_keeps_no_index_columns_as_none() -> None:
+def test_a_declaration_with_no_index_columns_describes_a_table_with_no_index() -> None:
+    key = PrimaryKeyColumn(name="id", type_="SERIAL")
+
+    schema = declared_schema("result_backend", notes(primary_key=key))
+    indexed = declared_schema(
+        "result_backend",
+        notes(primary_key=key, index_columns=[key]),
+    )
+
+    # None is no hash index: nothing is described and step 1 is the CREATE TABLE.
+    assert schema.indexes == ()
+    assert schema.steps[0].objects.indexes == ()
+    assert len(schema.steps[0].statements) == 1
+    # The control: the same table with index columns does have one.
+    assert [index.method for index in indexed.indexes] == ["hash"]
+    assert len(indexed.steps[0].statements) == 2  # noqa: PLR2004
+
+
+def test_a_declaration_with_no_step_describes_the_create_table_alone() -> None:
     declaration = notes()
 
-    assert declaration.index_columns is None
+    schema = declared_schema("result_backend", declaration)
+
     assert declaration.steps == ()
     assert declaration.added_columns == ()
+    assert declaration.added_indexes == ()
+    assert [step.number for step in schema.steps] == [1]
+    assert schema.steps[0].objects.creates_table
 
 
 def test_the_table_columns_run_from_the_key_to_created_at() -> None:

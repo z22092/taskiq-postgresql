@@ -38,9 +38,9 @@ class LoopLock:
     """
     An ``asyncio.Lock`` made for the event loop that is running.
 
-    A lock made in another loop fails on Python 3.10, and the same handle or
-    facade can be used again from a new loop, so the lock is made again when
-    the loop changes.
+    A lock made in another loop fails on Python 3.10, and the same handle can
+    be used again from a new loop, so the lock is made again when the loop
+    changes.
     """
 
     def __init__(self) -> None:

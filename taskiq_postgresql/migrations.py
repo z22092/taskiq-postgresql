@@ -2040,8 +2040,8 @@ def declared_schema(kind: ComponentKind, declaration: TableDeclaration) -> Table
     """
     Describe a table from its declaration, with the catalog's own builders.
 
-    The one description of a table, whatever it comes from: a component, a
-    query driver or a kind. The builders and their arguments are the ones the
+    The one description of a table, whatever it comes from: a component or a
+    kind. The builders and their arguments are the ones the
     drivers run in ``on_startup``, so the steps are the statements it runs.
 
     Args:

@@ -264,10 +264,11 @@ async def test_the_wait_for_a_connection_has_no_deadline(stand: Stand) -> None:
     link = PortLink(lambda: adapter, DSN)
     link.query_timeout = 0.05
 
-    async def borrow() -> bool:
+    async def borrow() -> object:
         handle, _ = await link.port_handle()
-        async with handle.connection(timeout=link.port_lease_timeout):
-            return True
+        async with handle.connection(timeout=link.port_lease_timeout) as connection:
+            # The port's connection wraps the one the pool lent.
+            return connection._native  # type: ignore[attr-defined]
 
     borrowing = asyncio.create_task(borrow())
     done, _ = await asyncio.wait({borrowing}, timeout=SOON)
@@ -277,8 +278,7 @@ async def test_the_wait_for_a_connection_has_no_deadline(stand: Stand) -> None:
     assert link.port_lease_timeout is None
     # The control: the same borrow ends once the pool has a connection.
     stand.wait.set()
-    assert await asyncio.wait_for(borrowing, SOON) is True
-    assert len(stand.pools.made[0].lent) == 1
+    assert await asyncio.wait_for(borrowing, SOON) is stand.pools.made[0].lent[0]
     await link.release()
 
 

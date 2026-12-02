@@ -16,7 +16,7 @@ import logging
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -40,7 +40,7 @@ from taskiq_postgresql.core.sql.catalog import (
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores import schedules
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
-from taskiq_postgresql.drivers._params import encode_params
+from taskiq_postgresql.drivers._params import encode_value
 from taskiq_postgresql.exceptions import DatabaseConnectionError, ResultIsMissingError
 from tests.helpers import word
 from tests.unit.fake_port import QUERY_TIMEOUT as FAKE_QUERY_TIMEOUT
@@ -121,8 +121,16 @@ def _upsert_text(declaration: TableDeclaration, table: Any, column: Any) -> str:
     )
 
 
+def _encoded(columns: Sequence[Any], values: Sequence[Any]) -> tuple[Any, ...]:
+    """What the drivers' codec makes of each value, by the bind type of its column."""
+    return tuple(
+        encode_value(value, column.bind_type)
+        for column, value in zip(columns, values, strict=True)
+    )
+
+
 def _keyed(table: Any, value: object) -> tuple[Any, ...]:
-    return tuple(encode_params([table.primary_key], [value]))
+    return _encoded([table.primary_key], [value])
 
 
 CASES = [
@@ -136,11 +144,9 @@ CASES = [
             _insert_columns(t),
             [t.primary_key],
         ),
-        binds=lambda d, s, t: tuple(
-            encode_params(
-                _insert_columns(t),
-                [TASK, "tests:work", b"payload", {"a": "b"}, "MixedChannel", 2.5],
-            ),
+        binds=lambda d, s, t: _encoded(
+            _insert_columns(t),
+            [TASK, "tests:work", b"payload", {"a": "b"}, "MixedChannel", 2.5],
         ),
         rows=({"id": 7},),
         returns=7,
@@ -183,9 +189,7 @@ CASES = [
         today="insert_or_update",
         sent="execute",
         text=lambda d, s, t: _upsert_text(d, t, t.result),
-        binds=lambda d, s, t: tuple(
-            encode_params([t.primary_key, t.result], [TASK, b"data"]),
-        ),
+        binds=lambda d, s, t: _encoded([t.primary_key, t.result], [TASK, b"data"]),
     ),
     Case(
         name="result exists",
@@ -231,9 +235,7 @@ CASES = [
         today="insert_or_update",
         sent="execute",
         text=lambda d, s, t: _upsert_text(d, t, t.progress),
-        binds=lambda d, s, t: tuple(
-            encode_params([t.primary_key, t.progress], [TASK, b"half"]),
-        ),
+        binds=lambda d, s, t: _encoded([t.primary_key, t.progress], [TASK, b"half"]),
     ),
     Case(
         name="result get progress",
@@ -278,7 +280,7 @@ CASES = [
         today="delete_by_date",
         sent="execute",
         text=lambda d, s, t: DeleteByDateQuery(d.table).make_query(d.created_at),
-        binds=lambda d, s, t: tuple(encode_params([d.created_at, d.created_at], SPAN)),
+        binds=lambda d, s, t: _encoded([d.created_at, d.created_at], SPAN),
     ),
     Case(
         name="result cleanup",
@@ -314,11 +316,9 @@ CASES = [
         text=lambda d, s, t: InsertQuery(d.table).make_query(
             [t.primary_key, t.task_name, t.schedule],
         ),
-        binds=lambda d, s, t: tuple(
-            encode_params(
-                [t.primary_key, t.task_name, t.schedule],
-                [TASK, "tests:t", SCHEDULE],
-            ),
+        binds=lambda d, s, t: _encoded(
+            [t.primary_key, t.task_name, t.schedule],
+            [TASK, "tests:t", SCHEDULE],
         ),
     ),
     Case(

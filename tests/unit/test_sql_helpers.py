@@ -18,10 +18,7 @@ def component_on(class_name: str) -> Any:
     ("class_name", "library"),
     [
         ("AsyncpgDriver", "asyncpg"),
-        ("AsyncpgDriver", "asyncpg"),
         ("PsqlpyDriver", "psqlpy"),
-        ("PsqlpyDriver", "psqlpy"),
-        ("PsycopgDriver", "psycopg"),
         ("PsycopgDriver", "psycopg"),
     ],
 )

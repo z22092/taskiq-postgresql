@@ -106,16 +106,22 @@ async def test_when_values_and_binds_differ__then_it_raises_a_value_error() -> N
     assert port.connection_.calls == []
 
 
-@pytest.mark.parametrize(("follows", "expected"), [(True, 1.5), (False, None)])
-async def test_a_call_lends_with_the_lease_timeout_and_not_the_query_timeout(
-    follows: bool,
-    expected: Optional[float],
-) -> None:
-    port, link = linked(query_timeout=1.5, follows=follows)
+async def test_when_the_pool_follows_the_query_timeout__then_the_lend_has_it() -> None:
+    port, link = linked(query_timeout=1.5, follows=True)
 
     await fetch_first(link, BY_ID, [7])
 
-    assert port.handle.timeouts == [expected]
+    assert port.handle.timeouts == [1.5]
+    assert port.handle.opened == 1
+
+
+async def test_when_the_pool_has_its_own_wait__then_the_lend_has_no_timeout() -> None:
+    port, link = linked(query_timeout=1.5, follows=False)
+
+    await fetch_first(link, BY_ID, [7])
+
+    # None is the pool's own wait; the query timeout bounds the query only.
+    assert port.handle.timeouts == [None]
     assert port.handle.opened == 1
 
 

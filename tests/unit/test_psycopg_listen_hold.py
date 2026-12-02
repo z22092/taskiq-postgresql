@@ -12,13 +12,16 @@ from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 import pytest
+from typing_extensions import Self
 
 pytest.importorskip("psycopg")
 
 from psycopg import OperationalError
 
 from taskiq_postgresql.core.port.hold import HandleHold, ListenHold
+from taskiq_postgresql.core.sql import ParamType, Statement
 from taskiq_postgresql.core.sql.identifier import as_identifier
+from taskiq_postgresql.core.stores.port_calls import PortLink, fetch_first
 from taskiq_postgresql.drivers import _psycopg_port
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from tests.helpers import word
@@ -28,6 +31,7 @@ pytestmark = pytest.mark.anyio
 
 DSN = "postgresql://user@localhost/db"
 CHANNEL = as_identifier("channel", what="channel name")
+ONE_ROW = Statement("SELECT 1 AS v", (), (("v", ParamType.TEXT),))
 
 
 class Cursor:
@@ -46,9 +50,15 @@ class Cursor:
         self.rownumber = 0
         return self
 
-    async def fetchone(self) -> dict[str, Any]:
-        """Return the row."""
-        return {"v": "x"}
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        """Return the rows."""
+        return [{"v": "x"}]
 
 
 class Connection:
@@ -136,6 +146,13 @@ class Stand:
     def hold(self, dsn: str = DSN) -> HandleHold:
         """Build the hold of a store's handle."""
         return HandleHold(_psycopg_port.PsycopgDriver(), dsn)
+
+    def link(self, query_timeout: Optional[float]) -> PortLink:
+        """Build the link a store sends its statements through."""
+        driver = _psycopg_port.PsycopgDriver()
+        link = PortLink(lambda: driver, DSN)
+        link.query_timeout = query_timeout
+        return link
 
     def listen(
         self,
@@ -297,6 +314,55 @@ async def test_when_the_pool_cannot_lend__then_the_error_is_redacted_and_not_cha
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     await hold.release(None)
+
+
+# A statement sent through the link, and its deadline.
+
+
+async def test_when_the_query_answers__then_the_row_comes_and_nothing_is_aborted(
+    stand: Stand,
+) -> None:
+    link = stand.link(1.0)
+
+    row = await fetch_first(link, ONE_ROW, [])
+
+    assert row == {"v": "x"}
+    assert stand.shut_down == []
+    assert stand.pools.made[0].events == ["commit", "returned"]
+    await link.release()
+
+
+async def test_when_the_query_gets_no_answer__then_the_socket_is_shut_down_first(
+    stand: Stand,
+) -> None:
+    stand.hangs = True
+    link = stand.link(0.05)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await fetch_first(link, ONE_ROW, [])
+
+    pool = stand.pools.made[0]
+    (connection,) = pool.lent
+    # The two phases: the shutdown wakes the wait, and the connection is
+    # closed only once the wait has ended, before the pool can lend it again.
+    assert pool.events == ["shut_down", "close", "returned"]
+    assert stand.shut_down == [connection]
+    assert connection.closed
+    await link.release()
+
+
+async def test_a_query_that_got_no_answer__is_not_a_connection_error(
+    stand: Stand,
+) -> None:
+    stand.hangs = True
+    link = stand.link(0.05)
+
+    with pytest.raises(asyncio.TimeoutError) as raised:
+        await fetch_first(link, ONE_ROW, [])
+
+    # The query's own timeout, which callers tell from a connection error.
+    assert not isinstance(raised.value, DatabaseConnectionError)
+    await link.release()
 
 
 # The first LISTEN of the listen hold.
