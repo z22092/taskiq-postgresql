@@ -14,6 +14,7 @@ through its store.
 from __future__ import annotations
 
 import ast
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -130,4 +131,27 @@ def test_the_cli_names_no_query_driver() -> None:
     )
     assert not hits, "taskiq_postgresql/cli.py names " + ", ".join(
         f"{name} at taskiq_postgresql/cli.py:{line}" for line, name in hits
+    )
+
+
+# Modules the contract of 0.5 lived in; the port's protocols replace them.
+REMOVED_MODULES = (
+    "taskiq_postgresql.abc.driver",
+    "taskiq_postgresql.core.port.facade",
+    "taskiq_postgresql.drivers._facade",
+)
+
+
+def test_the_removed_driver_bases_are_gone() -> None:
+    found = [
+        name for name in REMOVED_MODULES if importlib.util.find_spec(name) is not None
+    ]
+    # The name lookups of drivers live in the registry now: no module of utils
+    # picks a driver class by name.
+    found += [
+        f"taskiq_postgresql.utils.{path.stem}"
+        for path in sorted((PACKAGE / "utils").glob("get_db_*.py"))
+    ]
+    assert not found, "these modules were removed with the old driver contract: " + (
+        ", ".join(found)
     )
