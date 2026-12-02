@@ -32,7 +32,7 @@ async def first_message(worker: PostgresqlBroker) -> AckableMessage:
         return await anext(messages)
 
 
-async def test_when_a_payload_is_not_an_integer__then_the_listen_driver_yields_it(
+async def test_when_a_payload_is_not_an_integer__then_the_listen_hold_yields_it(
     broker: PostgresqlBroker,
     driver: str,
     postgres_table: str,

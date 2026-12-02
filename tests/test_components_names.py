@@ -200,7 +200,7 @@ async def test_a_mixed_case_channel_is_delivered_by_notify_on_every_driver(
 
 
 @pytest.mark.anyio
-async def test_a_listen_driver_built_with_mixed_case_receives_the_folded_notify(
+async def test_a_listen_hold_on_a_mixed_case_channel_receives_the_folded_notify(
     postgresql_dsn: str,
     postgres_table: str,
     driver: str,

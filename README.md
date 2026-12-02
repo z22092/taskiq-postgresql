@@ -498,8 +498,9 @@ With a driver chosen by name, the keyword arguments (`connection_kwargs` of the
 broker, `**connect_kwargs` of the other two) go to that driver. With an
 instance they go to its constructor,
 `AsyncpgDriver(listen_options=..., **pool_options)`, and the component takes no
-keyword argument of its own: passing one raises `TypeError`. The options are
-the ones of the library the driver wraps:
+`connection_kwargs` or `**connect_kwargs` of its own: passing one raises
+`TypeError`. The other options of the component, such as `table_name`, are
+still accepted. The options are the ones of the library the driver wraps:
 
 | Driver | Pool | `LISTEN` connection |
 |---|---|---|
@@ -1448,8 +1449,9 @@ that name is imported. The names this package registers (`asyncpg`, `psqlpy`
 and `psycopg` for drivers, `sql`, `alembic` and `django` for formats) resolve
 inside this package before any entry point is read, so no installed package can
 replace them. Any other name that two or more installed packages register is an
-error that names them: uninstall all but one. An unknown name raises
-`UnknownDriverError`, which lists the names available.
+error that names them: uninstall all but one. An unknown driver name
+raises `UnknownDriverError` and an unknown format name raises
+`UnknownMigrationFormatError`; each lists the names available.
 
 A plugin is dangerous functionality. It runs in your process with your rights,
 and a driver sees every connection string and every payload. The registry
