@@ -243,16 +243,30 @@ def test_a_number_subclass_writes_its_value_not_its_repr() -> None:
 
 
 def test_the_backend_takes_its_limits_from_the_catalog() -> None:
-    from taskiq_postgresql import result_backend  # noqa: PLC0415
     from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
         MAX_CLEANUP_BATCH_SIZE,
         MAX_CLEANUP_SECONDS,
     )
+    from taskiq_postgresql.result_backend import (  # noqa: PLC0415
+        PostgresqlResultBackend,
+    )
 
     assert MAX_CLEANUP_SECONDS == 36525 * 86400
     assert MAX_CLEANUP_BATCH_SIZE == 2**31 - 1
-    assert result_backend._MAX_RESULT_TTL == MAX_CLEANUP_SECONDS
-    assert result_backend._MAX_BATCH_SIZE == MAX_CLEANUP_BATCH_SIZE
+    dsn = "postgresql://u@localhost/db"
+    # The limits themselves are the most the constructor takes, and one more is
+    # refused: the constructor has no second copy of them to drift.
+    backend = PostgresqlResultBackend(
+        dsn,
+        result_ttl=MAX_CLEANUP_SECONDS,
+        cleanup_batch_size=MAX_CLEANUP_BATCH_SIZE,
+    )
+    assert backend.result_ttl == MAX_CLEANUP_SECONDS
+    assert backend.cleanup_batch_size == MAX_CLEANUP_BATCH_SIZE
+    with pytest.raises(ValueError, match="result_ttl"):
+        PostgresqlResultBackend(dsn, result_ttl=MAX_CLEANUP_SECONDS + 1)
+    with pytest.raises(ValueError, match="cleanup_batch_size"):
+        PostgresqlResultBackend(dsn, cleanup_batch_size=MAX_CLEANUP_BATCH_SIZE + 1)
 
 
 def test_the_count_reads_the_rows_older_than_the_age() -> None:
