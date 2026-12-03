@@ -228,3 +228,47 @@ def test_the_backend_takes_its_limits_from_the_catalog() -> None:
     assert MAX_CLEANUP_BATCH_SIZE == 2**31 - 1
     assert result_backend._MAX_RESULT_TTL == MAX_CLEANUP_SECONDS
     assert result_backend._MAX_BATCH_SIZE == MAX_CLEANUP_BATCH_SIZE
+
+
+def test_the_count_reads_the_rows_older_than_the_age() -> None:
+    from taskiq_postgresql.core.sql.catalog import CleanupCountQuery  # noqa: PLC0415
+
+    text = CleanupCountQuery("results").make_query(UpdatedAtColumn())
+
+    assert text == (
+        "SELECT count(*) AS due FROM results "
+        "WHERE updated_at < NOW() - make_interval(secs => $1::double precision)"
+    )
+
+
+def test_the_count_and_the_cleanup_share_the_age_condition() -> None:
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CleanupCountQuery,
+        CleanupQuery,
+    )
+
+    clock = Column("touched_at", "TIMESTAMP WITH TIME ZONE")
+    cleanup = CleanupQuery("jobs").make_query(TASK_ID, clock)
+    count = CleanupCountQuery("jobs").make_query(clock)
+
+    # The age condition is the text between the lock gate and the ordering; the
+    # cleanup binds the age as $3, the count as $1, and nothing else differs.
+    start = cleanup.index("AND ") + len("AND ")
+    condition = cleanup[start : cleanup.index(" ORDER BY")]
+    assert "$3" in condition
+    assert condition.replace("$3", "$1") in count
+    assert count.endswith(condition.replace("$3", "$1"))
+
+
+def test_the_count_statement_is_typed() -> None:
+    from taskiq_postgresql.core.sql.catalog import CleanupCountQuery  # noqa: PLC0415
+    from taskiq_postgresql.core.sql.statement import (  # noqa: PLC0415
+        ParamType,
+        Statement,
+    )
+
+    statement = CleanupCountQuery("results").statement(UpdatedAtColumn())
+
+    assert isinstance(statement, Statement)
+    assert statement.params == (ParamType.FLOAT8,)
+    assert statement.columns == (("due", ParamType.INT8),)
