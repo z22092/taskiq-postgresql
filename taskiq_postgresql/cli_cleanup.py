@@ -282,10 +282,7 @@ def _delete(namespace: argparse.Namespace, migrations: ModuleType) -> None:
             "--database needs --pg-cron: it names the database the pg_cron job runs in"
         )
         raise _CleanupUsageError(msg)
-    jobs = _cleanup_jobs(
-        migrations.collect_components(*namespace.targets, app_dir=namespace.app_dir),
-        namespace,
-    )
+    jobs = _cleanup_jobs(_collect(namespace, migrations), namespace)
     _warn_below_result_ttl(jobs, namespace.older_than)
     if namespace.dry_run:
         asyncio.run(_run_jobs(jobs, _count_due, _say_count))
@@ -294,13 +291,63 @@ def _delete(namespace: argparse.Namespace, migrations: ModuleType) -> None:
 
 
 def _print_cron(namespace: argparse.Namespace, migrations: ModuleType) -> None:
-    jobs = _cleanup_jobs(
-        migrations.collect_components(*namespace.targets, app_dir=namespace.app_dir),
-        namespace,
-    )
+    jobs = _cleanup_jobs(_collect(namespace, migrations), namespace)
     _check_pg_cron(jobs, namespace)
     _warn_below_result_ttl(jobs, namespace.older_than)
     sys.stdout.write(_cron_output(jobs, namespace))
+
+
+def _collect(namespace: argparse.Namespace, migrations: ModuleType) -> list[Component]:
+    """
+    Collect the components of the TARGETs, and say what a repeated table drops.
+
+    ``collect_components`` keeps the first result backend of a table. A backend
+    it leaves out for another connection string would otherwise never be
+    cleaned and never be mentioned, so each is named on stderr, by its TARGET
+    and its table, never by its connection string.
+    """
+    from taskiq_postgresql.result_backend import (  # noqa: PLC0415
+        PostgresqlResultBackend,
+    )
+
+    kept: list[Component] = []
+    owners: dict[str, tuple[str, PostgresqlResultBackend[Any]]] = {}
+    for target in namespace.targets:
+        brought = migrations.collect_components(target, app_dir=namespace.app_dir)
+        kept = migrations.collect_components(*kept, *brought)
+        kept_ids = {id(component) for component in kept}
+        for component in brought:
+            if not isinstance(component, PostgresqlResultBackend):
+                continue
+            folded = _store_of(component).schema.declaration.table.name
+            owner = owners.get(folded)
+            if id(component) in kept_ids:
+                owners.setdefault(folded, (target, component))
+            elif owner is not None and _another_dsn(component, owner[1]):
+                _say(
+                    f"warning: {target}: the result backend of "
+                    f"{_table_of(component)} is left out, as {owner[0]} brings "
+                    "a result backend of the same table with another "
+                    "connection string: run cleanup once for each database",
+                )
+    return kept
+
+
+def _another_dsn(
+    left: PostgresqlResultBackend[Any],
+    right: PostgresqlResultBackend[Any],
+) -> bool:
+    # The links hold the string a backend was given, and nothing for a
+    # callable: a callable is never called here, since --pg-cron connects to
+    # nothing and a callable's answer is not known until startup.
+    first, second = _store_of(left).link.dsn, _store_of(right).link.dsn
+    return (
+        isinstance(first, str)
+        and isinstance(second, str)
+        and bool(first)
+        and bool(second)
+        and first != second
+    )
 
 
 def _cleanup_jobs(
