@@ -1674,11 +1674,17 @@ def test_when_the_lock_query_is_run__then_it_returns_the_session_that_holds_the_
 
 def test_when_the_search_path_examples_are_read__then_none_lists_public() -> None:
     """The README's role setting keeps `public` off the path the job resolves by."""
+    # The example sits in a numbered step, so its fence is indented, which
+    # `_blocks` does not read.
     examples = [
-        block.source
-        for block in _blocks("sql")
-        if block.section == CLEANUP_SECTION and "search_path" in block.source
+        example
+        for example in re.findall(
+            r"^ *```sql\n(.*?)^ *```$",
+            _section_text("Cleaning up old results"),
+            re.DOTALL | re.MULTILINE,
+        )
+        if "search_path" in example
     ]
-    assert examples
+    assert len(examples) == 1
     for example in examples:
         assert "public" not in example, example
