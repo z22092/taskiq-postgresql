@@ -283,6 +283,8 @@ pick what runs the cleanup:
 | **taskiq scheduler (recommended)** | `result_ttl` and `cleanup_interval=None`, and call `register_cleanup(broker, cron=...)` | As one task that `taskiq scheduler` kicks, on one worker | you run, or can run, `taskiq scheduler` |
 | **built-in timer** | `result_ttl` only (`cleanup_interval` keeps its default) | In every process that calls `broker.startup()`: workers, `taskiq scheduler` and any client that starts the broker; a lock lets one delete at a time | you run no scheduler |
 | **your own call** | `result_ttl` and `cleanup_interval=None`, and `await result_backend.cleanup()` after `startup()` | Where and when you call it | another scheduler already drives your jobs |
+| **CLI (optional)** | `result_ttl` (or `--older-than`), and `cleanup_interval=None` when you schedule it | Once per `taskiq postgresql cleanup app:broker`, from a shell, the operating system's cron or a Kubernetes `CronJob` | you schedule jobs outside Python, or want one cleanup now |
+| **pg_cron (optional)** | `cleanup_interval=None`, the `pg_cron` extension on the server, and the SQL that `taskiq postgresql cleanup app:broker --pg-cron SCHEDULE` prints | Inside PostgreSQL, one batch per run, as the role that scheduled it | your server already runs `pg_cron` |
 
 **What every path shares.**
 
@@ -298,12 +300,16 @@ pick what runs the cleanup:
   process can take the lock, so the batches of two runs interleave: every row
   is still deleted once. A row another transaction has locked is left for the
   next run. A run that deleted rows logs how many at `INFO`, never a task id.
+  `taskiq postgresql cleanup` prints the count on stderr instead; a `pg_cron` job
+  writes none of its own, and what `pg_cron` records of a run is in
+  `cron.job_run_details`.
 - `result_ttl` needs the `DELETE` privilege ([Privileges](#privileges)).
 - A failed run is reported by the type of the error, the type of its cause when
   it has one (psycopg and psqlpy wrap every error in their own), and a SQLSTATE
   when the error or its cause carries one, such as `42501` for a missing
   privilege. Never its message, which can hold a connection string or a row.
-  The timer logs it as a warning; the scheduled task raises it.
+  The timer logs it as a warning; the scheduled task raises it;
+  `taskiq postgresql cleanup` prints it and exits with 1.
 
 Adding the `updated_at` column is step 3 of the results table. Rows written
 before it count from the moment the step ran, so nothing is deleted the day
@@ -414,6 +420,167 @@ scheduler that already runs your jobs):
 - `await result_backend.cleanup()` runs one cleanup and returns how many rows it
   deleted: call it after `startup()`, with `cleanup_interval=None` so no timer
   runs too. It raises `ValueError` when `result_ttl` is `None`.
+
+**With the CLI (optional).** `taskiq postgresql cleanup` runs one cleanup from
+outside the application, with no code, on every `PostgresqlResultBackend` that
+its `TARGET`s bring. `TARGET` is read as for `taskiq postgresql migrate`
+(`module:object` of a broker, a `TaskiqScheduler` or a component, and
+`--app-dir`); a target with no result backend is an error.
+
+```bash
+taskiq postgresql cleanup app:broker
+taskiq postgresql cleanup app:broker --dry-run
+taskiq postgresql cleanup app:broker --older-than 86400 --batch-size 500
+```
+
+- Run without a mode flag, it deletes the rows not written for `result_ttl`,
+  `cleanup_batch_size` at a time and while a batch is full, as `cleanup()`
+  does, and prints on stderr how many it deleted. `--older-than SECONDS` and
+  `--batch-size N` replace the backend's values for that run. On a backend
+  without `result_ttl`, `--older-than` alone sets the age; with neither, the
+  command exits with 1.
+- `--older-than` below the backend's `result_ttl` deletes results that clients
+  may not have read yet. The command prints a warning on stderr and goes on.
+- `--dry-run` counts the results that are older than the age, prints that count
+  and the number of batches it would take on stderr, takes no lock and deletes
+  nothing.
+- The lock is the one every path shares. When another session holds it, the
+  command deletes nothing more, prints a line on stderr that says so and still
+  exits with 0, so a `CronJob` does not alert: run it again for the rest.
+- Exit status: 0 success; 1 an error (a target without a result backend, a
+  backend without `result_ttl` and no `--older-than`, a connection or server
+  error); 2 a usage error.
+- The command does not start the backend, so it starts no timer and runs no
+  DDL: the table needs step 3 below (`taskiq postgresql migrate` creates it),
+  and without it the command fails with 1.
+- Whoever runs it needs `SELECT`, `UPDATE` and `DELETE` on the results table
+  ([Privileges](#privileges)).
+- To run it on a schedule, from the operating system's cron or a Kubernetes
+  `CronJob`, build the backend with `cleanup_interval=None` in the
+  application's processes, so that their built-in timers do not run beside it.
+
+**With pg_cron (optional).** If your server already runs
+[pg_cron](https://github.com/citusdata/pg_cron/blob/v1.6.8/README.md), it can run
+the cleanup inside PostgreSQL. The library never requires, creates or checks
+it: `--pg-cron` connects to nothing and prints the SQL. What follows is the
+setup its README describes at `v1.6.8`; read that README for your version.
+
+1. Install the `pg_cron` package for your server's major version (for example
+   `postgresql-18-cron` on Debian and Ubuntu, `pg_cron_18` on Red Hat and
+   Fedora), at version 1.5 or later. The `pg_cron` changelog puts named jobs in
+   1.3, `cron.schedule_in_database` in 1.4 and `cron.timezone` in 1.5.
+2. Add `shared_preload_libraries = 'pg_cron'` to `postgresql.conf` and restart
+   PostgreSQL. A reload is not enough: the `cron.*` settings other than
+   `cron.log_min_messages` and `cron.launch_active_jobs` also need a restart.
+3. Set `cron.database_name` (default `postgres`) to the database that holds the
+   results table. `pg_cron` can be installed in one database of a cluster; for
+   a results table in another, use `--database` (below).
+4. In that database, as a superuser, run `CREATE EXTENSION pg_cron;`, and give
+   the role that schedules the job `USAGE` on the `cron` schema:
+
+   ```sql
+   CREATE EXTENSION pg_cron;
+   GRANT USAGE ON SCHEMA cron TO taskiq;
+   ```
+
+5. Let the job connect. By default `pg_cron` opens a libpq connection to
+   `cron.host` (default `localhost`) as the job's role, which `pg_hba.conf` has
+   to allow: its README suggests `trust` for that role from localhost, a
+   password in a `.pgpass` file that libpq reads, or a Unix socket directory as
+   `cron.host` with `trust` for local connections. Limit any `trust` rule to
+   the job's role and to local connections. The alternative is
+   `cron.use_background_workers = on`, which runs jobs in background workers
+   instead of connections, limited by `max_worker_processes`. If the job
+   cannot connect it cannot run: look at `cron.job_run_details` and the server
+   log.
+6. Give the role a `search_path` that finds the table. The command names the
+   table as you configured it, without a schema, and a new session takes the
+   `search_path` of its role and database, not the one in your application's
+   connection string. With the table outside the default path, set it for the
+   role (names here are examples):
+
+   ```sql
+   ALTER ROLE taskiq IN DATABASE app SET search_path = taskiq, public;
+   ```
+
+Build the backend with `cleanup_interval=None` in every process, as for the
+`taskiq scheduler`: the command exits with 2 for a backend whose built-in timer
+would run, which is one with both `result_ttl` and `cleanup_interval` set.
+Then print the SQL, and apply it as the role that should own the job, in the
+`pg_cron` database:
+
+```bash
+taskiq postgresql cleanup app:broker --pg-cron '*/5 * * * *' > taskiq_cleanup_cron.sql
+psql "$POSTGRESQL_URL" -v ON_ERROR_STOP=1 -f taskiq_cleanup_cron.sql
+```
+
+For a backend built as in the `taskiq scheduler` example above (a week of
+`result_ttl`, the default table and batch size), the file holds one statement:
+
+```sql
+SELECT cron.schedule('taskiq_postgresql.cleanup.taskiq_results', '*/5 * * * *', 'WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext(''taskiq_postgresql.cleanup''::text), hashtext(''taskiq_results''::text)) AS taken), doomed AS (SELECT task_id FROM taskiq_results WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => ''604800.0''::double precision) ORDER BY updated_at LIMIT ''1000''::bigint FOR UPDATE SKIP LOCKED), deleted AS (DELETE FROM taskiq_results WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT (SELECT taken FROM gate) AS taken, (SELECT count(*) FROM deleted) AS deleted');
+```
+
+- It runs **one batch per run**: at most `cleanup_batch_size` rows (1000 by
+  default), with no loop. That is a trade-off: pick a schedule and a batch size
+  that delete faster than results are written, and use `--dry-run` to measure a
+  backlog. `pg_cron` starts one instance of a job at a time and queues a second
+  until the first ends. The lock above still applies: a run that finds it held
+  deletes nothing.
+- `--older-than` and `--batch-size` set the age and the batch size written into
+  the SQL, and the warning for an `--older-than` below `result_ttl` is the same.
+- The schedule takes the five numeric fields `register_cleanup` takes. The
+  command accepts only the characters `0-9`, `*`, `,`, `/`, `-` and the space,
+  at most 100 of them, which is a subset of what `pg_cron` accepts (it also
+  reads day names, `7` for Sunday, `$` and `N seconds`; this command refuses
+  them). `pg_cron` reads the schedule in GMT unless `cron.timezone` says
+  otherwise.
+- The job is named `taskiq_postgresql.cleanup.` and the table's name, folded to
+  lower case. `--job-name NAME` sets another name, with one result backend: 1
+  to 100 characters from letters, digits, `_`, `.`, `$` and `-`, not starting
+  with `.`, `$` or `-`. Check in the `pg_cron` documentation what scheduling a
+  name that already exists does before you rely on a second run to replace the
+  job.
+- The job runs in the database where `cron.schedule` is called, with the
+  permissions of the role that called it, and a role sees only its own jobs.
+  Schedule it with the role that writes the results, which needs `SELECT`,
+  `UPDATE` and `DELETE` on the table ([Privileges](#privileges)), not with a
+  superuser, who bypasses the privilege checks. The command
+  lives in the `cron.job` table, so anyone who can write that table can change
+  it; the `pg_cron` README says who that is.
+- `pg_cron` records each run in `cron.job_run_details`: the job, the status, a
+  return message and the start and end times. It does not clean that table, and
+  `cron.log_run = off` turns it off. Look there first when a job does not do
+  what you expect, and use `--dry-run` for the number of results that are due.
+
+**Stopping the job.** Remove it by name, in the `pg_cron` database. The name
+below is the default for the example's table; with `--job-name`, use that one:
+
+```sql
+SELECT cron.unschedule('taskiq_postgresql.cleanup.taskiq_results');
+```
+
+**Two databases.** A job that `cron.schedule` creates runs in the database where
+it is called, the one `pg_cron` is installed in. For a results table in
+another database of the same server, `--database NAME` prints
+`cron.schedule_in_database(..., 'NAME')` instead (version 1.4 of `pg_cron` or
+later, which step 1 above already asks for). `NAME` is 1 to 63 bytes with no
+control character or line break. Both jobs are created in the `pg_cron`
+database and the default name has no database in it, so give each its own name
+with `--job-name`. With `cron.database_name = 'orders'`, and a second
+application whose results are in the `billing` database:
+
+```bash
+taskiq postgresql cleanup orders.worker:broker --pg-cron '*/5 * * * *' --job-name taskiq_cleanup_orders
+taskiq postgresql cleanup billing.worker:broker --pg-cron '*/5 * * * *' --job-name taskiq_cleanup_billing --database billing
+```
+
+Apply both outputs with `psql` in the `orders` database. The role that owns the
+`billing` job needs the same three privileges on that table, in `billing`. The
+command does not check that the database exists: a wrong name is a job that
+fails on every run. Check in the `pg_cron` documentation which privilege
+`cron.schedule_in_database` needs and whether `cron.unschedule` removes a job by
+the name you gave it; this README does not say.
 
 **Step 3 of the results table.** Every write now also updates `updated_at`, so
 it is no longer a
@@ -774,6 +941,10 @@ tasks, for example through `SmartRetryMiddleware`, needs both sets.
 A role that uses the result backend needs `SELECT`, `INSERT` and `UPDATE` on its
 table, and `DELETE` with `keep_results=False` or with `result_ttl`. Storing progress needs nothing
 more than storing a result: both are one upsert, on different columns.
+
+Whoever runs `taskiq postgresql cleanup`, or owns the `pg_cron` job that does,
+needs `SELECT`, `UPDATE` and `DELETE` on the results table: the cleanup locks the
+rows it deletes with `FOR UPDATE SKIP LOCKED`, which needs `UPDATE`.
 
 ## Migrations
 

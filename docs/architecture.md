@@ -274,6 +274,19 @@ already exists, since the revision would drop a table it did not create. It
 tells the alembic format by the callable `load_format` returns, not by the
 name given to `--format`.
 
+`taskiq postgresql cleanup` (`cli.py`) deletes the results a result backend has
+not written for `result_ttl`. It reaches each result backend's `ResultStore`
+through `result_store`, not through `backend.cleanup()`, because the exit
+status has to tell a run that found the cleanup lock held from one with nothing
+to delete: `ResultStore.cleanup_run` returns a `CleanupRun` (the count and
+whether the lock was held), and `ResultStore.cleanup` returns its count, as
+before. It does not start the backend, so it starts no timer and runs no DDL.
+`--dry-run` counts the due rows with `CleanupCountQuery`, with no lock.
+`--pg-cron SCHEDULE` connects to nothing: it prints the `cron.schedule` call
+that `cleanup_cron_script` builds (`cron.schedule_in_database` with
+`--database`), and refuses a backend whose built-in timer would run. The
+`pg_cron` extension is never required, created or probed.
+
 A format that writes a migration file of another tool starts from one
 pipeline in `migrations.py`: `render_steps` refuses a comment `check_comment`
 refuses (a line break, a NUL, an encoding declaration), an option the format
@@ -407,7 +420,8 @@ row, progress included, when a result is read.
 | `is_result_ready` | `ExistsQuery` | `SELECT 1 FROM ... WHERE task_id = $1 AND result IS NOT NULL` |
 | `get_result` | `SelectQuery`, then `DeleteQuery` unless `keep_results` | `SELECT result ... WHERE task_id = $1 AND result IS NOT NULL`; a row without a result raises `ResultIsMissingError` before any `DELETE` |
 | `set_progress` (nothing when `store_progress` is `False`) | `InsertOrUpdateQuery` | `INSERT (task_id, progress) ... ON CONFLICT (task_id) DO UPDATE SET progress = EXCLUDED.progress, updated_at = EXCLUDED.updated_at` |
-| `PostgresqlResultBackend.cleanup`, the timer `startup()` starts with `result_ttl`, and the task `register_cleanup` registers | `CleanupQuery`, run by `fetch_first`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time runs a batch against a table |
+| `PostgresqlResultBackend.cleanup`, the timer `startup()` starts with `result_ttl`, the task `register_cleanup` registers, and `taskiq postgresql cleanup` | `CleanupQuery`, run by `fetch_first`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time runs a batch against a table; the same template renders `cleanup_script` for `--pg-cron`, with the same values as literals and one batch per `pg_cron` run |
+| `taskiq postgresql cleanup --dry-run` | `CleanupCountQuery`, run by `fetch_first` | `SELECT count(*) AS due ... WHERE updated_at < NOW() - make_interval(secs => $1::double precision)`; no lock, no `DELETE` |
 | `get_progress` | `SelectQuery` | `SELECT progress ... WHERE task_id = $1`; `None` without a row or with a `NULL` |
 | `delete_by_date` | `DeleteByDateQuery` | `DELETE ... WHERE created_at >= $1 AND ($2::... IS NULL OR created_at <= $2)`, so a `NULL` `to_date` means no upper bound |
 | `PostgresqlSchedulerSource.get_schedules` | `SelectQuery` | `SELECT id, schedule FROM ...` |
