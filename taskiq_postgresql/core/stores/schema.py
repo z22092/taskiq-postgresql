@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 from taskiq_postgresql.core.port.protocol import Driver
 from taskiq_postgresql.core.registry import driver_registry
 from taskiq_postgresql.core.sql.catalog import check_table_objects, database_read
+from taskiq_postgresql.core.sql.identifier import excerpt
 from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.port_calls import PortLink, fetch_first
 from taskiq_postgresql.core.stores.startup import start_store
@@ -50,26 +51,56 @@ async def close_quietly(closing: Awaitable[None]) -> None:
         )
 
 
-def check_driver_choice(choice: object, component: str, *, has_options: bool) -> None:
+def resolve_driver(
+    choice: Union[str, Driver],
+    /,
+    *,
+    component: str,
+    **options: Any,
+) -> Driver:
     """
-    Refuse what a component cannot take as its ``driver=``.
+    Return the driver of the port a component asks for.
 
-    A name goes to the registry and a driver instance is used as it is, which
-    leaves its options to its own constructor. The errors name the component
-    and quote nothing it was given: the options may carry a password, and this
-    function is told only whether there are any.
+    A name is looked up in the registry: a bundled name never reaches the
+    entry points, and any other name loads only its own entry point, whose
+    factory must return a driver. An instance is returned as it is, with no
+    copy, so components given the same instance share its handle, and its
+    options are its own constructor's: the component refuses to be given both.
+    The errors name the component and quote nothing it was given, since the
+    options may carry a password; none is left in a local of this frame when
+    one is raised.
 
     Args:
-        choice: The ``driver=`` the component received.
-        component: The component's class name, for the message.
-        has_options: Whether the component also received connection options.
+        choice: The driver's name, such as ``"asyncpg"``, or a driver.
+        component: The component's class name, for the messages.
+        **options: Keyword arguments of the constructor of a driver found by
+            name; an instance takes none.
+
+    Returns:
+        The driver, which holds no connection until a handle is opened.
 
     Raises:
-        TypeError: If ``choice`` is neither a name nor an instance of a
-            driver, or is an instance and the component got connection options.
+        TypeError: If ``choice`` is neither a name nor a driver, is a driver
+            and ``options`` is not empty, or is the name of a plugin whose
+            factory returns something that is not a driver.
+        UnknownDriverError: If no installed package registers ``choice``.
+        AmbiguousDriverError: If several installed packages register it.
+        ImportError: If the driver's package is not installed.
     """
     if isinstance(choice, str):
-        return
+        driver = driver_registry().load(choice)(**options)
+        del options
+        # A plugin's factory is the one callable nothing else checks: without
+        # this the failure would come at startup, deep in a store.
+        if not isinstance(driver, Driver):
+            msg = (
+                f"{component}: the driver plugin {excerpt(choice)} returned "
+                f"{type(driver).__name__}, not a Driver"
+            )
+            raise TypeError(msg)
+        return driver
+    given_options = bool(options)
+    del options
     # A class has the members of a driver too, so the protocol alone would take
     # ``AsyncpgDriver`` for a driver and fail later, at its first use.
     if isinstance(choice, type):
@@ -84,41 +115,12 @@ def check_driver_choice(choice: object, component: str, *, has_options: bool) ->
             f"not {type(choice).__name__}"
         )
         raise TypeError(msg)
-    if has_options:
+    if given_options:
         msg = (
             f"{component} was given a driver instance and connection options; "
             "pass the options to the driver's constructor instead"
         )
         raise TypeError(msg)
-
-
-def resolve_driver(choice: Union[str, Driver], /, **options: Any) -> Driver:
-    """
-    Return the driver of the port a component asks for.
-
-    A name is looked up in the registry: a bundled name never reaches the
-    entry points, and any other name loads only its own entry point. An
-    instance is returned as it is, with no copy, so components given the same
-    instance share its handle.
-
-    Args:
-        choice: The driver's name, such as ``"asyncpg"``, or a driver.
-        **options: Keyword arguments of the constructor of a driver found by
-            name; an instance takes none.
-
-    Returns:
-        The driver, which holds no connection until a handle is opened.
-
-    Raises:
-        TypeError: If ``choice`` is neither a name nor a driver, or is a
-            driver and ``options`` is not empty.
-        UnknownDriverError: If no installed package registers ``choice``.
-        AmbiguousDriverError: If several installed packages register it.
-        ImportError: If the driver's package is not installed.
-    """
-    check_driver_choice(choice, "a component", has_options=bool(options))
-    if isinstance(choice, str):
-        return driver_registry().load(choice)(**options)
     return choice
 
 
@@ -336,4 +338,4 @@ def _catalog_driver() -> Driver:
         ("psqlpy", is_psqlpy_available()),
     )
     name = next((name for name, available in installed if available), "asyncpg")
-    return resolve_driver(name)
+    return resolve_driver(name, component="the catalog read")

@@ -44,7 +44,6 @@ from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.messages import MessageStore
 from taskiq_postgresql.core.stores.schema import (
     SchemaStore,
-    check_driver_choice,
     close_quietly,
     resolve_driver,
 )
@@ -379,11 +378,6 @@ class PostgresqlBroker(AsyncBroker):
             index_columns=[self.columns.primary_key],
             steps=[claim_step(self.table_name, self.columns)],
         )
-        check_driver_choice(
-            driver,
-            type(self).__name__,
-            has_options=bool(self.connection_kwargs),
-        )
         # An instance was built with its own options, the deadline of its first
         # LISTEN among them: only a driver found by name is given these.
         driver_options: dict[str, Any] = {}
@@ -393,10 +387,20 @@ class PostgresqlBroker(AsyncBroker):
                 # The deadline of the first LISTEN is the bundled drivers'
                 # option, which asyncpg has no use for.
                 driver_options["listen_probe_timeout"] = self.query_timeout
+            # The broker sets these itself: a connection option of the same
+            # name would reach the driver twice. Only the key is named.
+            for key in driver_options:
+                if key in self.connection_kwargs:
+                    msg = (
+                        f"{type(self).__name__}: connection_kwargs cannot hold "
+                        f"{key!r}, which the broker sets itself"
+                    )
+                    raise TypeError(msg)
         # One driver for the queries and the LISTEN connection: the store and
         # the listener each hold a handle of it, and the last one closes the pool.
         self.driver: Driver = resolve_driver(
             driver,
+            component=type(self).__name__,
             **driver_options,
             **self.connection_kwargs,
         )

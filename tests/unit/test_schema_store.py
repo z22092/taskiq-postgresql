@@ -226,6 +226,7 @@ def test_the_schema_is_the_declared_one() -> None:
 def test_build_driver_makes_the_driver_the_declaration_describes() -> None:
     driver = resolve_driver(
         "asyncpg",
+        component="a test",
         listen_options={"timeout": 3},
         min_size=1,
         max_size=4,

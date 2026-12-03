@@ -23,7 +23,6 @@ from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.schedules import ScheduleStore
 from taskiq_postgresql.core.stores.schema import (
     SchemaStore,
-    check_driver_choice,
     resolve_driver,
 )
 from taskiq_postgresql.utils import (
@@ -217,12 +216,11 @@ class PostgresqlSchedulerSource(ScheduleSource):
             created_at=self.columns.created_at,
             index_columns=[self.columns.primary_key, self.columns.task_name],
         )
-        check_driver_choice(
+        self.driver = resolve_driver(
             driver,
-            type(self).__name__,
-            has_options=bool(connect_kwargs),
+            component=type(self).__name__,
+            **connect_kwargs,
         )
-        self.driver = resolve_driver(driver, **connect_kwargs)
         self._store = ScheduleStore(
             SchemaStore(
                 "scheduler_source",

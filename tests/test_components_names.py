@@ -207,7 +207,7 @@ async def test_a_listen_hold_on_a_mixed_case_channel_receives_the_folded_notify(
 ) -> None:
     channel = f"Jobs_{postgres_table}"
     identifier = as_identifier(channel, what="channel name")
-    listener = ListenHold(resolve_driver(driver), postgresql_dsn)
+    listener = ListenHold(resolve_driver(driver, component="a test"), postgresql_dsn)
     await listener.start(identifier, None)
     try:
         assert identifier.name == channel.lower()

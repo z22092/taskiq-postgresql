@@ -58,9 +58,12 @@ connection, and, to the bundled psqlpy and psycopg only, its `query_timeout` as
 used as it is, with no copy, so it carries its own options (and its own
 `listen_probe_timeout`, 30 seconds by default for psqlpy and psycopg), and two
 components given one instance and one connection string share its handle.
-`check_driver_choice` refuses an instance given together with connection
-options, a class where an instance belongs and any other type, with a
-`TypeError` that names the component and quotes no option.
+The same function refuses an instance given together with connection
+options, a class where an instance belongs, any other type, and a plugin
+whose factory returns something that is not a driver, each with a `TypeError`
+that names the component (and the plugin) and quotes no option. The broker
+refuses a `connection_kwargs` key it sets itself (`listen_options`, and
+`listen_probe_timeout` for psqlpy and psycopg), naming the key.
 
 The registry (`core/registry.py`) finds a driver by exact name. A bundled name
 (`asyncpg`, `psqlpy`, `psycopg`) resolves from a table inside the package

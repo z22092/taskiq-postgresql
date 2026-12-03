@@ -41,7 +41,7 @@ async def test_when_a_payload_is_not_an_integer__then_the_listen_hold_yields_it(
     # The broker is the only place a payload is parsed, so a driver passes
     # every one through as the str it received, and logs nothing about it.
     channel = f"{postgres_table}_unparsed"
-    listener = ListenHold(resolve_driver(driver), broker.dsn)
+    listener = ListenHold(resolve_driver(driver, component="a test"), broker.dsn)
     await listener.start(as_identifier(channel, what="channel name"), None)
     sent = ["not-a-number", str(MESSAGE_ID)]
     received = []
@@ -176,7 +176,7 @@ async def test_when_on_startup_returns__then_a_notify_sent_at_once_is_read(
     """on_startup() returns once LISTEN is in effect, before anything reads."""
     psycopg = pytest.importorskip("psycopg")
     channel = f"{postgres_table}_at_once"
-    listener = ListenHold(resolve_driver(driver), postgresql_dsn)
+    listener = ListenHold(resolve_driver(driver, component="a test"), postgresql_dsn)
     await listener.start(as_identifier(channel, what="channel name"), None)
     try:
         # Blocking on purpose: the event loop runs nothing of the listener's
