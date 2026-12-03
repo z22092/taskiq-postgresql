@@ -300,17 +300,18 @@ def check_cleanup_batch_size(value: int) -> int:
             is not).
     """
     # A bool is an int, and True would read as a batch of 1.
-    if (
-        not isinstance(value, int)
-        or isinstance(value, bool)
-        or not 1 <= value <= MAX_CLEANUP_BATCH_SIZE
-    ):
+    # The range is checked on the converted number: a subclass's ``__int__`` can
+    # answer with a value its own comparisons never showed.
+    batch = (
+        int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+    )
+    if batch is None or not 1 <= batch <= MAX_CLEANUP_BATCH_SIZE:
         msg = (
             f"batch size must be an int from 1 to {MAX_CLEANUP_BATCH_SIZE}, "
             f"got {value!r:.50}"
         )
         raise ValueError(msg)
-    return int(value)
+    return batch
 
 
 def cleanup_script(
