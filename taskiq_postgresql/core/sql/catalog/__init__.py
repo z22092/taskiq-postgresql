@@ -53,6 +53,8 @@ from taskiq_postgresql.core.sql.catalog.locks import (
     migration_lock_script,
 )
 from taskiq_postgresql.core.sql.catalog.rows import (
+    MAX_CLEANUP_BATCH_SIZE,
+    MAX_CLEANUP_SECONDS,
     ClaimByIdQuery,
     ClaimDueQuery,
     CleanupQuery,
@@ -62,12 +64,17 @@ from taskiq_postgresql.core.sql.catalog.rows import (
     InsertOrUpdateQuery,
     InsertQuery,
     SelectQuery,
+    check_cleanup_batch_size,
+    check_cleanup_seconds,
+    cleanup_script,
     listen_script,
     notify_statement,
 )
 
 __all__ = [
     "CLEANUP_LOCK_NAMESPACE",
+    "MAX_CLEANUP_BATCH_SIZE",
+    "MAX_CLEANUP_SECONDS",
     "MAX_LOCK_TIMEOUT",
     "MIGRATION_LOCK_NAMESPACE",
     "SAVED_LOCK_TIMEOUT",
@@ -98,8 +105,11 @@ __all__ = [
     "SelectQuery",
     "UpdatedAtColumn",
     "catalog_read",
+    "check_cleanup_batch_size",
+    "check_cleanup_seconds",
     "check_lock_timeout",
     "check_table_objects",
+    "cleanup_script",
     "database_read",
     "declared_step_script",
     "declared_step_statements",

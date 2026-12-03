@@ -12,6 +12,8 @@ from taskiq.serializers.pickle import PickleSerializer
 
 from taskiq_postgresql.core.port.protocol import Driver
 from taskiq_postgresql.core.sql.catalog import (
+    MAX_CLEANUP_BATCH_SIZE,
+    MAX_CLEANUP_SECONDS,
     AddedIndex,
     Column,
     CreatedAtColumn,
@@ -41,10 +43,10 @@ logger = getLogger(__name__)
 
 # 100 years (36525 days): NOW() minus a longer age leaves the range of
 # timestamptz, and the statement would fail on every run.
-_MAX_RESULT_TTL: Final = 36525 * 86400
+_MAX_RESULT_TTL: Final = MAX_CLEANUP_SECONDS
 # The server reads the batch size as a bigint and LIMIT takes no more; a
 # 32-bit ceiling keeps one statement's work and locks bounded.
-_MAX_BATCH_SIZE: Final = 2**31 - 1
+_MAX_BATCH_SIZE: Final = MAX_CLEANUP_BATCH_SIZE
 _SQLSTATE_LENGTH: Final = 5
 
 
