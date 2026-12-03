@@ -17,6 +17,7 @@ from collections.abc import AsyncGenerator
 from math import inf
 from typing import Any, Final, Optional
 
+from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
 from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
 from taskiq_postgresql.core.port.handle import HandleBase, LoopLock
 from taskiq_postgresql.core.port.health import notifications
@@ -30,9 +31,29 @@ logger = logging.getLogger(__name__)
 _SQLSTATE_LENGTH: Final = 5
 
 
+# The release tasks a cancelled stop gave up waiting for, while they still run:
+# the event loop keeps only a weak reference to a task, and one that is
+# collected mid-flight leaves its pool open. Each leaves the set when it ends.
+_abandoned: set["asyncio.Future[None]"] = set()
+
+
+def _leave_running(future: "asyncio.Future[None]") -> None:
+    """Hold ``future`` until it ends, and read what it ends with."""
+    _abandoned.add(future)
+
+    def ended(done: "asyncio.Future[None]") -> None:
+        _abandoned.discard(done)
+        # Read, so that an error nobody awaits is not reported as lost.
+        if not done.cancelled():
+            done.exception()
+
+    future.add_done_callback(ended)
+
+
 async def _finish(
     releasing: "asyncio.Future[None]",
     stopping: "Optional[asyncio.Future[None]]",
+    timeout: Optional[float],
 ) -> Optional[asyncio.CancelledError]:
     """
     Wait until both futures are done, whatever happens to the caller.
@@ -40,22 +61,49 @@ async def _finish(
     A cancelled caller cancels the listener's stop but still waits for the
     release, since an abandoned release leaves the pool open and its
     connections with it. ``asyncio.wait`` leaves its futures running when it is
-    cancelled, so no task outlives this call.
+    cancelled, so no task outlives this call, except when the wait is given up:
+    a release that ignores its ``timeout`` must not hold a cancelled caller for
+    good, so after a cancellation the wait lasts ``timeout`` plus ``ABORT_WAIT``
+    at most. What still runs then is kept in ``_abandoned`` until it ends.
+
+    Args:
+        releasing: the handle's release.
+        stopping: the listener's stop, if there is a listener.
+        timeout: the seconds the close may take; ``None`` waits for as long as
+            the release takes, a cancellation or not.
 
     Returns:
-        The cancellation the caller received, to raise once both are done, or
-        ``None``.
+        The cancellation the caller received, to raise once both are done (or
+        the wait was given up), or ``None``.
     """
     cancelled: Optional[asyncio.CancelledError] = None
+    loop = asyncio.get_running_loop()
+    bound = None if timeout is None else timeout + ABORT_WAIT
+    deadline: Optional[float] = None
     pending = {future for future in (releasing, stopping) if future is not None}
     while pending:
+        remaining = None if deadline is None else deadline - loop.time()
+        if remaining is not None and remaining <= 0:
+            break
         try:
-            await asyncio.wait(pending)
+            await asyncio.wait(pending, timeout=remaining)
         except asyncio.CancelledError as error:
             cancelled = error
             if stopping is not None:
                 stopping.cancel()
+            if deadline is None and bound is not None:
+                deadline = loop.time() + bound
         pending = {future for future in pending if not future.done()}
+    if pending and bound is not None and cancelled is not None:
+        # The type only: the text of the error is not the log's to carry.
+        logger.warning(
+            "the handle release did not end within %.1f s of a cancelled stop; "
+            "it is left running (%s)",
+            bound,
+            type(cancelled).__name__,
+        )
+        for future in pending:
+            _leave_running(future)
     return cancelled
 
 
@@ -66,7 +114,8 @@ def _error_of(future: "Optional[asyncio.Future[None]]") -> Optional[BaseExceptio
     A future its own coroutine cancelled ends with its ``CancelledError``,
     which counts as an error here: the caller was not the one to cancel it.
     """
-    if future is None:
+    if future is None or not future.done():
+        # One a cancelled stop gave up waiting for has no error yet.
         return None
     try:
         return future.exception()
@@ -241,11 +290,15 @@ class ListenHold:
 
         The release always runs to the end, also when this call is cancelled:
         the cancellation stops the listener's close and is raised once the
-        release is done. A ``CancelledError`` either child raises on its own
-        is raised the same way, ahead of the other child's error. When both
-        fail, the listener's error is raised with the release's error as its
-        ``__cause__``, unless it has one of its own, and then the release's
-        error is logged.
+        release is done. A release that ignores its ``timeout`` does not hold a
+        cancelled call for good: the call waits ``timeout`` plus ``ABORT_WAIT``
+        after the cancellation, logs a warning with the type of the error and
+        no more, raises the cancellation, and leaves the release running (a
+        ``timeout`` of ``None`` waits as long as the release takes). A
+        ``CancelledError`` either child raises on its own is raised the same
+        way, ahead of the other child's error. When both fail, the listener's
+        error is raised with the release's error as its ``__cause__``, unless
+        it has one of its own, and then the release's error is logged.
 
         Args:
             timeout: seconds the close may take before it is done by force.
@@ -262,7 +315,7 @@ class ListenHold:
             else asyncio.ensure_future(listener.stop(timeout=timeout))
         )
         releasing = asyncio.ensure_future(handle.release(timeout=timeout))
-        cancelled = await _finish(releasing, stopping)
+        cancelled = await _finish(releasing, stopping, timeout)
         listener_error = _error_of(stopping)
         release_error = _error_of(releasing)
         if cancelled is not None:
