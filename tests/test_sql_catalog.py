@@ -193,6 +193,17 @@ def _cleanup_statement(component: Component) -> Statement:
     )
 
 
+def _cleanup_count_statement(component: Component) -> Statement:
+    # Imported when called, so a missing builder fails this case alone.
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CleanupCountQuery,
+    )
+
+    return CleanupCountQuery(component.table_name).statement(
+        component.columns.updated_at,
+    )
+
+
 def _result_backend_cases() -> Cases:
     return {
         "insert_or_update": lambda c: InsertOrUpdateQuery(_table(c)).statement(
@@ -240,6 +251,7 @@ def _result_backend_cases() -> Cases:
             declaration_of(c).created_at,
         ),
         "cleanup": _cleanup_statement,
+        "cleanup_count": _cleanup_count_statement,
     }
 
 

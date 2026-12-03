@@ -18,6 +18,15 @@ from taskiq_postgresql.core.sql.catalog.columns import (
     PrimaryKeyColumn,
     UpdatedAtColumn,
 )
+from taskiq_postgresql.core.sql.catalog.cron import (
+    check_cron_database_name,
+    check_cron_job_name,
+    check_cron_schedule_text,
+    cleanup_cron_script,
+    cleanup_job_name,
+    cleanup_unschedule_script,
+    script_lines,
+)
 from taskiq_postgresql.core.sql.catalog.ddl import (
     AddColumnsQuery,
     AddedIndex,
@@ -53,8 +62,11 @@ from taskiq_postgresql.core.sql.catalog.locks import (
     migration_lock_script,
 )
 from taskiq_postgresql.core.sql.catalog.rows import (
+    MAX_CLEANUP_BATCH_SIZE,
+    MAX_CLEANUP_SECONDS,
     ClaimByIdQuery,
     ClaimDueQuery,
+    CleanupCountQuery,
     CleanupQuery,
     DeleteByDateQuery,
     DeleteQuery,
@@ -62,12 +74,17 @@ from taskiq_postgresql.core.sql.catalog.rows import (
     InsertOrUpdateQuery,
     InsertQuery,
     SelectQuery,
+    check_cleanup_batch_size,
+    check_cleanup_seconds,
+    cleanup_script,
     listen_script,
     notify_statement,
 )
 
 __all__ = [
     "CLEANUP_LOCK_NAMESPACE",
+    "MAX_CLEANUP_BATCH_SIZE",
+    "MAX_CLEANUP_SECONDS",
     "MAX_LOCK_TIMEOUT",
     "MIGRATION_LOCK_NAMESPACE",
     "SAVED_LOCK_TIMEOUT",
@@ -77,6 +94,7 @@ __all__ = [
     "ClaimByIdQuery",
     "ClaimColumns",
     "ClaimDueQuery",
+    "CleanupCountQuery",
     "CleanupQuery",
     "Column",
     "CreateIndexQuery",
@@ -98,8 +116,17 @@ __all__ = [
     "SelectQuery",
     "UpdatedAtColumn",
     "catalog_read",
+    "check_cleanup_batch_size",
+    "check_cleanup_seconds",
+    "check_cron_database_name",
+    "check_cron_job_name",
+    "check_cron_schedule_text",
     "check_lock_timeout",
     "check_table_objects",
+    "cleanup_cron_script",
+    "cleanup_job_name",
+    "cleanup_script",
+    "cleanup_unschedule_script",
     "database_read",
     "declared_step_script",
     "declared_step_statements",
@@ -112,5 +139,6 @@ __all__ = [
     "lock_timeout_scripts",
     "migration_lock_script",
     "notify_statement",
+    "script_lines",
     "table_object_names",
 ]

@@ -126,6 +126,27 @@ def test_a_ttl_beyond_a_hundred_years_is_refused_by_name(value: Any) -> None:
     assert "100 years" in str(caught.value)
 
 
+def test_a_refused_ttl_and_batch_size_name_the_constructors_argument() -> None:
+    # The catalog's checks give the rule; the text names the constructor's
+    # argument, not the catalog's "seconds" and "batch size".
+    with pytest.raises(ValueError) as ttl:
+        build(result_ttl=HUNDRED_YEARS + 1)
+    with pytest.raises(ValueError) as batch:
+        build(result_ttl=60, cleanup_batch_size=0)
+    with pytest.raises(ValueError) as boolean:
+        build(result_ttl=60, cleanup_batch_size=True)
+
+    assert str(ttl.value) == (
+        f"result_ttl must be at most 100 years, got {HUNDRED_YEARS + 1}"
+    )
+    assert str(batch.value) == (
+        f"cleanup_batch_size must be an int from 1 to {MAX_BATCH}, got 0"
+    )
+    assert str(boolean.value) == (
+        f"cleanup_batch_size must be an int from 1 to {MAX_BATCH}, got True"
+    )
+
+
 def test_a_bad_value_is_refused_before_a_driver_is_built() -> None:
     # The check is the constructor's own: no connection is made to find out.
     with pytest.raises(ValueError, match="result_ttl"):

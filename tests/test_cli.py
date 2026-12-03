@@ -404,6 +404,48 @@ def test_importing_the_command_loads_no_driver_and_no_migration_code() -> None:
     assert result.stdout == "[]\n"
 
 
+def test_importing_and_parsing_the_cleanup_command_loads_no_driver_and_no_migration_code() -> (  # noqa: E501
+    None
+):
+    """
+    ``taskiq_postgresql.cli_cleanup`` takes its imports inside its functions.
+
+    The probe imports the module, builds its parser on a parser of its own (the
+    command's real one needs ``migrations``) and parses ``cleanup --help``, the
+    path a person takes to read the flags.
+    """
+    watched = (
+        *DRIVER_MODULES,
+        "taskiq_postgresql.drivers",
+        "taskiq_postgresql.migrations",
+    )
+    probe = (
+        "import argparse, sys\n"
+        "import taskiq_postgresql.cli_cleanup as cleanup\n"
+        "parser = argparse.ArgumentParser(prog='taskiq postgresql')\n"
+        "command = cleanup.add_parser(parser.add_subparsers(dest='command'))\n"
+        "print('--pg-cron' in command.format_help())\n"
+        "try:\n"
+        "    parser.parse_args(['cleanup', '--help'])\n"
+        "except SystemExit as stop:\n"
+        "    print(stop.code)\n"
+        f"print(sorted(name for name in {watched!r} if name in sys.modules))\n"
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=True,
+    )
+
+    # The help text was built and printed (so the check is not vacuous), the
+    # parse exited with 0, and no watched module was loaded.
+    assert result.stdout.splitlines()[0] == "True"
+    assert "--older-than" in result.stdout
+    assert result.stdout.splitlines()[-2:] == ["0", "[]"]
+
+
 # --- in process: usage errors exit with 2 ------------------------------------
 
 

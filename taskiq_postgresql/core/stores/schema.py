@@ -14,7 +14,8 @@ migration code or a driver.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 from taskiq_postgresql.core.port.protocol import Driver
@@ -274,6 +275,26 @@ class TableStore:
     async def close(self) -> None:
         """Give the handle back."""
         await self.schema.close()
+
+    @asynccontextmanager
+    async def bound(self, dsn: str) -> AsyncGenerator[None, None]:
+        """
+        Point the store at ``dsn`` for the block, and give the handle back after.
+
+        The handle goes back also when the block raises, as ``migrate`` does for
+        the schema store, so a caller never pairs ``bind`` and ``close`` itself.
+
+        Args:
+            dsn: The connection string to bind.
+
+        Yields:
+            Nothing: the store itself is the one used inside the block.
+        """
+        self.bind(dsn)
+        try:
+            yield
+        finally:
+            await self.close()
 
 
 def schema_store(component: Component) -> SchemaStore:

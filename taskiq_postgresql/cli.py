@@ -1,5 +1,10 @@
 """
-``taskiq postgresql``: print, plan, check or apply the SQL of the package's tables.
+``taskiq postgresql``: the package's tables' SQL, and the cleanup of old results.
+
+Prints, plans, checks or applies the SQL of the tables. ``cleanup``, which
+deletes the results a result backend no longer needs or prints the ``pg_cron``
+call that does, is in ``taskiq_postgresql.cli_cleanup``; this module keeps the
+dispatch and the helpers the commands share.
 
 taskiq imports this module and instantiates ``PostgresqlCMD`` on every
 ``taskiq`` call, ``taskiq worker`` included. So it imports only the standard
@@ -63,7 +68,10 @@ _NEEDS_A_PERSON: Final = 4
 class PostgresqlCMD(TaskiqCMD):
     """The ``taskiq postgresql`` command and its subcommands."""
 
-    short_help = "Generate, plan, check or apply the taskiq-postgresql tables' SQL"
+    short_help = (
+        "Generate, plan, check or apply the taskiq-postgresql tables' SQL, or "
+        "clean up old results"
+    )
 
     def exec(self, args: Sequence[str]) -> int:
         """
@@ -77,7 +85,8 @@ class PostgresqlCMD(TaskiqCMD):
             holds no component, 2 on a usage error. ``check`` returns 3 when
             a table or a column is missing or a column is still ``NOT NULL``,
             and ``plan`` and ``check`` return 4 when a problem no migration
-            step fixes needs a person.
+            step fixes needs a person. ``cleanup`` returns 0 also when another
+            session held the cleanup lock.
         """
         try:
             return _run(list(args))
@@ -138,10 +147,14 @@ def _run(args: list[str]) -> int:
 
 
 def _parser(migrations: ModuleType) -> argparse.ArgumentParser:
+    # Loaded here, not at import: the module takes its helpers from this one.
+    from taskiq_postgresql import cli_cleanup  # noqa: PLC0415
+
     parser = argparse.ArgumentParser(
         prog=_PROG,
         description="Create the tables of taskiq-postgresql, print the SQL that "
-        "does, or compare a database with them.",
+        "does, compare a database with them, or delete the results that are "
+        "too old.",
         epilog=f"{_EXIT_STATUS} plan and check also exit with 3 or 4, see their "
         "--help.",
     )
@@ -151,6 +164,7 @@ def _parser(migrations: ModuleType) -> argparse.ArgumentParser:
         _migrate_parser(subparsers): _migrate,
         _plan_parser(subparsers, migrations): _plan,
         _check_parser(subparsers, migrations): _check,
+        cli_cleanup.add_parser(subparsers): cli_cleanup.run,
     }
     for command, run in commands.items():
         command.set_defaults(run=run, parser=command)

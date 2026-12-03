@@ -1,11 +1,38 @@
 """The row queries the components run, and the notification the broker sends."""
 
-from typing import Final, Literal, Optional, Sequence
+import math
+from typing import Final, Literal, Optional, Sequence, Union
 
-from taskiq_postgresql.core.sql.catalog.base import QueryBase
+from taskiq_postgresql.core.sql.catalog.base import QueryBase, _sql_literal
 from taskiq_postgresql.core.sql.catalog.columns import ClaimColumns, Column
-from taskiq_postgresql.core.sql.identifier import Identifier
+from taskiq_postgresql.core.sql.catalog.locks import CLEANUP_LOCK_NAMESPACE
+from taskiq_postgresql.core.sql.identifier import Identifier, as_identifier
 from taskiq_postgresql.core.sql.statement import ParamType, Script, Statement
+
+# 100 years (36525 days): NOW() minus a longer age leaves the range of
+# timestamptz, and the statement would fail on every run.
+MAX_CLEANUP_SECONDS: Final = 36525 * 86400
+# The server reads the batch size as a bigint and LIMIT takes no more; a
+# 32-bit ceiling keeps one statement's work and locks bounded.
+MAX_CLEANUP_BATCH_SIZE: Final = 2**31 - 1
+
+# One template for the cleanup in both forms: the query binds the four values
+# (``$1`` to ``$4``), the script writes them as literals. The casts are part of
+# the template, so they hold for the binds and for the literals alike.
+_CLEANUP_TEMPLATE: Final = (
+    "WITH gate AS (SELECT pg_try_advisory_xact_lock("
+    "hashtext({namespace}::text), hashtext({key}::text)) AS taken), "
+    "doomed AS (SELECT {primary_key} FROM {table} "
+    "WHERE (SELECT taken FROM gate) AND {age} "
+    "ORDER BY {clock} LIMIT {batch_size}::bigint FOR UPDATE SKIP LOCKED), "
+    "deleted AS (DELETE FROM {table} "
+    "WHERE {primary_key} IN (SELECT {primary_key} FROM doomed) RETURNING 1) "
+    "SELECT (SELECT taken FROM gate) AS taken, "
+    "(SELECT count(*) FROM deleted) AS deleted"
+)
+_AGE_CONDITION: Final = (
+    "{clock} < NOW() - make_interval(secs => {seconds}::double precision)"
+)
 
 
 def _returning(
@@ -197,6 +224,141 @@ class ClaimByIdQuery(QueryBase):
         )
 
 
+def _cleanup_sql(
+    table_name: str,
+    primary_key: Column,
+    updated_at: Column,
+    *,
+    namespace: str,
+    key: str,
+    seconds: str,
+    batch_size: str,
+) -> str:
+    # The values are spelled by the caller: placeholders for the query, checked
+    # literals for the script.
+    age = _AGE_CONDITION.format(clock=updated_at.name, seconds=seconds)
+    return _CLEANUP_TEMPLATE.format(
+        namespace=namespace,
+        key=key,
+        primary_key=primary_key.name,
+        table=table_name,
+        age=age,
+        clock=updated_at.name,
+        batch_size=batch_size,
+    )
+
+
+def check_cleanup_seconds(value: float) -> float:
+    """
+    Refuse an age that no cleanup could use, and return it as a plain float.
+
+    Args:
+        value: The age in seconds a row must have to be deleted.
+
+    Returns:
+        ``float(value)``: the script writes this number, never the object it
+        was handed, so a subclass with a ``__repr__`` of its own cannot write
+        its own text.
+
+    Raises:
+        ValueError: if ``value`` is not a number above zero and at most 100
+            years in seconds (a ``bool`` or a text is not a number, and an
+            infinite or ``NaN`` value is refused: the server would read
+            ``'inf'`` and ``'NaN'`` as a ``double precision``).
+    """
+    # A bool is an int, and True would read as one second.
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        msg = f"seconds must be a number of seconds, got {value!r:.50}"
+        raise ValueError(msg)
+    try:
+        seconds = float(value)
+    except OverflowError:
+        # An int too large for a float is above the limit all the same.
+        seconds = math.inf
+    if not math.isfinite(seconds) or not 0 < seconds <= MAX_CLEANUP_SECONDS:
+        msg = (
+            f"seconds must be above 0 and at most {MAX_CLEANUP_SECONDS} "
+            f"(100 years), got {value!r:.50}"
+        )
+        raise ValueError(msg)
+    return seconds
+
+
+def check_cleanup_batch_size(value: int) -> int:
+    """
+    Refuse a batch size that no cleanup could use, and return it as a plain int.
+
+    Args:
+        value: The most rows one statement deletes.
+
+    Returns:
+        ``int(value)``, for the reason ``check_cleanup_seconds`` gives.
+
+    Raises:
+        ValueError: if ``value`` is not an int from 1 to 2147483647 (a ``bool``
+            is not).
+    """
+    # A bool is an int, and True would read as a batch of 1.
+    # The range is checked on the converted number: a subclass's ``__int__`` can
+    # answer with a value its own comparisons never showed.
+    batch = (
+        int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+    )
+    if batch is None or not 1 <= batch <= MAX_CLEANUP_BATCH_SIZE:
+        msg = (
+            f"batch size must be an int from 1 to {MAX_CLEANUP_BATCH_SIZE}, "
+            f"got {value!r:.50}"
+        )
+        raise ValueError(msg)
+    return batch
+
+
+def cleanup_script(
+    table: Union[Identifier, str],
+    primary_key: Column,
+    updated_at: Column,
+    *,
+    seconds: float,
+    batch_size: int,
+) -> Script:
+    """
+    Return the cleanup ``CleanupQuery`` runs, with its four values as literals.
+
+    A script has no bind parameters, so each value is written as a typed
+    literal (``'3600.0'::double precision``) from the template the query
+    binds. The lock key is the folded table name, as the query's bind is.
+
+    Args:
+        table: The table, as configured or already checked.
+        primary_key: The column the rows are deleted by.
+        updated_at: The clock column a row's age is read from.
+        seconds: The age in seconds a row must have to be deleted.
+        batch_size: The most rows the script deletes.
+
+    Returns:
+        The script: one statement that deletes at most one batch.
+
+    Raises:
+        ValueError: if ``seconds`` or ``batch_size`` is a value no cleanup
+            could use, see ``check_cleanup_seconds`` and
+            ``check_cleanup_batch_size``.
+    """
+    identifier = as_identifier(table, what="table name")
+    # The numbers are checked again here: a script is run by something other
+    # than this process, so nothing it holds can be left to the caller.
+    return Script(
+        _cleanup_sql(
+            identifier.configured,
+            primary_key,
+            updated_at,
+            namespace=_sql_literal(CLEANUP_LOCK_NAMESPACE),
+            key=_sql_literal(identifier.name),
+            seconds=_sql_literal(repr(check_cleanup_seconds(seconds))),
+            batch_size=_sql_literal(str(check_cleanup_batch_size(batch_size))),
+        ),
+    )
+
+
 class CleanupQuery(QueryBase):
     """
     Query deleting a batch of the rows whose clock is older than a limit.
@@ -216,19 +378,14 @@ class CleanupQuery(QueryBase):
             One row: ``taken`` (whether this session got the lock) and
             ``deleted`` (how many rows it deleted, oldest first).
         """
-        key = primary_key.name
-        clock = updated_at.name
-        return (
-            "WITH gate AS (SELECT pg_try_advisory_xact_lock("  # noqa: S608
-            "hashtext($1::text), hashtext($2::text)) AS taken), "
-            f"doomed AS (SELECT {key} FROM {self.table_name} "
-            "WHERE (SELECT taken FROM gate) "
-            f"AND {clock} < NOW() - make_interval(secs => $3::double precision) "
-            f"ORDER BY {clock} LIMIT $4::bigint FOR UPDATE SKIP LOCKED), "
-            f"deleted AS (DELETE FROM {self.table_name} "
-            f"WHERE {key} IN (SELECT {key} FROM doomed) RETURNING 1) "
-            "SELECT (SELECT taken FROM gate) AS taken, "
-            "(SELECT count(*) FROM deleted) AS deleted"
+        return _cleanup_sql(
+            self.table_name,
+            primary_key,
+            updated_at,
+            namespace="$1",
+            key="$2",
+            seconds="$3",
+            batch_size="$4",
         )
 
     def statement(self, primary_key: Column, updated_at: Column) -> Statement:
@@ -237,6 +394,34 @@ class CleanupQuery(QueryBase):
             self.make_query(primary_key, updated_at),
             (ParamType.TEXT, ParamType.TEXT, ParamType.FLOAT8, ParamType.INT8),
             (("taken", ParamType.BOOL), ("deleted", ParamType.INT8)),
+        )
+
+
+class CleanupCountQuery(QueryBase):
+    """
+    Query counting the rows ``CleanupQuery`` would delete for an age.
+
+    ``$1`` is the age in seconds. It reads the age condition from the same
+    template as the cleanup, so the count and the delete cannot disagree on
+    which rows are old. It takes no lock and deletes nothing.
+    """
+
+    def make_query(self, updated_at: Column) -> str:
+        """
+        Return the query as a string.
+
+        Returns:
+            One row: ``due``, how many rows are older than the age.
+        """
+        age = _AGE_CONDITION.format(clock=updated_at.name, seconds="$1")
+        return f"SELECT count(*) AS due FROM {self.table_name} WHERE {age}"  # noqa: S608
+
+    def statement(self, updated_at: Column) -> Statement:
+        """Return the query typed: the age in seconds, the count."""
+        return Statement(
+            self.make_query(updated_at),
+            (ParamType.FLOAT8,),
+            (("due", ParamType.INT8),),
         )
 
 

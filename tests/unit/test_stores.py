@@ -21,6 +21,7 @@ from taskiq_postgresql.core.sql.catalog import (
     ClaimByIdQuery,
     ClaimColumns,
     ClaimDueQuery,
+    CleanupCountQuery,
     CleanupQuery,
     DeleteByDateQuery,
     DeleteQuery,
@@ -29,18 +30,24 @@ from taskiq_postgresql.core.sql.catalog import (
     InsertQuery,
     SelectQuery,
     catalog_read,
+    cleanup_cron_script,
     notify_statement,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores.messages import MessageStore
-from taskiq_postgresql.core.stores.results import ResultStore
+from taskiq_postgresql.core.stores.results import (
+    CleanupRun,
+    ResultStore,
+    result_store,
+)
 from taskiq_postgresql.core.stores.schedules import ScheduleStore
 from taskiq_postgresql.core.stores.schema import SchemaStore, schema_store
 from taskiq_postgresql.exceptions import ResultIsMissingError
 from taskiq_postgresql.migrations import catalog_tables
+from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.result_backend import Table as ResultTable
 from taskiq_postgresql.scheduler_source import Table as ScheduleTable
-from tests.helpers import build_component
+from tests.helpers import UNUSED_DSN, build_component
 from tests.unit.fake_port import FakePort, catalog_text
 
 if TYPE_CHECKING:
@@ -482,6 +489,97 @@ async def test_a_cleanup_keeps_what_it_deleted_when_the_lock_is_lost_midway() ->
 
     assert await store.cleanup(60.0, 3) == 3  # noqa: PLR2004
     assert len(port.connection_.calls) == 2  # noqa: PLR2004
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_run_says_the_lock_was_held() -> None:
+    store, port, _ = _result_store()
+    _answers(port, [{"taken": False, "deleted": 0}])
+
+    assert await store.cleanup_run(60.0, 3) == CleanupRun(0, True)
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_run_keeps_the_batches_before_a_held_lock() -> None:
+    store, port, _ = _result_store()
+    _answers(
+        port,
+        [{"taken": True, "deleted": 3}, {"taken": False, "deleted": 0}],
+    )
+
+    assert await store.cleanup_run(60.0, 3) == CleanupRun(3, True)
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_run_that_ends_on_a_short_batch_held_no_lock() -> None:
+    store, port, _ = _result_store()
+    _answers(port, [{"taken": True, "deleted": 2}])
+
+    assert await store.cleanup_run(60.0, 3) == CleanupRun(2, False)
+
+
+@pytest.mark.anyio
+async def test_a_cleanup_run_that_gets_no_row_held_no_lock() -> None:
+    store, port, _ = _result_store()
+    _answers(port, [{"taken": True, "deleted": 3}, None])
+
+    assert await store.cleanup_run(60.0, 3) == CleanupRun(3, False)
+
+
+@pytest.mark.anyio
+async def test_the_count_runs_the_count_statement_with_the_age_as_a_float() -> None:
+    store, port, columns = _result_store()
+    _answers(port, [{"due": 4}])
+    count = CleanupCountQuery(store.schema.declaration.table).statement(
+        columns.updated_at,
+    )
+
+    assert await store.count_older(90) == 4  # noqa: PLR2004
+    assert store.count_statement == count
+    assert port.connection_.calls == [(count.text, (90.0,))]
+    assert type(port.connection_.calls[0][1][0]) is float
+    assert port.connection_.kinds == ["fetch"]
+
+
+@pytest.mark.parametrize(
+    ("job_name", "database"),
+    [
+        pytest.param(None, None, id="default-job"),
+        pytest.param("taskiq_cleanup_orders", None, id="named-job"),
+        pytest.param(None, "billing", id="in-database"),
+        pytest.param("taskiq_cleanup_orders", "billing", id="named-in-database"),
+    ],
+)
+def test_the_store_renders_the_cron_script_of_its_table(
+    job_name: Optional[str],
+    database: Optional[str],
+) -> None:
+    store, _, columns = _result_store()
+
+    script = store.cron_script(
+        90,
+        5,
+        "*/5 * * * *",
+        job_name=job_name,
+        database=database,
+    )
+
+    assert script == cleanup_cron_script(
+        store.schema.declaration.table,
+        columns.primary_key,
+        columns.updated_at,
+        seconds=90,
+        batch_size=5,
+        schedule="*/5 * * * *",
+        job_name=job_name,
+        database=database,
+    )
+
+
+def test_result_store_is_the_store_of_the_backend() -> None:
+    backend = PostgresqlResultBackend(dsn=UNUSED_DSN)
+
+    assert result_store(backend) is backend._store
 
 
 @pytest.mark.anyio

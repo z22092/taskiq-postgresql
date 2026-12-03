@@ -18,6 +18,8 @@ from taskiq_postgresql.core.sql.catalog import (
     DeclaredStep,
     PrimaryKeyColumn,
     UpdatedAtColumn,
+    check_cleanup_batch_size,
+    check_cleanup_seconds,
     index_name,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
@@ -39,12 +41,6 @@ _ReturnType = TypeVar("_ReturnType")
 
 logger = getLogger(__name__)
 
-# 100 years (36525 days): NOW() minus a longer age leaves the range of
-# timestamptz, and the statement would fail on every run.
-_MAX_RESULT_TTL: Final = 36525 * 86400
-# The server reads the batch size as a bigint and LIMIT takes no more; a
-# 32-bit ceiling keeps one statement's work and locks bounded.
-_MAX_BATCH_SIZE: Final = 2**31 - 1
 _SQLSTATE_LENGTH: Final = 5
 
 
@@ -125,26 +121,26 @@ def _cleanup_options(
             from 1 to 2147483647.
     """
     ttl = None if result_ttl is None else parse_seconds(result_ttl, "result_ttl")
-    if ttl is not None and ttl > _MAX_RESULT_TTL:
-        msg = f"result_ttl must be at most 100 years, got {result_ttl!r:.50}"
-        raise ValueError(msg)
+    if ttl is not None:
+        # The catalog owns the limit (NOW() minus a longer age leaves the range
+        # of timestamptz); the text names the argument that was given.
+        try:
+            check_cleanup_seconds(ttl)
+        except ValueError:
+            msg = f"result_ttl must be at most 100 years, got {result_ttl!r:.50}"
+            raise ValueError(msg) from None
     interval = (
         None
         if cleanup_interval is None
         else parse_seconds(cleanup_interval, "cleanup_interval")
     )
-    # bool is an int subclass, so True would silently mean a batch of 1.
-    if (
-        not isinstance(cleanup_batch_size, int)
-        or isinstance(cleanup_batch_size, bool)
-        or not 1 <= cleanup_batch_size <= _MAX_BATCH_SIZE
-    ):
-        msg = (
-            "cleanup_batch_size must be an int from 1 to "
-            f"{_MAX_BATCH_SIZE}, got {cleanup_batch_size!r:.50}"
-        )
-        raise ValueError(msg)
-    return ttl, interval, cleanup_batch_size
+    try:
+        batch_size = check_cleanup_batch_size(cleanup_batch_size)
+    except ValueError as error:
+        # The catalog's text starts with its own name for the argument.
+        msg = f"cleanup_batch_size{str(error).removeprefix('batch size')}"
+        raise ValueError(msg) from None
+    return ttl, interval, batch_size
 
 
 def _describe_failure(error: Exception) -> str:

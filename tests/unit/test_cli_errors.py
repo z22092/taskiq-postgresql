@@ -105,6 +105,32 @@ def test_migrate_does_not_quote_a_connection_string_the_driver_cannot_read(
     assert err.startswith(f"{PROG}: error: DatabaseConnectionError: {UNREADABLE}")
 
 
+def test_cleanup_does_not_quote_a_connection_string_the_driver_cannot_read(
+    halves: tuple[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("POSTGRESQL_URL", unreadable_url(halves))
+
+    with importable_modules(tmp_path, monkeypatch) as write:
+        code, out, err = run_in_process(
+            [
+                "cleanup",
+                f"{write(APP)}:broker",
+                "--older-than",
+                "60",
+                "--app-dir",
+                str(tmp_path),
+            ],
+            capsys,
+        )
+
+    assert code == 1
+    assert_no_part_of(halves, out + err)
+    assert err.startswith(f"{PROG}: error: DatabaseConnectionError: {UNREADABLE}")
+
+
 def test_a_connection_string_psqlpy_cannot_read_is_not_quoted(
     halves: tuple[str, str],
     tmp_path: Path,
