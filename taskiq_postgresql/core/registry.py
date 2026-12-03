@@ -46,7 +46,15 @@ installed metadata at run time: a distribution can claim this package's name.
 """
 
 ErrorFactory = Callable[[str, Sequence[str]], Exception]
-"""Builds the error for a name nobody registers, or that several packages do."""
+"""Builds the error for a name that several packages register."""
+
+UnknownFactory = Callable[[str, Sequence[str], Optional[str]], Exception]
+"""
+Builds the error for a name nobody registers.
+
+It gets the name, the names available and, when the name differs from a bundled
+one only by case, the bundled spelling.
+"""
 
 MissingFactory = Callable[[str], str]
 """Builds the message for a bundled name whose package cannot be imported."""
@@ -65,8 +73,9 @@ class Registry:
         bundled_missing: Builds the message of the ``ImportError`` for a
             bundled name whose package is missing; without it the message
             names the entry point's distribution and extra, as for any name.
-        unknown_error: Builds the error for an unknown name, from the name
-            and the available ones.
+        unknown_error: Builds the error for an unknown name, from the name,
+            the available ones and the bundled spelling of a name that only
+            differs from it by case.
         ambiguous_error: Builds the error for a name several packages
             register, from the name and their sorted distribution names.
     """
@@ -76,7 +85,7 @@ class Registry:
         group: str,
         noun: str,
         bundled: Mapping[str, str],
-        unknown_error: ErrorFactory,
+        unknown_error: UnknownFactory,
         ambiguous_error: ErrorFactory,
         lookup: Optional[Callable[[], Iterable[Any]]] = None,
         bundled_missing: Optional[MissingFactory] = None,
@@ -111,8 +120,10 @@ class Registry:
 
         Raises:
             Exception: the registry's ``unknown_error`` if no package registers
-                ``name``, with the names available; its ``ambiguous_error`` if
-                several installed packages register it, with their names.
+                ``name``, with the names available, or if ``name`` differs
+                from a bundled name only by case (nothing is loaded then); its
+                ``ambiguous_error`` if several installed packages register it,
+                with their names.
             ImportError: if the plugin cannot be imported, usually because
                 its optional dependency is missing; the message says what to
                 install, and the import error is the cause (a bundled
@@ -139,11 +150,16 @@ class Registry:
         bundled = self._bundled.get(name)
         if bundled is not None:
             return EntryPoint(name, bundled, self.group)
+        spelling = self._bundled_spelling(name)
+        if spelling is not None:
+            # A typo of a bundled name, or a plugin registered under a name
+            # that passes for one: refused before any entry point is loaded.
+            raise self._unknown_error(name, self.names(), spelling)
         # Filtered by the exact name before anything loads: another entry
         # point of the group is never imported.
         found = [point for point in self._lookup() if point.name == name]
         if not found:
-            raise self._unknown_error(name, self.names())
+            raise self._unknown_error(name, self.names(), None)
         if len(found) > 1:
             # Otherwise the order of sys.path would choose, and an installed
             # package could replace a plugin without anyone noticing.
@@ -152,6 +168,12 @@ class Registry:
                 sorted(_distribution_name(point) or "<unknown>" for point in found),
             )
         return found[0]
+
+    def _bundled_spelling(self, name: str) -> Optional[str]:
+        folded = name.casefold()
+        return next(
+            (known for known in self._bundled if known.casefold() == folded), None
+        )
 
     def _install_hint(self, entry_point: Any, error: ImportError) -> str:
         package = _distribution_name(entry_point) or DISTRIBUTION

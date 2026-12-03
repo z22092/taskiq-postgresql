@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Final, Iterable, Sequence
+from typing import TYPE_CHECKING, Final, Iterable, Optional, Sequence
 
 from taskiq_postgresql.core.sql.identifier import excerpt
 
@@ -51,13 +51,20 @@ class UnknownDriverError(LookupError, ValueError):
         available: The driver names available.
     """
 
-    def __init__(self, driver_name: str, available: Iterable[str]) -> None:
+    def __init__(
+        self,
+        driver_name: str,
+        available: Iterable[str],
+        bundled: Optional[str] = None,
+    ) -> None:
         """
         Build the error.
 
         Args:
             driver_name: The name asked for.
             available: The driver names available.
+            bundled: The bundled driver whose name ``driver_name`` only
+                differs from by case, if any.
         """
         self.available = tuple(available)
         listed = f"available drivers: {', '.join(self.available) or 'none'}"
@@ -67,9 +74,15 @@ class UnknownDriverError(LookupError, ValueError):
                 "unknown driver: the value given as the driver looks like a "
                 f"connection string, not a driver name; {listed}"
             )
-        else:
+        elif bundled is not None:
             self.driver_name = driver_name
             # The name comes from configuration: keep it on one line and cut.
+            message = (
+                f"unknown driver {excerpt(driver_name)}: the bundled driver is "
+                f"spelled {bundled!r}; {listed}"
+            )
+        else:
+            self.driver_name = driver_name
             message = f"unknown driver {excerpt(driver_name)}; {listed}"
         super().__init__(message)
 

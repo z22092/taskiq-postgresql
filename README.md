@@ -1461,7 +1461,9 @@ inside this package before any entry point is read, so no installed package can
 replace them. Any other name that two or more installed packages register is an
 error that names them: uninstall all but one. An unknown driver name
 raises `UnknownDriverError` and an unknown format name raises
-`UnknownMigrationFormatError`; each lists the names available. A value
+`UnknownMigrationFormatError`; each lists the names available. A name that
+differs from a bundled one only by case, such as `Asyncpg`, is unknown too, and
+the error names the bundled spelling; no entry point is loaded for it. A value
 that looks like a connection string, given as `driver=` by mistake, is refused
 with an error that says so and quotes none of it.
 

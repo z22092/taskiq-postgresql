@@ -1347,11 +1347,23 @@ MigrationFormat = Callable[[Sequence[TableSchema], FormatOptions], str]
 class UnknownMigrationFormatError(LookupError):
     """No installed package registers the migration format asked for."""
 
-    def __init__(self, format_name: str, available: Iterable[str]) -> None:
+    def __init__(
+        self,
+        format_name: str,
+        available: Iterable[str],
+        bundled: Optional[str] = None,
+    ) -> None:
         self.format_name = format_name
         self.available = tuple(available)
+        # A name that only differs from a bundled one by case is refused, and
+        # the bundled spelling is the way out.
+        hint = (
+            f": the bundled migration format is spelled {bundled!r}"
+            if bundled is not None
+            else ""
+        )
         super().__init__(
-            f"unknown migration format {format_name!r}; available formats: "
+            f"unknown migration format {format_name!r}{hint}; available formats: "
             f"{', '.join(self.available) or 'none'}",
         )
 
