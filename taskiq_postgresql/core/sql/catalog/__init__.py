@@ -19,8 +19,6 @@ from taskiq_postgresql.core.sql.catalog.columns import (
     UpdatedAtColumn,
 )
 from taskiq_postgresql.core.sql.catalog.cron import (
-    MAX_CRON_DATABASE_NAME_BYTES,
-    MAX_CRON_JOB_NAME,
     check_cron_database_name,
     check_cron_job_name,
     check_cron_schedule_text,
@@ -87,8 +85,6 @@ __all__ = [
     "CLEANUP_LOCK_NAMESPACE",
     "MAX_CLEANUP_BATCH_SIZE",
     "MAX_CLEANUP_SECONDS",
-    "MAX_CRON_DATABASE_NAME_BYTES",
-    "MAX_CRON_JOB_NAME",
     "MAX_LOCK_TIMEOUT",
     "MIGRATION_LOCK_NAMESPACE",
     "SAVED_LOCK_TIMEOUT",

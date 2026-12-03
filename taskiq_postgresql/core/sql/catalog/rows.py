@@ -235,8 +235,7 @@ def _cleanup_sql(
     batch_size: str,
 ) -> str:
     # The values are spelled by the caller: placeholders for the query, checked
-    # literals for the script. No identifier or number written here holds a
-    # brace, so formatting the template twice is safe.
+    # literals for the script.
     age = _AGE_CONDITION.format(clock=updated_at.name, seconds=seconds)
     return _CLEANUP_TEMPLATE.format(
         namespace=namespace,

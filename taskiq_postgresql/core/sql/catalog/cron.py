@@ -22,6 +22,8 @@ from taskiq_postgresql.core.sql.identifier import Identifier, as_identifier
 from taskiq_postgresql.core.sql.statement import Script
 
 MAX_CRON_JOB_NAME: Final = 100
+# What the schedule text may hold: a bound this module sets, not pg_cron's.
+MAX_CRON_SCHEDULE_TEXT: Final = 100
 # PostgreSQL's NAMEDATALEN - 1: it truncates a longer database name, so no
 # database has the long name a user could type.
 MAX_CRON_DATABASE_NAME_BYTES: Final = 63
@@ -30,10 +32,12 @@ MAX_CRON_DATABASE_NAME_BYTES: Final = 63
 # job name is the key ``cron.unschedule`` finds the job by, so it is kept to a
 # set with no quote, no backslash and no space; ``$`` is allowed because a
 # table name may hold it, and inside a quoted literal it means nothing.
-_JOB_NAME: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.$-]{0,99}")
+_JOB_NAME: Final = re.compile(
+    rf"[A-Za-z0-9_][A-Za-z0-9_.$-]{{0,{MAX_CRON_JOB_NAME - 1}}}",
+)
 # What a cron field is written with: digits, ``*``, ``,``, ``/``, ``-`` and the
 # space between fields. The grammar of the fields is the caller's.
-_SCHEDULE_TEXT: Final = re.compile(r"[0-9*,/ -]{1,100}")
+_SCHEDULE_TEXT: Final = re.compile(rf"[0-9*,/ -]{{1,{MAX_CRON_SCHEDULE_TEXT}}}")
 # Control characters and line breaks, which no database name should hold and
 # which would break the line of a file or of a log; the surrogates, which have
 # no UTF-8 spelling.
@@ -101,8 +105,8 @@ def check_cron_schedule_text(schedule: str) -> str:
         raise TypeError(msg)
     if not _SCHEDULE_TEXT.fullmatch(schedule):
         msg = (
-            "schedule must be 1 to 100 characters from digits, '*', ',', '/', "
-            f"'-' and spaces, got {schedule!r:.50}"
+            f"schedule must be 1 to {MAX_CRON_SCHEDULE_TEXT} characters from "
+            f"digits, '*', ',', '/', '-' and spaces, got {schedule!r:.50}"
         )
         raise ValueError(msg)
     return _plain(schedule)
