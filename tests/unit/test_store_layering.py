@@ -21,7 +21,7 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parents[2] / "taskiq_postgresql"
 COMPONENT_SOURCES = ("broker.py", "result_backend.py", "scheduler_source.py")
-SOURCES = (*COMPONENT_SOURCES, "cli.py", "migrations.py")
+SOURCES = (*COMPONENT_SOURCES, "cli.py", "cli_cleanup.py", "migrations.py")
 COMPONENT_CLASSES = frozenset(
     {"PostgresqlBroker", "PostgresqlResultBackend", "PostgresqlSchedulerSource"},
 )
@@ -115,8 +115,9 @@ def test_the_init_assigns_the_driver_and_hands_the_store_a_function_for_it(
     )
 
 
-def test_the_cli_names_no_query_driver() -> None:
-    tree = ast.parse((PACKAGE / "cli.py").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("name", ["cli.py", "cli_cleanup.py"])
+def test_the_cli_names_no_query_driver(name: str) -> None:
+    tree = ast.parse((PACKAGE / name).read_text(encoding="utf-8"))
     hits = sorted(
         (node.lineno, node.id if isinstance(node, ast.Name) else node.attr)
         for node in ast.walk(tree)
@@ -130,8 +131,8 @@ def test_the_cli_names_no_query_driver() -> None:
         for alias in node.names
         if alias.name in CLI_FORBIDDEN_NAMES
     )
-    assert not hits, "taskiq_postgresql/cli.py names " + ", ".join(
-        f"{name} at taskiq_postgresql/cli.py:{line}" for line, name in hits
+    assert not hits, f"taskiq_postgresql/{name} names " + ", ".join(
+        f"{hit} at taskiq_postgresql/{name}:{line}" for line, hit in hits
     )
 
 

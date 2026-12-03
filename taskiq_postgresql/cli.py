@@ -1,8 +1,10 @@
 """
 ``taskiq postgresql``: the package's tables' SQL, and the cleanup of old results.
 
-Prints, plans, checks or applies the SQL of the tables, and deletes the results
-a result backend no longer needs, or prints the ``pg_cron`` call that does.
+Prints, plans, checks or applies the SQL of the tables. ``cleanup``, which
+deletes the results a result backend no longer needs or prints the ``pg_cron``
+call that does, is in ``taskiq_postgresql.cli_cleanup``; this module keeps the
+dispatch and the helpers the commands share.
 
 taskiq imports this module and instantiates ``PostgresqlCMD`` on every
 ``taskiq`` call, ``taskiq worker`` included. So it imports only the standard
@@ -36,7 +38,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from types import ModuleType
 
-    from taskiq_postgresql.core.stores.results import ResultStore
     from taskiq_postgresql.core.stores.schema import SchemaStore
     from taskiq_postgresql.migrations import (
         Component,
@@ -47,7 +48,6 @@ if TYPE_CHECKING:
         SchemaProblem,
         TableSchema,
     )
-    from taskiq_postgresql.result_backend import PostgresqlResultBackend
 
 _PROG = "taskiq postgresql"
 _EXIT_STATUS = "Exit status: 0 success, 1 error or no component found, 2 usage error."
@@ -60,12 +60,6 @@ _CHECK_EXIT_STATUS = (
     "Exit status: 0 up to date, or only an index is missing; 1 error or no "
     "component found; 2 usage error; 3 a table or column is missing, or a column "
     "is still NOT NULL; 4 a problem no step fixes needs a person."
-)
-_CLEANUP_EXIT_STATUS = (
-    "Exit status: 0 success, also when another session held the cleanup lock; "
-    "1 error, or no result backend found; 2 usage error, also --pg-cron for a "
-    "result backend whose built-in timer would run (result_ttl and "
-    "cleanup_interval both set)."
 )
 _BEHIND: Final = 3
 _NEEDS_A_PERSON: Final = 4
@@ -119,20 +113,6 @@ class _Database(NamedTuple):
         )
 
 
-class _CleanupJob(NamedTuple):
-    """What ``cleanup`` does for one result backend."""
-
-    backend: PostgresqlResultBackend[Any]
-    store: ResultStore
-    table: str
-    seconds: float
-    batch_size: int
-
-
-class _CleanupUsageError(ValueError):
-    """A usage error that shows only once the targets are imported."""
-
-
 class _ConnectionStringError(Exception):
     """An error raised while a driver read, or connected with, a connection string."""
 
@@ -158,7 +138,6 @@ def _run(args: list[str]) -> int:
         migrations.MigrationFormatOptionError,
         migrations.UnknownMigrationFormatError,
         migrations.AmbiguousMigrationFormatError,
-        _CleanupUsageError,
     ) as error:
         parser.error(str(error))
     # The application's import, a format's module, a third-party format and
@@ -168,6 +147,9 @@ def _run(args: list[str]) -> int:
 
 
 def _parser(migrations: ModuleType) -> argparse.ArgumentParser:
+    # Loaded here, not at import: the module takes its helpers from this one.
+    from taskiq_postgresql import cli_cleanup  # noqa: PLC0415
+
     parser = argparse.ArgumentParser(
         prog=_PROG,
         description="Create the tables of taskiq-postgresql, print the SQL that "
@@ -182,7 +164,7 @@ def _parser(migrations: ModuleType) -> argparse.ArgumentParser:
         _migrate_parser(subparsers): _migrate,
         _plan_parser(subparsers, migrations): _plan,
         _check_parser(subparsers, migrations): _check,
-        _cleanup_parser(subparsers): _cleanup,
+        cli_cleanup.add_parser(subparsers): cli_cleanup.run,
     }
     for command, run in commands.items():
         command.set_defaults(run=run, parser=command)
@@ -254,72 +236,6 @@ def _check_parser(subparsers: Any, migrations: ModuleType) -> Any:
         help="also print the report on stdout, as one JSON object",
     )
     return check
-
-
-def _cleanup_parser(subparsers: Any) -> Any:
-    cleanup = subparsers.add_parser(
-        "cleanup",
-        help="delete the results older than result_ttl, or print the pg_cron SQL "
-        "that does",
-        description="Delete the results a result backend has not written for "
-        "result_ttl (or --older-than), one batch at a time, and say how many "
-        "went. A batch runs only while no other session runs one on the same "
-        "table: a session that finds the cleanup lock held stops there. "
-        "--dry-run counts the results that are due and deletes none. "
-        "--pg-cron connects to nothing: it prints the cron.schedule call, one "
-        "per result backend, that has the pg_cron extension run one batch on "
-        "a schedule. Without either flag the command deletes for real. The "
-        "table needs the migration step that adds updated_at: run "
-        "taskiq postgresql migrate first.",
-        epilog=_CLEANUP_EXIT_STATUS,
-    )
-    _add_targets(cleanup, nargs="+")
-    cleanup.add_argument(
-        "--older-than",
-        type=_older_than,
-        metavar="SECONDS",
-        help="age in seconds from which a result is deleted; default: the "
-        "result_ttl of each result backend. A value below a backend's "
-        "result_ttl deletes results clients may not have read yet, with a "
-        "warning; on a backend without result_ttl it alone sets the age",
-    )
-    cleanup.add_argument(
-        "--batch-size",
-        type=_batch_size,
-        metavar="N",
-        help="the most results one statement deletes; default: the "
-        "cleanup_batch_size of each result backend",
-    )
-    mode = cleanup.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="count the results that are due, and delete none",
-    )
-    mode.add_argument(
-        "--pg-cron",
-        type=_schedule,
-        metavar="SCHEDULE",
-        help="print the cron.schedule call of each result backend on stdout, "
-        "and connect to nothing; SCHEDULE has the five numeric fields "
-        "register_cleanup takes, such as '*/5 * * * *'",
-    )
-    cleanup.add_argument(
-        "--job-name",
-        type=_job_name,
-        metavar="NAME",
-        help="with --pg-cron and one result backend: the name of the pg_cron "
-        "job; default: taskiq_postgresql.cleanup. and the table's name",
-    )
-    cleanup.add_argument(
-        "--database",
-        type=_database,
-        metavar="NAME",
-        help="with --pg-cron: run the pg_cron job in this database with "
-        "cron.schedule_in_database; without it, the job runs in "
-        "cron.database_name",
-    )
-    return cleanup
 
 
 def _add_targets(parser: argparse.ArgumentParser, nargs: str) -> None:
@@ -433,75 +349,6 @@ def _dsn(text: str) -> str:
             "leave out --dsn to read each component's",
         )
     return text
-
-
-def _older_than(text: str) -> float:
-    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
-        check_cleanup_seconds,
-    )
-
-    try:
-        age = float(text)
-    except ValueError as error:
-        msg = f"expected a number of seconds, got {text!r:.50}"
-        raise argparse.ArgumentTypeError(msg) from error
-    try:
-        return check_cleanup_seconds(age)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from error
-
-
-def _batch_size(text: str) -> int:
-    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
-        check_cleanup_batch_size,
-    )
-
-    try:
-        number = int(text)
-    except ValueError as error:
-        msg = f"expected a whole number of results, got {text!r:.50}"
-        raise argparse.ArgumentTypeError(msg) from error
-    try:
-        return check_cleanup_batch_size(number)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from error
-
-
-def _schedule(text: str) -> str:
-    from taskiq_postgresql.cleanup import _check_cron  # noqa: PLC0415
-    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
-        check_cron_schedule_text,
-    )
-
-    # The grammar of register_cleanup, then what the catalog can write: the
-    # catalog is the one that quotes the text, so its rule has the last word.
-    try:
-        _check_cron(text)
-        return check_cron_schedule_text(text)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from error
-
-
-def _job_name(text: str) -> str:
-    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
-        check_cron_job_name,
-    )
-
-    try:
-        return check_cron_job_name(text)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from error
-
-
-def _database(text: str) -> str:
-    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
-        check_cron_database_name,
-    )
-
-    try:
-        return check_cron_database_name(text)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def _option(text: str) -> tuple[str, str]:
@@ -870,175 +717,6 @@ async def _apply(components: Sequence[Component]) -> None:
         dsn = component.dsn
         async with _connecting(dsn):
             await schema_store(component).migrate(dsn)
-
-
-def _cleanup(
-    namespace: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    migrations: ModuleType,
-) -> int:
-    # Before the targets are imported: these need nothing of the application.
-    if namespace.pg_cron is None:
-        if namespace.job_name is not None:
-            parser.error("--job-name needs --pg-cron: it names the pg_cron job")
-        if namespace.database is not None:
-            parser.error(
-                "--database needs --pg-cron: it names the database the pg_cron "
-                "job runs in",
-            )
-    jobs = _cleanup_jobs(
-        migrations.collect_components(*namespace.targets, app_dir=namespace.app_dir),
-        namespace,
-    )
-    if namespace.pg_cron is not None:
-        _check_pg_cron(jobs, namespace)
-    _warn_below_result_ttl(jobs, namespace.older_than)
-    if namespace.pg_cron is not None:
-        sys.stdout.write(_cron_output(jobs, namespace))
-    elif namespace.dry_run:
-        asyncio.run(_count(jobs))
-    else:
-        asyncio.run(_clean(jobs))
-    return 0
-
-
-def _cleanup_jobs(
-    components: Sequence[Component],
-    namespace: argparse.Namespace,
-) -> list[_CleanupJob]:
-    """Describe what to clean for each result backend of ``components``."""
-    from taskiq_postgresql.core.stores.results import result_store  # noqa: PLC0415
-    from taskiq_postgresql.result_backend import (  # noqa: PLC0415
-        PostgresqlResultBackend,
-    )
-
-    jobs: list[_CleanupJob] = []
-    for component in components:
-        if not isinstance(component, PostgresqlResultBackend):
-            continue
-        store = result_store(component)
-        table = store.schema.declaration.table.configured
-        seconds = (
-            component.result_ttl
-            if namespace.older_than is None
-            else namespace.older_than
-        )
-        if seconds is None:
-            msg = (
-                f"cleanup needs --older-than, or result_ttl on the result backend "
-                f"of {table}: it says how old a result must be"
-            )
-            raise ValueError(msg)
-        batch_size = (
-            component.cleanup_batch_size
-            if namespace.batch_size is None
-            else namespace.batch_size
-        )
-        jobs.append(_CleanupJob(component, store, table, seconds, batch_size))
-    if not jobs:
-        msg = (
-            f"{', '.join(namespace.targets)} hold no PostgresqlResultBackend: "
-            "cleanup deletes the rows of a result backend's table"
-        )
-        raise LookupError(msg)
-    return jobs
-
-
-def _check_pg_cron(jobs: Sequence[_CleanupJob], namespace: argparse.Namespace) -> None:
-    """Refuse a ``--pg-cron`` that would run beside a timer, or name two jobs."""
-    for job in jobs:
-        # The condition ``startup()`` starts the timer on: a backend without
-        # result_ttl never runs one, whatever its cleanup_interval.
-        if (
-            job.backend.result_ttl is not None
-            and job.backend.cleanup_interval is not None
-        ):
-            msg = (
-                f"{job.table}: --pg-cron needs the result backend built with "
-                "cleanup_interval=None: its built-in timer would run the "
-                "cleanup in every process beside the pg_cron job"
-            )
-            raise _CleanupUsageError(msg)
-    if namespace.job_name is not None and len(jobs) != 1:
-        msg = (
-            f"--job-name names one pg_cron job, but the targets hold {len(jobs)} "
-            "result backends: run cleanup once per backend"
-        )
-        raise _CleanupUsageError(msg)
-
-
-def _warn_below_result_ttl(
-    jobs: Sequence[_CleanupJob],
-    older_than: float | None,
-) -> None:
-    if older_than is None:
-        return
-    for job in jobs:
-        ttl = job.backend.result_ttl
-        if ttl is not None and older_than < ttl:
-            # The table and two numbers: nothing here can hold the connection
-            # string.
-            _say(
-                f"warning: {job.table}: --older-than {older_than!r} is below "
-                f"result_ttl ({ttl!r} seconds): results younger than result_ttl, "
-                "which clients may not have read yet, are deleted",
-            )
-
-
-def _cron_output(jobs: Sequence[_CleanupJob], namespace: argparse.Namespace) -> str:
-    from taskiq_postgresql.core.sql.catalog import script_lines  # noqa: PLC0415
-
-    # Every call is rendered before any is written, so an error leaves stdout
-    # empty.
-    return script_lines(
-        [
-            job.store.cron_script(
-                job.seconds,
-                job.batch_size,
-                namespace.pg_cron,
-                job_name=namespace.job_name,
-                database=namespace.database,
-            )
-            for job in jobs
-        ],
-    )
-
-
-async def _count(jobs: Sequence[_CleanupJob]) -> None:
-    for job in jobs:
-        dsn = job.backend.dsn
-        async with _connecting(dsn):
-            job.store.bind(dsn)
-            try:
-                due = await job.store.count_older(job.seconds)
-            finally:
-                await job.store.close()
-        batches = -(-due // job.batch_size)
-        _say(
-            f"{job.table}: dry run: {due} results are older than {job.seconds} "
-            f"seconds ({batches} batches of up to {job.batch_size}); nothing was "
-            "deleted",
-        )
-
-
-async def _clean(jobs: Sequence[_CleanupJob]) -> None:
-    for job in jobs:
-        dsn = job.backend.dsn
-        async with _connecting(dsn):
-            job.store.bind(dsn)
-            try:
-                run = await job.store.cleanup_run(job.seconds, job.batch_size)
-            finally:
-                await job.store.close()
-        _say(
-            f"{job.table}: deleted {run.deleted} results older than "
-            f"{job.seconds} seconds",
-        )
-        if run.lock_held:
-            _say(
-                f"{job.table}: another session held the cleanup lock, so this run "
-                "stopped there; run it again for the rest",
-            )
 
 
 @asynccontextmanager

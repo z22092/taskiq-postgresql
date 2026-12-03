@@ -274,8 +274,8 @@ already exists, since the revision would drop a table it did not create. It
 tells the alembic format by the callable `load_format` returns, not by the
 name given to `--format`.
 
-`taskiq postgresql cleanup` (`cli.py`) deletes the results a result backend has
-not written for `result_ttl`. It reaches each result backend's `ResultStore`
+`taskiq postgresql cleanup` (`cli_cleanup.py`) deletes the results a result
+backend has not written for `result_ttl`. It reaches each result backend's `ResultStore`
 through `result_store`, not through `backend.cleanup()`, because the exit
 status has to tell a run that found the cleanup lock held from one with nothing
 to delete: `ResultStore.cleanup_run` returns a `CleanupRun` (the count and
