@@ -269,6 +269,9 @@ async def test_psycopg_pool_gets_its_kwargs_beside_the_cursor_it_needs(
         def __init__(self, conninfo: str, **options: Any) -> None:
             made.append(options)
 
+        async def close(self, timeout: float = 5.0) -> None:
+            """Stand in for the pool's ``close``, which the release awaits."""
+
     monkeypatch.setattr(_psycopg_port, "AsyncConnectionPool", RecordingPool)
     handle = _psycopg_port.PsycopgDriver(
         min_size=1,
