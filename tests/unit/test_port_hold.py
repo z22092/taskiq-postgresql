@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from taskiq_postgresql.core.port import hold as hold_module
+from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
 from taskiq_postgresql.core.port.hold import HandleHold, ListenHold
 from taskiq_postgresql.core.sql.identifier import as_identifier
 from tests.helpers import word
@@ -610,3 +612,74 @@ async def test_when_the_release_cancels_itself_and_the_listener_fails__then_the_
     assert failure.__cause__ is not raised.value
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
     assert asyncio.all_tasks() - before == set()
+
+
+async def _stuck_hold() -> tuple[ListenHold, FakePort, asyncio.Event, list[str]]:
+    """A started hold whose release ignores its timeout until the event is set."""
+    hold, port = _slow_listen_hold(0.0)
+    await hold.start(_channel(), None)
+    freed = asyncio.Event()
+    finished: list[str] = []
+
+    async def stuck_release(*, timeout: Any) -> None:
+        await freed.wait()
+        finished.append("release")
+
+    port.handle.release = stuck_release  # type: ignore[method-assign]
+    return hold, port, freed, finished
+
+
+@pytest.mark.anyio
+async def test_when_the_release_ignores_its_timeout__then_a_cancelled_stop_ends_within_the_bound(  # noqa: E501
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    timeout, slack = 0.05, 0.5
+    hold, _, freed, finished = await _stuck_hold()
+    stopping = asyncio.ensure_future(hold.stop(timeout))
+    await asyncio.sleep(timeout / 2)
+
+    with caplog.at_level(logging.WARNING, logger="taskiq_postgresql.core.port.hold"):
+        stopping.cancel()
+        done, _ = await asyncio.wait({stopping}, timeout=timeout + ABORT_WAIT + slack)
+
+    try:
+        # The wait for the release gave up, and the caller's cancel is what it
+        # raised.
+        assert done == {stopping}
+        assert stopping.cancelled()
+        # The release is still running, and something holds it.
+        assert finished == []
+        assert len(hold_module._abandoned) == 1
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "CancelledError" in warnings[0].getMessage()
+        assert warnings[0].exc_info is None
+    finally:
+        freed.set()
+        stopping.cancel()
+        await asyncio.sleep(0.05)
+
+    # Once it ends, nothing holds it any more.
+    assert finished == ["release"]
+    assert hold_module._abandoned == set()
+
+
+@pytest.mark.anyio
+async def test_when_there_is_no_timeout__then_a_cancelled_stop_still_waits_for_the_release() -> (  # noqa: E501
+    None
+):
+    hold, _, freed, finished = await _stuck_hold()
+    stopping = asyncio.ensure_future(hold.stop(None))
+    await asyncio.sleep(0.05)
+    stopping.cancel()
+
+    done, _ = await asyncio.wait({stopping}, timeout=0.3)
+
+    try:
+        assert done == set()
+        assert finished == []
+    finally:
+        freed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    assert finished == ["release"]

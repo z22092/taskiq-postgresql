@@ -5,8 +5,12 @@ The error is built from a plan's pending steps and problems, so these tests
 need no database.
 """
 
-from taskiq_postgresql.exceptions import SchemaNotReadyError
+import pytest
+
+from taskiq_postgresql.core.registry import driver_registry
+from taskiq_postgresql.exceptions import SchemaNotReadyError, UnknownDriverError
 from taskiq_postgresql.migrations import PendingStep, SchemaProblem, table_schema
+from tests.helpers import word
 
 # Commands that only run migration steps.
 STEP_COMMANDS = ("taskiq postgresql migrate", "taskiq postgresql plan")
@@ -42,3 +46,54 @@ def test_a_problem_no_step_fixes_is_not_sent_to_the_steps() -> None:
     for command in STEP_COMMANDS:
         assert command not in message
     assert "run_migrations=True" not in message
+
+
+# A connection string given where a driver name belongs holds a password, and an
+# error is logged, printed and sent to trackers: it quotes none of it.
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "postgresql://user:{secret}@db.invalid/app",
+        "user:{secret}@db.invalid",
+        "host=db.invalid user=app password={secret}",
+    ],
+)
+def test_a_connection_string_given_as_the_driver_name_is_quoted_nowhere(
+    template: str,
+) -> None:
+    secret = word()
+    given = template.format(secret=secret)
+
+    error = UnknownDriverError(given, ["asyncpg", "psycopg"])
+
+    assert "looks like a connection string" in str(error)
+    assert "available drivers: asyncpg, psycopg" in str(error)
+    shown = (
+        str(error),
+        repr(error),
+        *(repr(arg) for arg in error.args),
+        *(repr(value) for value in vars(error).values()),
+    )
+    for text in shown:
+        assert secret not in text
+        assert "db.invalid" not in text
+
+
+def test_a_connection_string_given_to_the_registry_is_quoted_nowhere() -> None:
+    secret = word()
+
+    with pytest.raises(UnknownDriverError) as unknown:
+        driver_registry(list).load(f"postgresql://user:{secret}@db.invalid/app")
+
+    assert "looks like a connection string" in str(unknown.value)
+    assert secret not in repr(unknown.value)
+    assert secret not in repr(vars(unknown.value))
+
+
+def test_an_unknown_name_that_is_no_connection_string_is_still_quoted() -> None:
+    error = UnknownDriverError("nope", ["asyncpg"])
+
+    assert str(error) == "unknown driver 'nope'; available drivers: asyncpg"
+    assert error.driver_name == "nope"

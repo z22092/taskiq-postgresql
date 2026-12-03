@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import pytest
 
@@ -209,3 +209,95 @@ async def test_when_no_connection_is_lent__then_the_error_propagates_as_it_is() 
 
     assert raised.value is failure
     assert port.connection_.calls == []
+
+
+def _swapped_link(first: FakePort) -> tuple[PortLink, list[FakePort]]:
+    """Build a link over ``first``; a test swaps its driver by setting ``held[0]``."""
+    held = [first]
+    link = PortLink(lambda: held[0], FAKE_DSN)
+    link.query_timeout = QUERY_TIMEOUT
+    return link, held
+
+
+async def test_when_the_driver_is_swapped__then_release_gives_back_every_handle() -> (
+    None
+):
+    first, second = FakePort(), FakePort()
+    link, held = _swapped_link(first)
+    await link.port_handle()
+    held[0] = second
+    await link.port_handle()
+    assert (first.handle.holders, second.handle.holders) == (1, 1)
+
+    await link.release()
+
+    # The replaced driver's pool is closed too, with the wait the current one gets.
+    assert (first.handle.holders, second.handle.holders) == (0, 0)
+    assert first.handle.releases == [QUERY_TIMEOUT]
+    assert second.handle.releases == [QUERY_TIMEOUT]
+    assert first.events[-1] == second.events[-1] == "pool.closed"
+
+
+async def test_when_released_twice__then_a_replaced_handle_is_given_back_once() -> None:
+    first, second = FakePort(), FakePort()
+    link, held = _swapped_link(first)
+    await link.port_handle()
+    held[0] = second
+    await link.port_handle()
+
+    await link.release()
+    await link.release()
+
+    assert first.handle.releases == [QUERY_TIMEOUT]
+    assert first.handle.holders == 0
+
+
+async def test_when_the_driver_is_swapped_twice__then_the_handles_go_back_in_turn() -> (
+    None
+):
+    ports = [FakePort(), FakePort(), FakePort()]
+    link, held = _swapped_link(ports[0])
+    order: list[int] = []
+    for number, port in enumerate(ports):
+        real_release = port.handle.release
+
+        async def release(
+            *,
+            timeout: Optional[float],
+            number: int = number,
+            real_release: Any = real_release,
+        ) -> None:
+            order.append(number)
+            await real_release(timeout=timeout)
+
+        port.handle.release = release  # type: ignore[method-assign]
+    for port in ports:
+        held[0] = port
+        await link.port_handle()
+
+    await link.release()
+
+    assert order == [0, 1, 2]
+    assert [port.handle.holders for port in ports] == [0, 0, 0]
+
+
+async def test_when_a_replaced_handle_fails_to_go_back__then_the_others_still_do() -> (
+    None
+):
+    first, second = FakePort(), FakePort()
+    link, held = _swapped_link(first)
+    await link.port_handle()
+    held[0] = second
+    await link.port_handle()
+    failure = RuntimeError("could not close")
+
+    async def failing_release(*, timeout: Optional[float]) -> None:
+        raise failure
+
+    first.handle.release = failing_release  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError) as raised:
+        await link.release()
+
+    assert raised.value is failure
+    assert second.handle.holders == 0

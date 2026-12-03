@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 import pytest
 from taskiq import TaskiqResult
 
+from taskiq_postgresql import migrations
 from taskiq_postgresql.core.registry import (
     BUNDLED,
     DRIVERS_GROUP,
@@ -17,7 +18,7 @@ from taskiq_postgresql.core.registry import (
     driver_registry,
 )
 from taskiq_postgresql.exceptions import AmbiguousDriverError, UnknownDriverError
-from taskiq_postgresql.migrations import table_schema
+from taskiq_postgresql.migrations import UnknownMigrationFormatError, table_schema
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from tests.helpers import block
 from tests.unit.fake_port import FakePort, catalog_text
@@ -269,3 +270,51 @@ def test_a_bundled_driver_whose_package_is_missing_hides_the_import_error(
     # nothing a user can act on.
     assert missing.value.__cause__ is None
     assert missing.value.__suppress_context__ is True
+
+
+# A name that differs from a bundled one only by case is a typo of it, or a way to
+# reach an entry point under a name that looks like it: it never loads one.
+
+
+@pytest.mark.parametrize(
+    ("name", "bundled"),
+    [("Asyncpg", "asyncpg"), ("ASYNCPG", "asyncpg"), ("PsycoPG", "psycopg")],
+)
+def test_a_driver_name_in_another_case_than_a_bundled_one_loads_no_entry_point(
+    name: str,
+    bundled: str,
+) -> None:
+    planted = FakeEntryPoint(name, never_loaded, dist=FakeDistribution("acme"))
+    registry = driver_registry(lambda: [planted])
+
+    with pytest.raises(UnknownDriverError) as unknown:
+        registry.load(name)
+
+    # The bundled spelling is named; the planted entry point was never loaded
+    # (loading it raises AssertionError, which is not what was raised).
+    assert f"the bundled driver is spelled {bundled!r}" in str(unknown.value)
+    assert unknown.value.driver_name == name
+
+
+@pytest.mark.parametrize(("name", "bundled"), [("SQL", "sql"), ("Alembic", "alembic")])
+def test_a_format_name_in_another_case_than_a_bundled_one_loads_no_entry_point(
+    name: str,
+    bundled: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planted = FakeEntryPoint(name, never_loaded, dist=FakeDistribution("acme"))
+    monkeypatch.setattr(migrations, "_entry_points", lambda: [planted])
+
+    with pytest.raises(UnknownMigrationFormatError) as unknown:
+        migrations.load_format(name)
+
+    assert f"the bundled migration format is spelled {bundled!r}" in str(unknown.value)
+    assert unknown.value.format_name == name
+
+
+def test_a_plugin_whose_name_is_no_bundled_name_in_any_case_still_loads() -> None:
+    registry = driver_registry(
+        lambda: [FakeEntryPoint("Acme", lambda: acme_factory, dist=None)],
+    )
+
+    assert registry.load("Acme") is acme_factory
