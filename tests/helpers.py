@@ -48,9 +48,6 @@ Component = Union[
     PostgresqlSchedulerSource,
 ]
 
-# The bundled drivers, by the name the ``driver`` fixture gives them.
-LIBRARIES = ("asyncpg", "psqlpy", "psycopg")
-
 # Construction needs no server; the components never connect with it.
 UNUSED_DSN = "postgresql://localhost/unused"
 
@@ -544,8 +541,17 @@ def connection_string_of(component: Component) -> str:
 
 
 def listen_connection_string_of(broker: PostgresqlBroker) -> str:
-    """The connection string the broker's ``LISTEN`` connection uses."""
-    return broker._store.link.dsn
+    """
+    The connection string the broker's ``LISTEN`` connection was started with.
+
+    Read from the hold of the connection, so it is what the listener got and not
+    what the store's link says; call it while the broker listens.
+    """
+    listening = broker._store._listening
+    assert listening is not None
+    source = listening._dsn_source
+    assert isinstance(source, str)
+    return source
 
 
 def pool_options(component: Component) -> dict[str, Any]:
@@ -574,27 +580,9 @@ def swap_pool_options(component: Component, options: dict[str, Any]) -> None:
     component.driver = type(current)(**kept, **options)
 
 
-def driver_class_name(component: Component) -> str:
-    """The name of the class of the driver ``component`` runs on."""
-    return type(component.driver).__name__
-
-
 def library_of(component: Component) -> str:
-    """
-    The name of the driver of ``component``, as the ``driver`` fixture gives it.
-
-    Read from the start of the driver's class name, so it holds for the driver
-    classes of today and for the ones that replace them.
-
-    Raises:
-        ValueError: if the class is none of the bundled drivers.
-    """
-    class_name = driver_class_name(component).lower()
-    for library in LIBRARIES:
-        if class_name.startswith(library):
-            return library
-    msg = f"no bundled driver is named by the class {driver_class_name(component)!r}"
-    raise ValueError(msg)
+    """The name of the driver of ``component``, as the ``driver`` fixture gives it."""
+    return component.driver.name
 
 
 def recovery_settings(broker: PostgresqlBroker) -> dict[str, float]:
@@ -602,7 +590,6 @@ def recovery_settings(broker: PostgresqlBroker) -> dict[str, float]:
     return {
         "query_timeout": broker._store.link.query_timeout,
         "listen_health_check_interval": broker._store._health_check_interval,
-        "listen_query_timeout": broker._store._query_timeout,
     }
 
 

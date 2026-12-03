@@ -85,7 +85,6 @@ def test_when_no_recovery_setting_is_given__then_the_drivers_get_30_seconds() ->
     settings = recovery_settings(broker)
     assert settings["query_timeout"] == half_minute
     assert settings["listen_health_check_interval"] == half_minute
-    assert settings["listen_query_timeout"] == half_minute
 
 
 async def test_failure_connection_database(

@@ -6,32 +6,26 @@ from typing import Any
 
 import pytest
 
-from tests.helpers import fetch_sql, library_of
+from tests.helpers import build_component, fetch_sql, library_of
 
 
-def component_on(class_name: str) -> Any:
-    """A stand-in for a component whose driver is an instance of ``class_name``."""
-    return SimpleNamespace(driver=type(class_name, (), {})())
+def component_on(name: str) -> Any:
+    """A stand-in for a component whose driver is called ``name``."""
+    return SimpleNamespace(driver=SimpleNamespace(name=name))
 
 
-@pytest.mark.parametrize(
-    ("class_name", "library"),
-    [
-        ("AsyncpgDriver", "asyncpg"),
-        ("PsqlpyDriver", "psqlpy"),
-        ("PsycopgDriver", "psycopg"),
-    ],
-)
-def test_a_bundled_driver_class_names_its_library(
-    class_name: str,
-    library: str,
-) -> None:
-    assert library_of(component_on(class_name)) == library
+@pytest.mark.parametrize("library", ["asyncpg", "psqlpy", "psycopg"])
+def test_a_bundled_driver_names_its_library(library: str) -> None:
+    assert library_of(build_component("result_backend", driver=library)) == library
+    assert library_of(component_on(library)) == library
 
 
-def test_a_driver_class_that_is_not_bundled_raises() -> None:
-    with pytest.raises(ValueError, match="AcmeDriver"):
-        library_of(component_on("AcmeDriver"))
+def test_a_driver_that_is_not_bundled_names_a_library_no_helper_runs_through() -> None:
+    library = library_of(component_on("acme"))
+
+    assert library == "acme"
+    with pytest.raises(ValueError, match="'acme'"):
+        asyncio.run(fetch_sql("postgresql://u@127.0.0.1:1/x", library, "SELECT 1"))
 
 
 def test_an_unknown_library_raises_before_any_connection() -> None:

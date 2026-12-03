@@ -219,17 +219,13 @@ class SchemaStore:
         """
         Create what the table lacks on ``dsn``, whatever the flag says.
 
-        ``run_migrations`` is set only for the call and the pool left open is
-        closed, so the store is as it was found.
+        The pool the call leaves open is closed, so the store is as it was
+        found.
 
         Args:
             dsn: The connection string to migrate.
         """
         self.link.dsn = dsn
-        run_migrations = self.run_migrations
-        # The startup path runs its DDL only with the flag set; migrate runs it
-        # whatever the component says, then leaves the flag as it found it.
-        self.run_migrations = True
         try:
             await start_store(
                 self.link,
@@ -238,7 +234,6 @@ class SchemaStore:
                 run_migrations=True,
             )
         finally:
-            self.run_migrations = run_migrations
             await self.link.release()
 
 

@@ -243,25 +243,6 @@ async def test_the_pool_is_the_one_the_handle_holds(rig: Rig) -> None:
 
 
 @pytest.mark.anyio
-async def test_when_forgotten__then_the_pool_is_dropped_not_closed(
-    rig: Rig,
-) -> None:
-    hold = hold_over(rig)
-    await hold.enter(None)
-
-    hold.forget()
-
-    assert hold.current_pool() is None
-    assert rig.pools.made[0].closed == 0
-    assert rig.pools.made[0].terminated == 0
-    await hold.release(None)
-    assert rig.pools.made[0].closed == 0
-    await hold.enter(None)
-    assert hold.current_pool() is rig.pools.made[1]
-    await hold.release(None)
-
-
-@pytest.mark.anyio
 async def test_when_released__then_the_pool_closes_once(rig: Rig) -> None:
     hold = hold_over(rig)
     await hold.enter(None)

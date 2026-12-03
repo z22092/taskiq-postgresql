@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator
 from math import inf
 from typing import Any, Final, Optional
 
-from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN, connection_error
+from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
 from taskiq_postgresql.core.port.handle import HandleBase, LoopLock
 from taskiq_postgresql.core.port.health import notifications
 from taskiq_postgresql.core.port.protocol import Driver, Handle, Listener
@@ -117,19 +117,6 @@ class HandleHold:
         # the core can see.
         return handle.current_pool() if isinstance(handle, HandleBase) else None
 
-    def redacted(self, error: Exception) -> DatabaseConnectionError:
-        """
-        Return ``error`` as a connection error without the string or password.
-
-        The string is read from the handle, in a frame that returns, so the
-        caller keeps it in no local. The result has no cause; ``guarded`` and
-        ``redacting`` raise it (see ``taskiq_postgresql.core.port.errors``).
-        """
-        handle = self._handle
-        if isinstance(handle, HandleBase):
-            return handle.redacted(error)
-        return connection_error(error, "")
-
     async def enter(self, timeout: Optional[float]) -> tuple[Handle, Driver]:
         """
         Hold a handle with its native pool made; do nothing when one is held.
@@ -188,12 +175,6 @@ class HandleHold:
         if handle is not None:
             await handle.release(timeout=timeout)
 
-    def forget(self) -> None:
-        """Let go of the handle and its pool without closing anything."""
-        handle, self._handle = self._handle, None
-        if isinstance(handle, HandleBase):
-            handle._forget()  # noqa: SLF001  # the hold and its handle are one unit
-
 
 class ListenHold:
     """The handle and the listener a ``LISTEN`` connection holds while it listens."""
@@ -226,8 +207,9 @@ class ListenHold:
         """
         Start listening on ``channel``; return once ``LISTEN`` is active.
 
-        A hold that is listening already is stopped first, so a second start
-        never leaves a connection behind.
+        Call it on a hold that is not listening: the store stops the one it had
+        and starts a new hold, so a second start here would lose the first
+        connection.
 
         Args:
             channel: the channel to listen on.
@@ -238,8 +220,6 @@ class ListenHold:
                 unreadable, or the connection or the ``LISTEN`` failed. Nothing
                 is held then.
         """
-        if self._handle is not None:
-            await self.stop(timeout)
         handle = self._driver.acquire(self._dsn_source)
         try:
             await handle.open()

@@ -79,22 +79,6 @@ async def test_it_starts_again_after_it_was_shut_down(rig: Rig) -> None:
 
 
 @pytest.mark.anyio
-async def test_when_started_twice__then_the_first_connection_is_closed(
-    rig: Rig,
-) -> None:
-    hold = rig.listen()
-
-    await hold.start(CHANNEL, None)
-    await hold.start(CHANNEL, None)
-
-    first, second = rig.connections.made
-    assert first.closed
-    assert not second.is_closed()
-    assert hold.native_connection() is second
-    await hold.stop(None)
-
-
-@pytest.mark.anyio
 async def test_when_the_string_is_unreadable__then_the_listener_holds_nothing(
     rig: Rig,
 ) -> None:

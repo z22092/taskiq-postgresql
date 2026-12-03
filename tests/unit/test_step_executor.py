@@ -43,8 +43,7 @@ def lock_of(declaration: TableDeclaration) -> tuple[str, tuple[str, ...]]:
 
 async def run_on_port(declaration: TableDeclaration) -> Calls:
     connection = FakeConnection()
-    runner = startup._PortRunner(FakePort(), cast("Any", connection))
-    await startup._run_steps(declaration, runner)
+    await startup._run_steps(declaration, FakePort(), cast("Any", connection))
     return connection.calls
 
 

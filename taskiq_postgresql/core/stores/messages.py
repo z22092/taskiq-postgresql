@@ -52,7 +52,6 @@ class MessageStore(TableStore):
         super().__init__(schema)
         self._table = table
         self._listening: Optional[ListenHold] = None
-        self._query_timeout: Optional[float] = None
         self._health_check_interval: Optional[float] = None
         identifier = schema.declaration.table
         claim_columns = ClaimColumns(
@@ -89,7 +88,6 @@ class MessageStore(TableStore):
                 silent before it is checked; ``None`` never checks.
         """
         self.link.query_timeout = query_timeout
-        self._query_timeout = query_timeout
         self._health_check_interval = health_check_interval
 
     async def listen_start(self, channel: Identifier) -> None:
@@ -112,7 +110,7 @@ class MessageStore(TableStore):
         self.link.ensure_bound()
         await self.listen_stop()
         listening = ListenHold(self.driver, self.link.dsn)
-        await listening.start(channel, self._query_timeout)
+        await listening.start(channel, self.link.query_timeout)
         self._listening = listening
 
     async def listen_stop(self) -> None:
@@ -123,7 +121,7 @@ class MessageStore(TableStore):
         """
         listening, self._listening = self._listening, None
         if listening is not None:
-            await listening.stop(self._query_timeout)
+            await listening.stop(self.link.query_timeout)
 
     async def payloads(self) -> AsyncGenerator[str, None]:
         """
@@ -141,7 +139,7 @@ class MessageStore(TableStore):
             raise DatabaseConnectionError(LISTEN_NOT_OPEN)
         async for payload in listening.payloads(
             interval=self._health_check_interval,
-            timeout=self._query_timeout,
+            timeout=self.link.query_timeout,
         ):
             yield payload
 
