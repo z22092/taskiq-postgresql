@@ -67,8 +67,10 @@ def resolve_driver(
     copy, so components given the same instance share its handle, and its
     options are its own constructor's: the component refuses to be given both.
     The errors name the component and quote nothing it was given, since the
-    options may carry a password; none is left in a local of this frame when
-    one is raised.
+    options may carry a password: no secret is in the text, the ``args`` or the
+    ``repr`` of an error raised here. This frame still holds ``options`` while
+    the lookup or the factory runs, so a traceback that passes through it shows
+    them to a tool that reads frame locals.
 
     Args:
         choice: The driver's name, such as ``"asyncpg"``, or a driver.
