@@ -422,6 +422,10 @@ def test_both_schedule_wrappers_come_from_one_template() -> None:
         pytest.param("o'neil", "'o''neil'", id="quote"),
         pytest.param("a\\b", "E'a\\\\b'", id="backslash"),
         pytest.param("é" * 31 + "a", "'" + "é" * 31 + "a'", id="63-bytes"),
+        # Private use (Co) and unassigned (Cn) are not format characters: only
+        # Cf is refused besides the control, surrogate and separator classes.
+        pytest.param("a\ue000b", "'a\ue000b'", id="private-use"),
+        pytest.param("a\u0378b", "'a\u0378b'", id="unassigned"),
     ],
 )
 def test_a_real_database_name_is_written_as_a_literal(
@@ -453,6 +457,12 @@ def test_a_real_database_name_is_written_as_a_literal(
         pytest.param("\u2028", id="line-separator"),
         pytest.param("\u2029", id="paragraph-separator"),
         pytest.param("\ud800", id="surrogate"),
+        pytest.param("a\u202eb", id="right-to-left-override"),
+        pytest.param("a\u2066b", id="left-to-right-isolate"),
+        pytest.param("a\u200bb", id="zero-width-space"),
+        pytest.param("a\u200db", id="zero-width-joiner"),
+        pytest.param("a\ufeffb", id="byte-order-mark"),
+        pytest.param("a\u00adb", id="soft-hyphen"),
         pytest.param("a" * 64, id="too-long"),
         pytest.param("é" * 32, id="too-long-utf8"),
     ],

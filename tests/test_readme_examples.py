@@ -1588,3 +1588,97 @@ def test_when_the_second_database_line_is_run__then_it_prints_schedule_in_databa
     printed = _run_cleanup(arguments, cleanup_app, tmp_path, capsys)
     assert printed.startswith("SELECT cron.schedule_in_database(")
     assert printed.endswith(", 'billing');\n")
+
+
+# --- seeing who holds the cleanup lock ----------------------------------------
+
+# Table names whose two lock keys differ in sign: `hashtext` returns a signed
+# int4 and `pg_locks` shows it as an unsigned oid, so a query that compares them
+# without the cast matches only the names whose hashes are not negative.
+LOCK_TABLES = (
+    README_TABLE,
+    "jobs_results",
+    "a",
+    "b",
+    "audit_results",
+    "results_v2",
+    "x1",
+    "tasks",
+)
+
+
+def _lock_query(table: str) -> str:
+    """
+    Return the README's query for the holder of the cleanup lock, for ``table``.
+
+    The README writes the default table's name once, as a literal; any other
+    table is the same query with that literal replaced.
+    """
+    (block,) = [
+        block
+        for block in _blocks("sql")
+        if block.section == CLEANUP_SECTION and "pg_locks" in block.source
+    ]
+    assert block.source.count(f"'{README_TABLE}'") == 1
+    return block.source.replace(f"'{README_TABLE}'", f"'{table}'")
+
+
+async def _hold_cleanup_lock(connection: Any, table: str) -> None:
+    """Take the lock a cleanup takes, in the open transaction of ``connection``."""
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        CLEANUP_LOCK_NAMESPACE,
+    )
+
+    assert await connection.fetchval(
+        "SELECT pg_try_advisory_xact_lock(hashtext($1::text), hashtext($2::text))",
+        CLEANUP_LOCK_NAMESPACE,
+        table,
+    )
+
+
+async def _holders_seen(dsn: str, table: str) -> tuple[list[int], list[int], int]:
+    """Run the README's query before, during and after a hold; return the pids."""
+    query = _lock_query(table)
+    holder = await asyncpg.connect(dsn)
+    bystander = await asyncpg.connect(dsn)
+    watcher = await asyncpg.connect(dsn)
+    try:
+        before = [row["pid"] for row in await watcher.fetch(query)]
+        pid = await holder.fetchval("SELECT pg_backend_pid()")
+        async with holder.transaction():
+            await _hold_cleanup_lock(holder, table)
+            # The lock of another table, and any other advisory key, is not it.
+            async with bystander.transaction():
+                await _hold_cleanup_lock(bystander, f"{table}_other")
+                await bystander.fetchval("SELECT pg_advisory_xact_lock(1, 2)")
+                during = [row["pid"] for row in await watcher.fetch(query)]
+        after = [row["pid"] for row in await watcher.fetch(query)]
+    finally:
+        for connection in (holder, bystander, watcher):
+            await connection.close()
+    assert after == []
+    return before, during, pid
+
+
+@pytest.mark.parametrize("table", LOCK_TABLES)
+def test_when_the_lock_query_is_run__then_it_returns_the_session_that_holds_the_lock(
+    scratch_dsn: str,
+    table: str,
+) -> None:
+    """The README's query finds the holder of the cleanup lock, and only it."""
+    before, during, pid = asyncio.run(_holders_seen(scratch_dsn, table))
+
+    assert before == []
+    assert during == [pid]
+
+
+def test_when_the_search_path_examples_are_read__then_none_lists_public() -> None:
+    """The README's role setting keeps `public` off the path the job resolves by."""
+    examples = [
+        block.source
+        for block in _blocks("sql")
+        if block.section == CLEANUP_SECTION and "search_path" in block.source
+    ]
+    assert examples
+    for example in examples:
+        assert "public" not in example, example
