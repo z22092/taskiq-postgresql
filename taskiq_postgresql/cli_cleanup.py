@@ -237,9 +237,9 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
         "--database",
         type=_checked("check_cron_database_name"),
         metavar="NAME",
-        help="with --pg-cron: run the pg_cron job in this database with "
-        "cron.schedule_in_database; without it, the job runs in "
-        "cron.database_name",
+        help="with --pg-cron and one result backend: run the pg_cron job in "
+        "this database with cron.schedule_in_database; without it, the job "
+        "runs in cron.database_name",
     )
     return cleanup
 
@@ -403,6 +403,12 @@ def _check_pg_cron(jobs: Sequence[_CleanupJob], namespace: argparse.Namespace) -
         msg = (
             f"--job-name names one pg_cron job, but the targets hold {len(jobs)} "
             "result backends: run cleanup once per backend"
+        )
+        raise _CleanupUsageError(msg)
+    if namespace.database is not None and len(jobs) != 1:
+        msg = (
+            f"--database names one database, but the targets hold {len(jobs)} "
+            "result backends: run cleanup once per database"
         )
         raise _CleanupUsageError(msg)
 

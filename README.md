@@ -565,7 +565,9 @@ it is called, the one `pg_cron` is installed in. For a results table in
 another database of the same server, `--database NAME` prints
 `cron.schedule_in_database(..., 'NAME')` instead (version 1.4 of `pg_cron` or
 later, which step 1 above already asks for). `NAME` is 1 to 63 bytes with no
-control character or line break. Both jobs are created in the `pg_cron`
+control character or line break. Like `--job-name`, it takes one result
+backend: with several, the command exits with 2, so run it once for each
+database. Both jobs are created in the `pg_cron`
 database and the default name has no database in it, so give each its own name
 with `--job-name`. With `cron.database_name = 'orders'`, and a second
 application whose results are in the `billing` database:
