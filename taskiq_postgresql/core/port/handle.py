@@ -80,7 +80,6 @@ class HandleBase(ABC, Generic[P, N]):
         self._opened = False
         self._pool: Optional[P] = None
         self._holders = 0
-        self._asked = False
         self._kept: Optional[float] = None
         self._creation = LoopLock()
 
@@ -261,12 +260,17 @@ class HandleBase(ABC, Generic[P, N]):
         """
         Let go of the handle; the last holder closes the pool.
 
-        The largest ``timeout`` asked by any holder is the one the close gets,
-        ``None`` (no deadline) being the largest. The pool is gone and the
-        handle free even if closing raises, and that error propagates.
+        The close takes the largest deadline any holder asked for, so that a
+        holder that waits longer is not cut short. A holder that asks for none
+        does not remove the deadline of the one that closes: the last release
+        decides whether the close has a bound, and with no deadline of its own
+        the close has none. The pool is closed by force when the deadline runs
+        out. It is gone and the handle free even if closing raises, and that
+        error propagates.
 
         Args:
-            timeout: seconds this holder is willing to wait for the close.
+            timeout: seconds this holder is willing to wait for the close, or
+                ``None`` for no deadline.
         """
         if self._holders == 0:
             return
@@ -277,16 +281,16 @@ class HandleBase(ABC, Generic[P, N]):
         pool, kept = self._pool, self._kept
         try:
             if pool is not None:
-                await self._close(pool, kept)
+                # Without a deadline of its own, the last holder gets none; with
+                # one, never none, whatever an earlier holder asked.
+                await self._close(pool, None if timeout is None else kept)
         finally:
             self._forget()
 
     def _keep(self, timeout: Optional[float]) -> None:
-        if not self._asked:
-            self._asked = True
-            self._kept = timeout
-        elif self._kept is not None:
-            self._kept = None if timeout is None else max(self._kept, timeout)
+        # Only a deadline is kept: a holder without one asks for nothing to wait.
+        if timeout is not None:
+            self._kept = timeout if self._kept is None else max(self._kept, timeout)
 
     async def _close(self, pool: P, timeout: Optional[float]) -> None:
         if timeout is None:
@@ -303,7 +307,6 @@ class HandleBase(ABC, Generic[P, N]):
         self._holders = 0
         self._opened = False
         self._dsn = None
-        self._asked = False
         self._kept = None
         self._driver._drop(self)  # noqa: SLF001  # the driver and its handle are one unit
 
