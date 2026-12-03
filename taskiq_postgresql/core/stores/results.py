@@ -7,12 +7,14 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Union
 
 from taskiq_postgresql.core.sql.catalog import (
     CLEANUP_LOCK_NAMESPACE,
+    CleanupCountQuery,
     CleanupQuery,
     DeleteByDateQuery,
     DeleteQuery,
     ExistsQuery,
     InsertOrUpdateQuery,
     SelectQuery,
+    cleanup_cron_script,
 )
 from taskiq_postgresql.core.stores.port_calls import (
     execute_statement,
@@ -27,10 +29,10 @@ if TYPE_CHECKING:
     from datetime import date, datetime
 
     from taskiq_postgresql.core.port.protocol import Row
-    from taskiq_postgresql.core.sql import Statement
+    from taskiq_postgresql.core.sql import Script, Statement
     from taskiq_postgresql.core.stores.declaration import TableDeclaration
     from taskiq_postgresql.core.stores.schema import SchemaStore
-    from taskiq_postgresql.result_backend import Table
+    from taskiq_postgresql.result_backend import PostgresqlResultBackend, Table
 
 
 class _Statements(NamedTuple):
@@ -45,6 +47,21 @@ class _Statements(NamedTuple):
     delete_by_date: Statement
 
 
+class CleanupRun(NamedTuple):
+    """
+    What one run of the cleanup did.
+
+    Attributes:
+        deleted: How many rows the run deleted, the batches before a lost lock
+            included.
+        lock_held: Whether the run stopped because another session held the
+            cleanup lock; ``False`` when it ended on a short batch.
+    """
+
+    deleted: int
+    lock_held: bool
+
+
 def _missing(task_id: Any) -> ResultIsMissingError:
     return ResultIsMissingError(
         f"Cannot find record with task_id = {task_id} in PostgreSQL",
@@ -57,6 +74,7 @@ class ResultStore(TableStore):
 
     Attributes:
         cleanup_statement: The deletion of one batch of the oldest rows.
+        count_statement: The count of the rows older than an age.
     """
 
     def __init__(self, schema: SchemaStore, table: Table) -> None:
@@ -73,6 +91,9 @@ class ResultStore(TableStore):
         self._statements = self._build_statements(schema.declaration)
         self.cleanup_statement = CleanupQuery(self._identifier).statement(
             table.primary_key,
+            table.updated_at,
+        )
+        self.count_statement = CleanupCountQuery(self._identifier).statement(
             table.updated_at,
         )
 
@@ -226,6 +247,20 @@ class ResultStore(TableStore):
         """
         Delete the rows not written for ``seconds``, a batch at a time.
 
+        Args:
+            seconds: The age, in seconds since the last write, from which a
+                row is deleted.
+            batch_size: The most rows one statement deletes.
+
+        Returns:
+            How many rows were deleted; see ``cleanup_run``.
+        """
+        return (await self.cleanup_run(seconds, batch_size)).deleted
+
+    async def cleanup_run(self, seconds: float, batch_size: int) -> CleanupRun:
+        """
+        Delete the rows not written for ``seconds``, and tell how the run ended.
+
         Each batch is one statement that takes a try-lock first, so only one
         session runs a batch at once; a session that does not get it deletes
         nothing, and the lock is free again between two batches. Rows another
@@ -238,19 +273,79 @@ class ResultStore(TableStore):
             batch_size: The most rows one statement deletes.
 
         Returns:
-            How many rows were deleted.
+            How many rows were deleted, and whether the run stopped on a lock
+            another session held. A batch that returns no row ends the run as
+            a short batch does, with the lock not held.
         """
         total = 0
         while True:
             row = await self._cleanup_batch(seconds, batch_size)
             # The statement is an aggregate and always yields one row; ``None``
             # is only the ``Optional`` of ``fetch_first``.
-            if row is None or not row["taken"]:
-                return total
+            if row is None:
+                return CleanupRun(total, lock_held=False)
+            if not row["taken"]:
+                return CleanupRun(total, lock_held=True)
             deleted = int(row["deleted"])
             total += deleted
             if deleted < batch_size:
-                return total
+                return CleanupRun(total, lock_held=False)
+
+    async def count_older(self, seconds: float) -> int:
+        """
+        Count the rows a cleanup of that age would delete, and delete none.
+
+        Takes no lock, so it is a count at one instant and a cleanup that runs
+        after it may delete other rows.
+
+        Args:
+            seconds: The age, in seconds since the last write, from which a
+                row is due.
+
+        Returns:
+            How many rows are older than the age.
+        """
+        row = await fetch_first(
+            self.link,
+            self.count_statement,
+            [float(seconds)],
+        )
+        return 0 if row is None else int(row["due"])
+
+    def cron_script(
+        self,
+        seconds: float,
+        batch_size: int,
+        schedule: str,
+        *,
+        job_name: Optional[str] = None,
+        database: Optional[str] = None,
+    ) -> Script:
+        """
+        Render the ``pg_cron`` call that runs the cleanup of this table.
+
+        Args:
+            seconds: The age, in seconds since the last write, from which a
+                row is deleted.
+            batch_size: The most rows one run deletes.
+            schedule: The ``pg_cron`` schedule.
+            job_name: The name of the job; the table's default when ``None``.
+            database: The database the job runs in, through
+                ``cron.schedule_in_database``; ``None`` for ``cron.schedule``.
+
+        Returns:
+            The script; it opens no connection.
+        """
+        return cleanup_cron_script(
+            self._identifier,
+            self._table.primary_key,
+            self._table.updated_at,
+            seconds=seconds,
+            batch_size=batch_size,
+            schedule=schedule,
+            job_name=job_name,
+            database=database,
+        )
 
     async def _cleanup_batch(self, seconds: float, batch_size: int) -> Optional[Row]:
         """
@@ -278,3 +373,18 @@ class ResultStore(TableStore):
                 batch_size,
             ],
         )
+
+
+def result_store(backend: PostgresqlResultBackend[Any]) -> ResultStore:
+    """
+    Return the result store of a result backend.
+
+    Args:
+        backend: A result backend.
+
+    Returns:
+        Its store.
+    """
+    # The store is internal to the components; only the core reaches it, for
+    # the CLI.
+    return backend._store  # noqa: SLF001
