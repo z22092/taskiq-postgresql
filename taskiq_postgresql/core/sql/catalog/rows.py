@@ -397,6 +397,34 @@ class CleanupQuery(QueryBase):
         )
 
 
+class CleanupCountQuery(QueryBase):
+    """
+    Query counting the rows ``CleanupQuery`` would delete for an age.
+
+    ``$1`` is the age in seconds. It reads the age condition from the same
+    template as the cleanup, so the count and the delete cannot disagree on
+    which rows are old. It takes no lock and deletes nothing.
+    """
+
+    def make_query(self, updated_at: Column) -> str:
+        """
+        Return the query as a string.
+
+        Returns:
+            One row: ``due``, how many rows are older than the age.
+        """
+        age = _AGE_CONDITION.format(clock=updated_at.name, seconds="$1")
+        return f"SELECT count(*) AS due FROM {self.table_name} WHERE {age}"  # noqa: S608
+
+    def statement(self, updated_at: Column) -> Statement:
+        """Return the query typed: the age in seconds, the count."""
+        return Statement(
+            self.make_query(updated_at),
+            (ParamType.FLOAT8,),
+            (("due", ParamType.INT8),),
+        )
+
+
 class DeleteByDateQuery(QueryBase):
     """
     Query deleting the rows whose ``column`` is ``$1`` or later.
