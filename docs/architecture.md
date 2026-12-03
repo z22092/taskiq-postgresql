@@ -76,7 +76,8 @@ other name loads only the entry point with that name from the
 `taskiq_postgresql.drivers` group, and a name two installed packages register
 raises `AmbiguousDriverError`; a name nobody registers raises
 `UnknownDriverError`, a `LookupError` and a `ValueError` that lists the names
-available. A bundled driver whose extra is missing raises `ImportError`
+available; a value that looks like a connection string is refused without
+being quoted anywhere in the error. A bundled driver whose extra is missing raises `ImportError`
 naming `taskiq-postgresql[<driver>]`. `drivers/__init__.py` exports
 `AsyncpgDriver`, `PsqlpyDriver` and `PsycopgDriver`, which a module
 `__getattr__` loads through the registry on first use, so importing the

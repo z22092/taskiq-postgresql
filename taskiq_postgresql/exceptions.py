@@ -19,6 +19,12 @@ know the import path of the application that built it.
 """
 
 
+CONNECTION_STRING_SHOWN: Final = "<connection string>"
+"""What an error shows in place of a value that looks like a connection string."""
+
+_CONNECTION_STRING_MARKERS: Final = ("://", "@", "=")
+
+
 class BaseTaskiqAsyncpgError(Exception):
     """Base error for all possible exception in the lib."""
 
@@ -34,19 +40,38 @@ class UnknownDriverError(LookupError, ValueError):
     A ``ValueError`` too, so code that caught the error for an unsupported
     driver name keeps catching it.
 
+    A value that looks like a connection string (it holds ``://``, ``@`` or
+    ``=``) was most likely given where the driver name belongs, and a connection
+    string holds a password: the error says so and quotes none of it, and no
+    attribute, argument or ``repr`` of the error keeps it.
+
     Attributes:
-        driver_name: The name asked for.
+        driver_name: The name asked for; ``CONNECTION_STRING_SHOWN`` for a value
+            that looks like a connection string.
         available: The driver names available.
     """
 
     def __init__(self, driver_name: str, available: Iterable[str]) -> None:
-        self.driver_name = driver_name
+        """
+        Build the error.
+
+        Args:
+            driver_name: The name asked for.
+            available: The driver names available.
+        """
         self.available = tuple(available)
-        # The name comes from configuration: keep it on one line and cut.
-        super().__init__(
-            f"unknown driver {excerpt(driver_name)}; available drivers: "
-            f"{', '.join(self.available) or 'none'}",
-        )
+        listed = f"available drivers: {', '.join(self.available) or 'none'}"
+        if any(marker in driver_name for marker in _CONNECTION_STRING_MARKERS):
+            self.driver_name = CONNECTION_STRING_SHOWN
+            message = (
+                "unknown driver: the value given as the driver looks like a "
+                f"connection string, not a driver name; {listed}"
+            )
+        else:
+            self.driver_name = driver_name
+            # The name comes from configuration: keep it on one line and cut.
+            message = f"unknown driver {excerpt(driver_name)}; {listed}"
+        super().__init__(message)
 
 
 class AmbiguousDriverError(LookupError):
