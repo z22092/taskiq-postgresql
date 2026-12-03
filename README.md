@@ -294,8 +294,9 @@ pick what runs the cleanup:
   deleted while it does. It applies to every row of the table, so give the
   backend a table of its own. The broker's table is never touched.
 - A run deletes the oldest rows first, `cleanup_batch_size` at a time, and goes
-  on while a batch is full. Only one process runs a batch at a time (an
-  advisory lock, held for one statement); a process that finds another batch
+  on while a batch is full. Only one process runs a batch at a time (a
+  transaction-scoped advisory try-lock, released when the batch's
+  transaction ends); a process that finds another batch
   running deletes nothing that time. Between two batches of one run another
   process can take the lock, so the batches of two runs interleave: every row
   is still deleted once. A row another transaction has locked is left for the
@@ -591,7 +592,7 @@ WHERE l.locktype = 'advisory'
 
 `pg_locks` shows the two keys of an advisory lock as `oid`, which is unsigned,
 and `hashtext` returns a signed integer, hence the casts. A cleanup that is
-running holds the lock until its statement ends, so a row that stays for
+running holds the lock until its batch's transaction ends, so a row that stays for
 minutes is the one to look at: `xact_start` says since when, and
 `pg_terminate_backend(pid)` ends that session. The details of another role's
 session need a superuser or a member of `pg_read_all_stats`. Watch the table as

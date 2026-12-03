@@ -276,10 +276,10 @@ name given to `--format`.
 
 `taskiq postgresql cleanup` (`cli_cleanup.py`) deletes the results a result
 backend has not written for `result_ttl`. It reaches each result backend's `ResultStore`
-through `result_store`, not through `backend.cleanup()`, because the exit
-status has to tell a run that found the cleanup lock held from one with nothing
-to delete: `ResultStore.cleanup_run` returns a `CleanupRun` (the count and
-whether the lock was held), and `ResultStore.cleanup` returns its count, as
+through `result_store`, not through `backend.cleanup()`, because it prints a
+stderr line when another session held the cleanup lock (the exit status is 0
+either way) and `backend.cleanup()` returns only a count: `ResultStore.cleanup_run`
+returns a `CleanupRun` (the count and whether the lock was held), and `ResultStore.cleanup` returns its count, as
 before. It does not start the backend, so it starts no timer and runs no DDL.
 `--dry-run` counts the due rows with `CleanupCountQuery`, with no lock.
 `--pg-cron SCHEDULE` connects to nothing: it prints the `cron.schedule` call
