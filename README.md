@@ -547,7 +547,7 @@ SELECT cron.schedule('taskiq_postgresql.cleanup.taskiq_results', '*/5 * * * *', 
   `UPDATE` and `DELETE` on the table ([Privileges](#privileges)), not with a
   superuser, who bypasses the privilege checks. The command
   lives in the `cron.job` table, so anyone who can write that table can change
-  it; the `pg_cron` README says who that is.
+  it.
 - `pg_cron` records each run in `cron.job_run_details`: the job, the status, a
   return message and the start and end times. It does not clean that table, and
   `cron.log_run = off` turns it off. Look there first when a job does not do

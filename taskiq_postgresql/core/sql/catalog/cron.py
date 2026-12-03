@@ -216,8 +216,7 @@ def cleanup_cron_script(
         batch_size: The most rows one run deletes.
         schedule: The cron schedule, five fields (see
             ``check_cron_schedule_text``).
-        job_name: The job's name; by default ``cleanup_job_name(table)``. A job
-            of the same name is replaced by ``pg_cron``, not repeated.
+        job_name: The job's name; by default ``cleanup_job_name(table)``.
         database: The database the job runs in, as ``cron.schedule_in_database``
             takes it; ``None`` for ``cron.schedule``, which runs the job in
             the database ``pg_cron`` is installed in.
@@ -265,8 +264,7 @@ def cleanup_unschedule_script(
     """
     Return the call that removes the job ``cleanup_cron_script`` schedules.
 
-    It takes no database: ``cron.unschedule`` finds the job by its name in the
-    database ``pg_cron`` is installed in, whichever database the job runs in.
+    It takes no database: ``cron.unschedule`` takes the job's name only.
 
     Args:
         table: The table, as configured or already checked.
