@@ -12,7 +12,7 @@ from taskiq import ScheduledTask
 
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from tests.helpers import drop_and_shutdown
+from tests.helpers import drop_and_shutdown, run_sql
 
 pytestmark = pytest.mark.anyio
 
@@ -95,7 +95,8 @@ async def test_startup_creates_table(
 ) -> None:
     """Test that startup creates the scheduler table."""
     # Verify table exists and is empty
-    table_exists = await scheduler_source.driver.execute(
+    table_exists = await run_sql(
+        scheduler_source,
         f"SELECT * FROM {scheduler_source.table_name}",  # noqa: S608
     )
     assert table_exists == []
@@ -403,13 +404,15 @@ async def insert_raw_schedule(
     schedule: dict[str, Any],
 ) -> None:
     """Store ``schedule`` as JSON exactly as given, bypassing validation."""
-    await scheduler.driver.insert(
-        [
-            scheduler.columns.primary_key,
-            scheduler.columns.task_name,
-            scheduler.columns.schedule,
-        ],
-        [schedule_id, schedule["task_name"], json.dumps(schedule)],
+    columns = scheduler.columns
+    await run_sql(
+        scheduler,
+        f"INSERT INTO {scheduler.table_name} "  # noqa: S608
+        f"({columns.primary_key.name}, {columns.task_name.name}, "
+        f"{columns.schedule.name}) VALUES ($1::text::uuid, $2, $3::text::jsonb)",
+        schedule_id,
+        schedule["task_name"],
+        json.dumps(schedule),
     )
 
 
@@ -472,7 +475,8 @@ async def insert_raw_json_row(
 ) -> None:
     """Store any JSON document, object or not, as the row's schedule."""
     text = json.dumps(document).replace("'", "''")
-    await scheduler.driver.execute(
+    await run_sql(
+        scheduler,
         f"INSERT INTO {scheduler.table_name} (id, task_name, schedule) "  # noqa: S608
         f"VALUES ('{schedule_id}', 'broken_task', '{text}'::jsonb)",
     )
@@ -533,10 +537,10 @@ async def test_when_a_row_is_not_json__then_it_is_skipped(
     scheduler = PostgresqlSchedulerSource("postgresql://postgres@localhost:5432/x")
     row_id = uuid.uuid4()
 
-    async def select(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    async def rows() -> list[dict[str, Any]]:
         return [{"id": row_id, "schedule": "{not json"}]
 
-    monkeypatch.setattr(scheduler.driver, "select", select)
+    monkeypatch.setattr(scheduler._store, "rows", rows)
 
     with caplog.at_level(logging.WARNING):
         assert await scheduler.get_schedules() == []

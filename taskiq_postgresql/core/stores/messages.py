@@ -1,9 +1,11 @@
-"""The message store: the broker's table, reached through its query driver."""
+"""The broker's table and its channel, through the driver port."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
+from taskiq_postgresql.core.port.errors import LISTEN_NOT_OPEN
+from taskiq_postgresql.core.port.hold import ListenHold
 from taskiq_postgresql.core.sql.catalog import (
     ClaimByIdQuery,
     ClaimColumns,
@@ -17,15 +19,16 @@ from taskiq_postgresql.core.stores.port_calls import (
     fetch_rows,
 )
 from taskiq_postgresql.core.stores.schema import TableStore
+from taskiq_postgresql.exceptions import DatabaseConnectionError
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from taskiq import BrokerMessage
 
     from taskiq_postgresql.broker import Table
-    from taskiq_postgresql.core.sql import Statement
     from taskiq_postgresql.core.sql.catalog import Column
     from taskiq_postgresql.core.sql.identifier import Identifier
-    from taskiq_postgresql.core.stores.declaration import TableDeclaration
     from taskiq_postgresql.core.stores.schema import SchemaStore
 
 
@@ -40,11 +43,7 @@ class MessageStore(TableStore):
 
     def __init__(self, schema: SchemaStore, table: Table) -> None:
         """
-        Build the claim statements of the table.
-
-        They are built once, here, for the driver the component was made with,
-        as the path of today builds them; a swapped driver does not rebuild
-        them (see ``TableStore._prepared`` for what is built per driver).
+        Build the statements of the table, once.
 
         Args:
             schema: The store of the table.
@@ -52,6 +51,8 @@ class MessageStore(TableStore):
         """
         super().__init__(schema)
         self._table = table
+        self._listening: Optional[ListenHold] = None
+        self._health_check_interval: Optional[float] = None
         identifier = schema.declaration.table
         claim_columns = ClaimColumns(
             channel=table.channel,
@@ -68,15 +69,79 @@ class MessageStore(TableStore):
             claim_columns,
             returning,
         )
+        self._insert_statement = InsertQuery(identifier).statement(
+            self._insert_columns(),
+            [table.primary_key],
+        )
 
-    def configure(self, query_timeout: float) -> None:
+    def configure(
+        self,
+        query_timeout: float,
+        health_check_interval: Optional[float] = None,
+    ) -> None:
         """
-        Hand the driver the broker's query timeout.
+        Hand the store the broker's recovery settings.
 
         Args:
-            query_timeout: Seconds a claim and a close may wait.
+            query_timeout: Seconds a claim, a health check and a close may wait.
+            health_check_interval: Seconds the ``LISTEN`` connection may stay
+                silent before it is checked; ``None`` never checks.
         """
-        self.driver.query_timeout = query_timeout
+        self.link.query_timeout = query_timeout
+        self._health_check_interval = health_check_interval
+
+    async def listen_start(self, channel: Identifier) -> None:
+        """
+        Connect and ``LISTEN`` on ``channel``; return once it is in effect.
+
+        The connection has a handle of its own, taken from the driver the store
+        uses, so the store's pool and the ``LISTEN`` connection are released one
+        by one and the last one closes the driver's pool. A connection that
+        listens already is closed first.
+
+        Args:
+            channel: The channel to listen on.
+
+        Raises:
+            DatabaseConnectionError: If the connection string is missing or
+                unreadable, or the connection or the ``LISTEN`` failed. Nothing
+                is held then.
+        """
+        self.link.ensure_bound()
+        await self.listen_stop()
+        listening = ListenHold(self.driver, self.link.dsn)
+        await listening.start(channel, self.link.query_timeout)
+        self._listening = listening
+
+    async def listen_stop(self) -> None:
+        """
+        Close the ``LISTEN`` connection; do nothing when there is none.
+
+        It ends once ``query_timeout`` runs out, by force, where the driver can.
+        """
+        listening, self._listening = self._listening, None
+        if listening is not None:
+            await listening.stop(self.link.query_timeout)
+
+    async def payloads(self) -> AsyncGenerator[str, None]:
+        """
+        Yield the payload of each NOTIFY on the channel, unparsed.
+
+        The connection is checked after ``health_check_interval`` seconds of
+        silence.
+
+        Raises:
+            DatabaseConnectionError: If the connection is not open, was closed
+                or lost, or does not answer the health check.
+        """
+        listening = self._listening
+        if listening is None:
+            raise DatabaseConnectionError(LISTEN_NOT_OPEN)
+        async for payload in listening.payloads(
+            interval=self._health_check_interval,
+            timeout=self.link.query_timeout,
+        ):
+            yield payload
 
     def _insert_columns(self) -> list[Column]:
         """The columns an insert writes, in the order of its values."""
@@ -89,12 +154,6 @@ class MessageStore(TableStore):
             columns.channel,
             columns.not_before,
         ]
-
-    def _insert_statement(self, declaration: TableDeclaration) -> Statement:
-        return InsertQuery(declaration.table).statement(
-            self._insert_columns(),
-            [self._table.primary_key],
-        )
 
     async def insert(
         self,
@@ -122,19 +181,8 @@ class MessageStore(TableStore):
             channel,
             delay_seconds,
         ]
-        facade = self._facade()
-        if facade is not None:
-            rows = await fetch_rows(
-                facade,
-                self._prepared(self._insert_statement),
-                values,
-            )
-            return rows[0][columns.primary_key.name] if rows else None
-        return await self.driver.insert(
-            self._insert_columns(),
-            values,
-            [columns.primary_key],
-        )
+        rows = await fetch_rows(self.link, self._insert_statement, values)
+        return rows[0][columns.primary_key.name] if rows else None
 
     async def notify(self, channel: Identifier, message_id: int) -> None:
         """
@@ -144,18 +192,10 @@ class MessageStore(TableStore):
             channel: The channel to notify.
             message_id: The id of the stored message, sent as the payload.
         """
-        facade = self._facade()
-        if facade is not None:
-            await execute_statement(
-                facade,
-                notify_statement(),
-                [channel.name, str(message_id)],
-            )
-            return
-        await self.driver.execute(
-            notify_statement().text,
-            channel.name,
-            str(message_id),
+        await execute_statement(
+            self.link,
+            notify_statement(),
+            [channel.name, str(message_id)],
         )
 
     async def claim_due(self, channel: str) -> Optional[dict[str, Any]]:
@@ -168,10 +208,7 @@ class MessageStore(TableStore):
         Returns:
             The row, or ``None`` when no message is due.
         """
-        facade = self._facade()
-        if facade is not None:
-            return await fetch_first(facade, self.claim_due_statement, [channel])
-        return await self.driver.fetch_row(self.claim_due_statement.text, channel)
+        return await fetch_first(self.link, self.claim_due_statement, [channel])
 
     async def claim_by_id(
         self,
@@ -188,15 +225,8 @@ class MessageStore(TableStore):
         Returns:
             The row, or ``None`` when that message is not due or is gone.
         """
-        facade = self._facade()
-        if facade is not None:
-            return await fetch_first(
-                facade,
-                self.claim_by_id_statement,
-                [channel, message_id],
-            )
-        return await self.driver.fetch_row(
-            self.claim_by_id_statement.text,
-            channel,
-            message_id,
+        return await fetch_first(
+            self.link,
+            self.claim_by_id_statement,
+            [channel, message_id],
         )

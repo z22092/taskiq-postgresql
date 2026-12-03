@@ -5,13 +5,18 @@ from typing import Any, Callable, Optional, Union
 from urllib.parse import urlsplit
 
 import pytest
-from taskiq import TaskiqResult
+from taskiq import BrokerMessage, TaskiqResult
 
 from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from tests.helpers import closed_local_port, drop_and_shutdown
+from tests.helpers import (
+    closed_local_port,
+    connection_string_of,
+    drop_and_shutdown,
+    listen_connection_string_of,
+)
 
 Component = Union[
     type[PostgresqlBroker],
@@ -172,10 +177,21 @@ async def test_when_dsn_callable_returns_a_non_str__then_the_error_does_not_echo
 
 
 async def _use_broker(broker: PostgresqlBroker) -> None:
-    rows = await broker.driver.execute(
-        f"SELECT * FROM {broker.table_name}",  # noqa: S608
+    # A round trip on the broker's own connections, which the resolved DSN
+    # opened: the store raises when a connection fails, where listen() logs it.
+    payload = b"callable-dsn"
+    await broker.kick(
+        BrokerMessage(
+            task_id=uuid.uuid4().hex,
+            task_name=uuid.uuid4().hex,
+            message=payload,
+            labels={},
+        ),
     )
-    assert rows == []
+    claimed = await broker._store.claim_due(broker.channel_name)
+    assert claimed is not None
+    assert bytes(claimed[broker.columns.message.name]) == payload
+    assert await broker._store.claim_due(broker.channel_name) is None
 
 
 async def _use_result_backend(backend: PostgresqlResultBackend[Any]) -> None:
@@ -219,9 +235,9 @@ async def test_when_dsn_is_callable__then_startup_resolves_it_once(
     await instance.startup()
     try:
         assert dsn.calls == 1
-        assert instance.driver.connection_string == postgresql_dsn
+        assert connection_string_of(instance) == postgresql_dsn
         if isinstance(instance, PostgresqlBroker):
-            assert instance.listen_driver.connection_string == postgresql_dsn
+            assert listen_connection_string_of(instance) == postgresql_dsn
         await USES[component.__name__](instance)
     finally:
         await drop_and_shutdown(instance, postgres_table)

@@ -4,7 +4,7 @@
 
 ## Docs
 
-- [README](https://github.com/z22092/taskiq-postgresql/blob/main/README.md): installation, quickstart, configuration reference, TLS, database schema, upgrading
+- [README](https://github.com/z22092/taskiq-postgresql/blob/main/README.md): installation, quickstart, configuration reference, TLS, plugins, database schema, upgrading
 - [CONTRIBUTING](https://github.com/z22092/taskiq-postgresql/blob/main/.github/CONTRIBUTING.md): development setup, tests, dependency policy, changelog conventions, release process
 - [CHANGELOG](https://github.com/z22092/taskiq-postgresql/blob/main/CHANGELOG.md): notable changes per release
 - [SECURITY](https://github.com/z22092/taskiq-postgresql/blob/main/SECURITY.md): how to report a vulnerability
@@ -16,10 +16,11 @@
 - [result_backend.py](https://github.com/z22092/taskiq-postgresql/blob/main/taskiq_postgresql/result_backend.py): `PostgresqlResultBackend`
 - [cleanup.py](https://github.com/z22092/taskiq-postgresql/blob/main/taskiq_postgresql/cleanup.py): `register_cleanup`, the result cleanup as a scheduled taskiq task
 - [scheduler_source.py](https://github.com/z22092/taskiq-postgresql/blob/main/taskiq_postgresql/scheduler_source.py): `PostgresqlSchedulerSource`
-- [exceptions.py](https://github.com/z22092/taskiq-postgresql/blob/main/taskiq_postgresql/exceptions.py): `DatabaseConnectionError` and `ResultIsMissingError`
+- [exceptions.py](https://github.com/z22092/taskiq-postgresql/blob/main/taskiq_postgresql/exceptions.py): `DatabaseConnectionError`, `ResultIsMissingError`, `UnknownDriverError` and `AmbiguousDriverError`
 
 ## Optional
 
-- [Drivers](https://github.com/z22092/taskiq-postgresql/tree/main/taskiq_postgresql/drivers): the asyncpg, psycopg and psqlpy implementations
+- [Drivers](https://github.com/z22092/taskiq-postgresql/tree/main/taskiq_postgresql/drivers): the `AsyncpgDriver`, `PsycopgDriver` and `PsqlpyDriver` classes that `driver=` takes
+- [Driver protocols](https://github.com/z22092/taskiq-postgresql/tree/main/taskiq_postgresql/core/port): what a third-party driver implements and registers under the `taskiq_postgresql.drivers` entry-point group
 - [Tests](https://github.com/z22092/taskiq-postgresql/tree/main/tests): the test suite, which runs every driver against a real PostgreSQL
 - [taskiq documentation](https://taskiq-python.github.io/): the framework this package plugs into

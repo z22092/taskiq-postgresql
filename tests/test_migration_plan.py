@@ -43,6 +43,7 @@ from tests.helpers import (
     column_is_not_null,
     create_database,
     drop_database,
+    fetch_sql,
     in_database,
     run_script,
     script_of,
@@ -587,13 +588,10 @@ async def read_catalog(
     driver: str,
     schemas: list[TableSchema],
 ) -> CatalogState:
-    """Run ``catalog_query`` through ``driver``'s ``fetch_row``, as a component."""
-    component = build_component("broker", dsn=dsn, driver=driver)
-    try:
-        row = await component.driver.fetch_row(catalog_query(schemas))
-    finally:
-        await close_component(component)
-    assert row is not None
+    """Run ``catalog_query`` through ``driver``'s own library, as a component does."""
+    rows = await fetch_sql(dsn, driver, catalog_query(schemas))
+    assert len(rows) == 1
+    (row,) = rows
     assert list(row) == ["catalog"]
     assert isinstance(row["catalog"], str)
     return CatalogState.from_json(row["catalog"])

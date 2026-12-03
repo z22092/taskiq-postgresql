@@ -13,13 +13,12 @@ import logging
 import uuid
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 from taskiq import BrokerMessage
 
 from taskiq_postgresql import PostgresqlBroker
-from taskiq_postgresql.abc.driver import ListenDriver
 from taskiq_postgresql.broker import _ReopenWaits
 from tests.helpers import (
     NOTIFY_DELIVERS_WITHIN,
@@ -27,6 +26,10 @@ from tests.helpers import (
     eventually,
     fetch_on_server,
     listen_backends,
+    listen_is_open,
+    pool_is_open,
+    pool_options,
+    swap_pool_options,
     terminate_backends,
     with_sslmode_allow,
 )
@@ -96,10 +99,7 @@ def with_one_pooled_connection(broker: PostgresqlBroker, driver: str) -> None:
         "asyncpg": {"min_size": 1, "max_size": 1},
         "psycopg": {"min_size": 1, "max_size": 1},
     }
-    broker.driver.connection_kwargs = {
-        **broker.driver.connection_kwargs,
-        **sizes[driver],
-    }
+    swap_pool_options(broker, {**pool_options(broker), **sizes[driver]})
 
 
 def messages(caplog: pytest.LogCaptureFixture, level: int, text: str) -> list[str]:
@@ -269,7 +269,9 @@ async def test_when_every_connection_goes_silent__then_shutdown_returns_in_time(
         )
         await worker.startup()
         try:
-            await worker.driver.fetch_row("SELECT 1 AS one")
+            # A claim with nothing due, straight on the store so that a failure
+            # raises: the query pool holds a live connection.
+            assert await worker._store.claim_due(worker.channel_name) is None
             proxy.silence(listen=True)
             proxy.silence(listen=False)
             started = loop.time()
@@ -480,31 +482,86 @@ async def test_when_the_broker_shuts_down_while_reopening__then_nothing_is_left(
     assert messages(caplog, logging.INFO, "reopened") == []
 
 
-class StuckListenDriver(ListenDriver):
-    """A listen driver whose iterator ends at once and that never reopens."""
+class StuckListener:
+    """A listener that never starts and whose iteration ends at once."""
 
-    def __init__(self) -> None:
-        super().__init__(connection_string="postgresql://unused", channel_name="x")
-        self.reopening = asyncio.Event()
-        self.cancelled = False
-        self._never = asyncio.Event()
+    def __init__(self, driver: "StuckListenPort") -> None:
+        self._driver = driver
 
-    async def on_startup(self) -> None:
+    async def start(self) -> None:
         """Wait for good, and record the cancellation that ends the wait."""
-        self.reopening.set()
+        self._driver.reopening.set()
         try:
-            await self._never.wait()
+            await self._driver.never.wait()
         except asyncio.CancelledError:
-            self.cancelled = True
+            self._driver.cancelled = True
             raise
 
-    async def on_shutdown(self) -> None:
+    async def stop(self, *, timeout: Optional[float]) -> None:
         """Nothing to close."""
 
-    async def __aiter__(self) -> AsyncGenerator[str, None]:
+    async def ping(self, *, timeout: Optional[float]) -> None:
+        """Nothing to check."""
+
+    async def receive(self, *, idle: float) -> AsyncGenerator[Optional[str], None]:
         """Yield nothing, as a connection that dropped right away."""
         for payload in ():
             yield payload
+
+
+class StuckHandle:
+    """The handle of the driver it stands for, with a listener that is stuck."""
+
+    def __init__(self, driver: "StuckListenPort", real: Any) -> None:
+        self._driver = driver
+        self._real = real
+
+    def connection(self, *, timeout: Optional[float]) -> Any:
+        """Lend a connection of the real handle: the queries are not stuck."""
+        return self._real.connection(timeout=timeout)
+
+    async def open(self) -> None:
+        """Open the real handle."""
+        await self._real.open()
+
+    def listener(self, channel: Any) -> StuckListener:
+        """Return the listener that never starts."""
+        return StuckListener(self._driver)
+
+    async def release(self, *, timeout: Optional[float]) -> None:
+        """Give the real handle back."""
+        await self._real.release(timeout=timeout)
+
+
+class StuckListenPort:
+    """A driver that delegates to a real one and whose listener never reopens."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+        self.name = real.name
+        self.capabilities = real.capabilities
+        # The traits the stores read of the driver they run on.
+        self.lease_follows_query_timeout = getattr(
+            real,
+            "lease_follows_query_timeout",
+            False,
+        )
+        self.encodes_before_lend = getattr(real, "encodes_before_lend", False)
+        self.reopening = asyncio.Event()
+        self.cancelled = False
+        self.never = asyncio.Event()
+
+    def encode(self, value: object, type_: Any) -> object:
+        """Encode as the real driver does."""
+        return self._real.encode(value, type_)
+
+    def decode(self, value: object, type_: Any) -> object:
+        """Decode as the real driver does."""
+        return self._real.decode(value, type_)
+
+    def acquire(self, dsn_source: Any) -> StuckHandle:
+        """Acquire from the real driver and wrap the handle."""
+        return StuckHandle(self, self._real.acquire(dsn_source))
 
 
 async def test_when_shutdown_meets_a_reopen_in_progress__then_it_cancels_it(
@@ -527,9 +584,12 @@ async def test_when_shutdown_meets_a_reopen_in_progress__then_it_cancels_it(
     deliveries = worker.listen()
     try:
         await worker.kick(message_for(b"held"))
-        await worker.listen_driver.on_shutdown()
-        stuck = StuckListenDriver()
-        worker.listen_driver = stuck
+        await worker._store.listen_stop()
+        # The store lets the driver go first, so the stuck driver is the one
+        # its next query and the reopening listener ask for a handle.
+        await worker._store.close()
+        stuck = StuckListenPort(worker.driver)
+        worker.driver = stuck
         await asyncio.wait_for(deliveries.__anext__(), timeout=3)
         await asyncio.wait_for(stuck.reopening.wait(), timeout=3)
         readers = set(worker._listen_readers)
@@ -566,9 +626,12 @@ async def test_when_a_reopen_hangs__then_it_is_given_up_after_query_timeout(
     )
     await worker.startup()
     try:
-        await worker.listen_driver.on_shutdown()
-        stuck = StuckListenDriver()
-        worker.listen_driver = stuck
+        await worker._store.listen_stop()
+        # The store lets the driver go first, so the stuck driver is the one
+        # its next query and the reopening listener ask for a handle.
+        await worker._store.close()
+        stuck = StuckListenPort(worker.driver)
+        worker.driver = stuck
         listening.append(collect(worker, []))
         await eventually(
             lambda: bool(messages(caplog, logging.WARNING, "Could not reopen")),
@@ -600,8 +663,8 @@ async def test_when_a_started_broker_shuts_down_twice__then_both_succeed(
     finally:
         await fetch_on_server(postgresql_dsn, f"DROP TABLE IF EXISTS {postgres_table}")
 
-    assert getattr(worker.driver, "pool", None) is None
-    assert getattr(worker.listen_driver, "connection", None) is None
+    assert not pool_is_open(worker)
+    assert not listen_is_open(worker)
 
 
 async def test_when_listen_is_health_checked__then_each_notify_is_delivered_once(
@@ -676,7 +739,7 @@ async def test_when_a_health_check_is_cancelled_twice__then_no_error_is_left_unr
             )
             await worker.startup()
             try:
-                reading = asyncio.ensure_future(anext(aiter(worker.listen_driver)))
+                reading = asyncio.ensure_future(anext(worker._store.payloads()))
                 await eventually(lambda: len(proxy.listen_links) == 1, timeout=3)
                 link = proxy.listen_links[0]
                 proxy.silence(listen=True)

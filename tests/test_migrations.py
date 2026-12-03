@@ -20,12 +20,14 @@ from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.migrations import table_schema
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from taskiq_postgresql.utils import get_db_driver
 from tests.helpers import (
     BROKER_TABLE_0_4_SQL,
     UNUSED_DSN,
     address_of,
     close_component,
+    declaration_of,
+    run_sql,
+    swap_pool_options,
 )
 
 if TYPE_CHECKING:
@@ -177,8 +179,8 @@ def test_migration_lock_key_is_pinned(table_name: str) -> None:
     lock = sql_builders.MigrationLockQuery(table_name)
     # The lock a component takes, not only the builder's: folding the name to
     # lower case at construction would split a rolling deploy's lock.
-    used = PostgresqlBroker(dsn=UNUSED_DSN, table_name=table_name).driver
-    used_lock = used.migration_lock_query
+    declared = declaration_of(PostgresqlBroker(dsn=UNUSED_DSN, table_name=table_name))
+    used_lock = sql_builders.MigrationLockQuery(declared.table)
 
     assert lock.make_query() == MIGRATION_LOCK_SQL
     assert lock.params() == (MIGRATION_LOCK_NAMESPACE, table_name)
@@ -206,9 +208,9 @@ def test_fast_path_checks_the_table_and_every_index_it_creates() -> None:
 def test_only_the_broker_and_the_results_table_add_columns_to_an_existing_table() -> (
     None
 ):
-    broker = PostgresqlBroker(dsn="unused").driver
-    result_backend = PostgresqlResultBackend(dsn="unused").driver
-    scheduler_source = PostgresqlSchedulerSource(dsn="unused").driver
+    broker = declaration_of(PostgresqlBroker(dsn="unused"))
+    result_backend = declaration_of(PostgresqlResultBackend(dsn="unused"))
+    scheduler_source = declaration_of(PostgresqlSchedulerSource(dsn="unused"))
 
     assert [column.name for column in broker.added_columns] == ["channel", "not_before"]
     assert [
@@ -232,21 +234,21 @@ def test_only_the_broker_and_the_results_table_add_columns_to_an_existing_table(
 
 
 def test_fast_path_also_checks_the_claim_columns_and_their_index() -> None:
-    driver = PostgresqlBroker(dsn="unused", table_name="jobs").driver
+    declared = declaration_of(PostgresqlBroker(dsn="unused", table_name="jobs"))
     index_columns = [Column("id", "SERIAL")]
     fast_path = sql_builders.RelationsExistQuery("jobs")
-    add_claim_columns = driver.add_columns_query.make_query(
-        driver.added_columns,
-        driver.added_indexes,
+    add_claim_columns = sql_builders.AddColumnsQuery(declared.table).make_query(
+        declared.added_columns,
+        declared.added_indexes,
     )
     added = {
-        "added_columns": driver.added_columns,
-        "added_indexes": driver.added_indexes,
+        "added_columns": declared.added_columns,
+        "added_indexes": declared.added_indexes,
     }
 
     names = fast_path.relation_names(
         index_columns,
-        added_indexes=driver.added_indexes,
+        added_indexes=declared.added_indexes,
     )
 
     assert names == ["jobs", "jobs_id_idx", "jobs_not_before_idx"]
@@ -280,11 +282,11 @@ def test_fast_path_without_claim_columns_checks_only_the_relations() -> None:
 
 
 def test_add_claim_columns_query_is_the_upgrade_sql() -> None:
-    driver = PostgresqlBroker(dsn="unused").driver
+    declared = declaration_of(PostgresqlBroker(dsn="unused"))
 
-    query = driver.add_columns_query.make_query(
-        driver.added_columns,
-        driver.added_indexes,
+    query = sql_builders.AddColumnsQuery(declared.table).make_query(
+        declared.added_columns,
+        declared.added_indexes,
     )
 
     assert query == (
@@ -317,7 +319,13 @@ async def test_startup_waits_for_a_migration_in_progress(
             MIGRATION_LOCK_NAMESPACE,
             postgres_table,
         )
-        await blocker.execute(component.driver.create_table_query.make_query())
+        declared = declaration_of(component)
+        await blocker.execute(
+            sql_builders.CreateTableQuery(
+                declared.table,
+                declared.table_columns,
+            ).make_query(),
+        )
         startup = asyncio.create_task(component.startup())
         try:
             locktype = await wait_until_blocked_by(
@@ -349,9 +357,9 @@ async def test_startup_migrates_with_the_smallest_pool(
     admin: Connection,
 ) -> None:
     component = build_component(kind, postgresql_dsn, postgres_table, driver)
-    # Set on the query driver only: the broker hands its connection_kwargs to
-    # the LISTEN driver too, which takes no pool options.
-    component.driver.connection_kwargs = SMALLEST_POOL[driver]
+    # Pool options go to the driver, not to the broker's connection_kwargs,
+    # which its LISTEN connection takes too and which has no pool options.
+    swap_pool_options(component, SMALLEST_POOL[driver])
     try:
         await asyncio.wait_for(component.startup(), WAIT_SECONDS)
 
@@ -529,7 +537,8 @@ async def test_the_documented_privileges_split_between_producer_and_worker(
                 with pytest.raises(Exception, match="permission denied"):
                     await worker.kick(privileges_message(b"from-worker"))
                 with pytest.raises(Exception, match="permission denied"):
-                    await producer.driver.fetch_row(
+                    await run_sql(
+                        producer,
                         producer._claim_due_query,
                         producer.channel_name,
                     )
@@ -642,71 +651,6 @@ async def test_startup_after_the_upgrade_takes_the_fast_path(
 
 
 @pytest.mark.anyio
-async def test_a_driver_no_component_owns_runs_no_ddl_once_its_table_exists(
-    driver: str,
-    postgresql_dsn: str,
-    postgres_table: str,
-    admin: Connection,
-) -> None:
-    """Without a kind it cannot compare, so it probes its relations as before."""
-    owner = build_component("result_backend", postgresql_dsn, postgres_table, driver)
-    try:
-        await owner.startup()
-    finally:
-        await close_component(owner)
-
-    # A role without CREATE fails at once on the DDL, where a held migration
-    # lock would leave a cancelled startup's transaction open on the server.
-    async with dml_role(
-        admin,
-        postgresql_dsn,
-        postgres_table,
-        "result_backend",
-    ) as role_dsn:
-        alone = get_db_driver(driver)(
-            role_dsn,
-            postgres_table,
-            columns=owner.driver.columns,
-            primary_key=owner.driver.primary_key,
-            index_columns=owner.driver.index_columns,
-            run_migrations=True,
-        )
-        assert alone.component_kind is None
-        try:
-            await asyncio.wait_for(alone.on_startup(), WAIT_SECONDS)
-        finally:
-            await alone.on_shutdown()
-
-
-@pytest.mark.anyio
-async def test_a_driver_with_a_key_no_param_type_covers_still_answers_exists(
-    driver: str,
-    postgresql_dsn: str,
-    postgres_table: str,
-    admin: Connection,
-) -> None:
-    """A SMALLINT key has no ParamType, so exists() must not declare one."""
-    alone = get_db_driver(driver)(
-        postgresql_dsn,
-        postgres_table,
-        columns=[Column("value", "TEXT", nullable=True)],
-        primary_key=Column("id", "SMALLINT", primary_key=True),
-        run_migrations=True,
-    )
-    try:
-        await alone.on_startup()
-        await admin.execute(
-            f"INSERT INTO {postgres_table} (id) VALUES (7)",  # noqa: S608
-        )
-
-        assert await alone.exists(7) is True
-        assert await alone.exists(8) is False
-    finally:
-        await alone.on_shutdown()
-        await admin.execute(f"DROP TABLE IF EXISTS {postgres_table}")
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("kind", COMPONENTS)
 async def test_a_startup_that_migrates_logs_a_problem_no_step_fixes(
     kind: str,
@@ -754,7 +698,7 @@ async def test_concurrent_startups_upgrade_a_0_4_table(
         for _ in range(8)
     ]
     for component in components:
-        component.driver.connection_kwargs = SMALL_POOL[driver]
+        swap_pool_options(component, SMALL_POOL[driver])
     try:
         outcomes = await asyncio.gather(
             *(component.startup() for component in components),
@@ -791,7 +735,7 @@ async def test_concurrent_first_startups_all_succeed(
             build_component(kind, postgresql_dsn, table, driver) for _ in range(8)
         ]
         for component in components:
-            component.driver.connection_kwargs = SMALL_POOL[driver]
+            swap_pool_options(component, SMALL_POOL[driver])
         try:
             outcomes = await asyncio.gather(
                 *(component.startup() for component in components),

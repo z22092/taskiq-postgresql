@@ -26,6 +26,7 @@ NOT_OPEN = "The pool is not open: enter `async with driver` first."
 TWO = 2
 SHORT = 0.1
 LONG = 0.5
+SLOW_CLOSE = 2.0
 
 
 class FakePool:
@@ -92,6 +93,10 @@ class FakeHandle(HandleBase[FakePool, FakeNative]):
         self.fake.close_timeouts.append(timeout)
         if self.fake.close_mode == "hang":
             await asyncio.Event().wait()
+        if self.fake.close_mode == "slow":
+            # Long enough to tell a bounded close from one that waits it out,
+            # and short enough that a close nobody bounds still ends the test.
+            await asyncio.sleep(SLOW_CLOSE)
         if self.fake.close_mode == "raise":
             msg = "close failed"
             raise RuntimeError(msg)
@@ -400,17 +405,57 @@ async def test_a_larger_timeout_asked_first_is_kept(driver: FakeDriver) -> None:
     assert driver.close_timeouts == [LONG]
 
 
-async def test_no_deadline_is_the_largest(driver: FakeDriver) -> None:
+async def test_a_last_release_without_a_deadline_closes_without_one(
+    driver: FakeDriver,
+) -> None:
     handle = await opened(driver)
     driver.acquire(DSN)
     driver.acquire(DSN)
     await handle.native_pool()
 
     await handle.release(timeout=SHORT)
-    await handle.release(timeout=None)
     await handle.release(timeout=LONG)
+    await handle.release(timeout=None)
 
     assert driver.close_timeouts == [None]
+
+
+async def test_the_last_release_s_deadline_bounds_the_close_though_none_came_first(
+    driver: FakeDriver,
+) -> None:
+    handle = await opened(driver)
+    driver.acquire(DSN)
+    driver.acquire(DSN)
+    await handle.native_pool()
+
+    await handle.release(timeout=None)
+    await handle.release(timeout=SHORT)
+    await handle.release(timeout=LONG)
+
+    # The first holder wanted no deadline, but the one that closes asked for
+    # one: the close gets the largest of the deadlines asked, not none.
+    assert driver.close_timeouts == [LONG]
+
+
+async def test_a_slow_close_after_a_holder_without_a_deadline_is_forced(
+    driver: FakeDriver,
+) -> None:
+    driver.close_mode = "slow"
+    handle = await opened(driver)
+    driver.acquire(DSN)
+    pool = await handle.native_pool()
+    loop = asyncio.get_running_loop()
+
+    await handle.release(timeout=None)
+    started = loop.time()
+    await handle.release(timeout=SHORT)
+    took = loop.time() - started
+
+    # Bounded by the last release's own deadline, then closed by force.
+    assert took < SLOW_CLOSE / 2
+    assert pool.terminated
+    assert not pool.closed
+    assert handle.current_pool() is None
 
 
 async def test_a_hanging_close_is_followed_by_the_forced_one(

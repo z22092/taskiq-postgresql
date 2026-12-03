@@ -362,7 +362,7 @@ def test_a_results_table_at_step_1_makes_step_2_pending() -> None:
 def test_the_startup_check_refuses_naming_the_step_and_the_column() -> None:
     plan = plan_with({"id", "note"})
 
-    # start_table raises this when it does not migrate and the plan is not ready.
+    # start_store raises this when it does not migrate and the plan is not ready.
     message = str(SchemaNotReadyError(TABLE, plan.pending, plan.problems))
 
     assert not plan.is_ready

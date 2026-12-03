@@ -6,12 +6,15 @@ A component talks to the database through its store, and the CLI and
 ``__init__`` of the three component classes, where there are exactly two: the
 assignment of the driver they build, which stays an attribute anyone may
 patch or replace, and the read inside the function handed to the schema store.
-``listen_driver`` is another attribute name and is not covered.
+The driver a broker listens with is held the same way (its name is in
+``LISTEN_DRIVER_NAMES``): read only in the ``__init__``, so a broker listens
+through its store.
 """
 
 from __future__ import annotations
 
 import ast
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -22,7 +25,9 @@ SOURCES = (*COMPONENT_SOURCES, "cli.py", "migrations.py")
 COMPONENT_CLASSES = frozenset(
     {"PostgresqlBroker", "PostgresqlResultBackend", "PostgresqlSchedulerSource"},
 )
-CLI_FORBIDDEN_NAMES = frozenset({"QueryDriver", "get_db_driver"})
+# The CLI reads the catalog through the core; it never loads a driver itself.
+CLI_FORBIDDEN_NAMES = frozenset({"driver_registry", "resolve_driver"})
+LISTEN_DRIVER_NAMES = frozenset({"listen_driver", "_listen_driver"})
 
 
 def _driver_attributes(tree: ast.AST) -> list[ast.Attribute]:
@@ -59,6 +64,32 @@ def test_nothing_reads_the_query_driver_outside_the_init(name: str) -> None:
         f"{name} reaches the query driver at "
         + ", ".join(f"taskiq_postgresql/{name}:{line}" for line in lines)
         + "; go through the store"
+    )
+
+
+def _listen_driver_outside_the_init(path: Path) -> list[int]:
+    """Line numbers of the listen driver's attribute outside a component's init."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    allowed = {id(child) for init in _component_inits(tree) for child in ast.walk(init)}
+    return sorted(
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr in LISTEN_DRIVER_NAMES
+        and id(node) not in allowed
+    )
+
+
+def test_no_source_reads_a_listen_driver() -> None:
+    hits = [
+        f"taskiq_postgresql/{name}:{line}"
+        for name in SOURCES
+        for line in _listen_driver_outside_the_init(PACKAGE / name)
+    ]
+    assert not hits, (
+        "a source reaches the listen driver at "
+        + ", ".join(hits)
+        + "; listen through the store"
     )
 
 
@@ -101,4 +132,27 @@ def test_the_cli_names_no_query_driver() -> None:
     )
     assert not hits, "taskiq_postgresql/cli.py names " + ", ".join(
         f"{name} at taskiq_postgresql/cli.py:{line}" for line, name in hits
+    )
+
+
+# Modules the contract of 0.5 lived in; the port's protocols replace them.
+REMOVED_MODULES = (
+    "taskiq_postgresql.abc.driver",
+    "taskiq_postgresql.core.port.facade",
+    "taskiq_postgresql.drivers._facade",
+)
+
+
+def test_the_removed_driver_bases_are_gone() -> None:
+    found = [
+        name for name in REMOVED_MODULES if importlib.util.find_spec(name) is not None
+    ]
+    # The name lookups of drivers live in the registry now: no module of utils
+    # picks a driver class by name.
+    found += [
+        f"taskiq_postgresql.utils.{path.stem}"
+        for path in sorted((PACKAGE / "utils").glob("get_db_*.py"))
+    ]
+    assert not found, "these modules were removed with the old driver contract: " + (
+        ", ".join(found)
     )

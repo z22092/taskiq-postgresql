@@ -30,8 +30,12 @@ from taskiq.schedule_sources import LabelScheduleSource
 from taskiq_postgresql import migrations
 from taskiq_postgresql.abc.query import (
     MIGRATION_LOCK_NAMESPACE,
+    AddColumnsQuery,
     Column,
+    CreateIndexQuery,
+    CreateTableQuery,
     DropNotNullQuery,
+    RelationsExistQuery,
 )
 from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.core.sql.catalog.base import _sql_literal
@@ -60,6 +64,7 @@ from tests.helpers import (
     build_component,
     close_component,
     create_database,
+    declaration_of,
     drop_database,
     in_database,
     run_script,
@@ -148,16 +153,17 @@ def test_the_steps_are_the_sql_run_migrations_executes(
     driver: str,
 ) -> None:
     component = build_component(kind, table_name="jobs", field=field, driver=driver)
-    runtime = component.driver
+    runtime = declaration_of(component)
+    create_table_query = CreateTableQuery(runtime.table, runtime.table_columns)
 
     schema = table_schema(component)
 
     step, *later_steps = schema.steps
     create_table, *create_indexes = step.statements
     assert step.number == 1
-    assert create_table == runtime.create_table_query.make_query()
+    assert create_table == create_table_query.make_query()
     assert "\n".join(f"{statement};" for statement in create_indexes) == (
-        runtime.create_index_query.make_query(runtime.index_columns)
+        CreateIndexQuery(runtime.table).make_query(runtime.index_columns)
     )
     # The broker's table got columns after its first release, and the results
     # table one more column and a relaxed NOT NULL (step 2), then a column and
@@ -170,7 +176,7 @@ def test_the_steps_are_the_sql_run_migrations_executes(
         (upgrade,) = later_steps
         assert upgrade.number == 2  # noqa: PLR2004
         script = "\n".join(f"{statement};" for statement in upgrade.statements)
-        assert script == runtime.add_columns_query.make_query(
+        assert script == AddColumnsQuery(runtime.table).make_query(
             runtime.added_columns,
             runtime.added_indexes,
         )
@@ -179,7 +185,7 @@ def test_the_steps_are_the_sql_run_migrations_executes(
         relax, stamp = later_steps
         assert (relax.number, stamp.number) == (2, 3)
         declared_relax, declared_stamp = runtime.steps
-        add = runtime.add_columns_query
+        add = AddColumnsQuery(runtime.table)
         assert "\n".join(f"{statement};" for statement in relax.statements) == (
             f"{add.make_query(declared_relax.added_columns)}\n"
             f"{DropNotNullQuery(runtime.table).make_query('result')}"
@@ -192,14 +198,13 @@ def test_the_steps_are_the_sql_run_migrations_executes(
     # A driver no component owns cannot compare, and probes instead: exactly
     # the relations the steps create.
     assert [schema.name, *(index.name for index in schema.indexes)] == (
-        runtime.relations_exist_query.relation_names(
+        RelationsExistQuery(runtime.table).relation_names(
             runtime.index_columns,
             added_indexes=runtime.added_indexes,
         )
     )
     assert [column.name for column in schema.columns] == [
-        column.name
-        for column in (*runtime.create_table_query.columns, *runtime.added_columns)
+        column.name for column in (*create_table_query.columns, *runtime.added_columns)
     ]
 
 

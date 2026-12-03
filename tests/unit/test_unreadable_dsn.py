@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
+from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from tests.helpers import word
 
@@ -100,25 +100,57 @@ SHARED = [
 ]
 
 
-def build_query(driver_class: Any, dsn: str) -> Any:
-    """A query driver for ``dsn``; nothing connects until it is entered."""
-    key = PrimaryKeyColumn()
-    return driver_class(dsn, "t", columns=[key, Column("v", "TEXT")], primary_key=key)
+class Querying:
+    """What a store does with ``dsn`` on the handle of a driver of the port."""
+
+    def __init__(self, driver_class: Any, dsn: str, **options: Any) -> None:
+        self._handle = driver_class(**options).acquire(dsn)
+
+    async def on_startup(self) -> None:
+        """Open the handle: the string is read first."""
+        await self._handle.open()
+
+    async def on_shutdown(self) -> None:
+        """Give the handle back."""
+        await self._handle.release(timeout=None)
+
+
+def build_query(driver_class: Any, dsn: str, **options: Any) -> Any:
+    """A query handle for ``dsn``; nothing connects until the pool is made."""
+    return Querying(driver_class, dsn, **options)
+
+
+class Listening:
+    """What a listener does with ``dsn`` on the handle of a driver of the port."""
+
+    def __init__(self, driver_class: Any, dsn: str) -> None:
+        self._handle = driver_class().acquire(dsn)
+
+    async def on_startup(self) -> None:
+        """Open the handle, then start the listener: the string is read first."""
+        await self._handle.open()
+        await self._handle.listener(
+            Identifier.parse("channel", what="channel name"),
+        ).start()
+
+    async def on_shutdown(self) -> None:
+        """Give the handle back."""
+        await self._handle.release(timeout=None)
 
 
 def build_listen(driver_class: Any, dsn: str) -> Any:
-    """A listen driver for ``dsn``; nothing connects until it starts."""
-    return driver_class(dsn, "channel")
+    """A listener for ``dsn``; nothing connects until it starts."""
+    return Listening(driver_class, dsn)
 
 
 # (extra, class, how to build it, the method that reads the string, side).
 SIDES = [
-    ("asyncpg", "AsyncpgDriver", build_query, "__aenter__", "query"),
-    ("asyncpg", "AsyncpgListenDriver", build_listen, "on_startup", "listen"),
-    ("psycopg", "PsycopgDriver", build_query, "__aenter__", "query"),
-    ("psycopg", "PsycopgListenDriver", build_listen, "on_startup", "listen"),
-    ("psqlpy", "PsqlpyDriver", build_query, "__aenter__", "query"),
-    ("psqlpy", "PsqlpyListenDriver", build_listen, "on_startup", "listen"),
+    ("asyncpg", "AsyncpgDriver", build_query, "on_startup", "query"),
+    ("asyncpg", "AsyncpgDriver", build_listen, "on_startup", "listen"),
+    ("psycopg", "PsycopgDriver", build_query, "on_startup", "query"),
+    ("psycopg", "PsycopgDriver", build_listen, "on_startup", "listen"),
+    ("psqlpy", "PsqlpyDriver", build_query, "on_startup", "query"),
+    ("psqlpy", "PsqlpyDriver", build_listen, "on_startup", "listen"),
 ]
 
 # What each parser refuses on top of the shared check: asyncpg reads URLs
@@ -152,9 +184,14 @@ KEY_VALUE = {
 
 
 def import_driver(extra: str) -> ModuleType:
-    """Import the driver module of ``extra``, skipping when the extra is missing."""
+    """
+    Import the adapter module of ``extra``, skipping when the extra is missing.
+
+    Args:
+        extra: the driver's extra.
+    """
     pytest.importorskip(extra)
-    return importlib.import_module(f"taskiq_postgresql.drivers._{extra}")
+    return importlib.import_module(f"taskiq_postgresql.drivers._{extra}_port")
 
 
 def assert_nothing_leaked(
@@ -203,7 +240,8 @@ async def test_when_the_string_cannot_be_read__then_the_error_is_fixed_and_empty
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     halves = (word(), word())
-    driver = build(getattr(import_driver(extra), class_name), make_dsn(*halves))
+    module = import_driver(extra)
+    driver = build(getattr(module, class_name), make_dsn(*halves))
 
     with (
         caplog.at_level(logging.DEBUG),
@@ -226,23 +264,22 @@ async def test_when_the_string_is_valid__then_the_query_drivers_build_their_pool
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dsn = {**READABLE, **KEY_VALUE}[name]
-    psycopg_module = import_driver("psycopg")
-    psycopg_driver = build_query(psycopg_module.PsycopgDriver, dsn)
+    psycopg_handle = import_driver("psycopg").PsycopgDriver().acquire(dsn)
+    await psycopg_handle.open()
+    # open=False stays: making the pool never connects.
+    psycopg_pool = await psycopg_handle.native_pool()
+    assert psycopg_pool.closed
+    await psycopg_handle.release(timeout=None)
 
-    async with psycopg_driver:
-        # open=False stays: entering the driver never connects.
-        assert psycopg_driver.pool is not None
-        assert psycopg_driver.pool.closed
-    await psycopg_driver.on_shutdown()
-
-    psqlpy_driver = build_query(import_driver("psqlpy").PsqlpyDriver, dsn)
-    async with psqlpy_driver:
-        assert psqlpy_driver.pool is not None
-    await psqlpy_driver.on_shutdown()
+    psqlpy_handle = import_driver("psqlpy").PsqlpyDriver().acquire(dsn)
+    await psqlpy_handle.open()
+    assert await psqlpy_handle.native_pool() is not None
+    await psqlpy_handle.release(timeout=None)
 
     if name in KEY_VALUE:
         return  # asyncpg reads URLs only
-    asyncpg_module = import_driver("asyncpg")
+    # The adapter looks the pool factory up on this module when it makes a pool.
+    asyncpg_module = importlib.import_module("taskiq_postgresql.drivers._asyncpg")
     seen: list[str] = []
 
     async def create_pool(connection_string: str, **_: object) -> object:
@@ -250,11 +287,12 @@ async def test_when_the_string_is_valid__then_the_query_drivers_build_their_pool
         return object()
 
     monkeypatch.setattr(asyncpg_module, "create_pool", create_pool)
-    asyncpg_driver = build_query(asyncpg_module.AsyncpgDriver, dsn)
+    asyncpg_handle = import_driver("asyncpg").AsyncpgDriver().acquire(dsn)
+    await asyncpg_handle.open()
+    await asyncpg_handle.native_pool()
 
-    async with asyncpg_driver:
-        assert seen == [dsn]
-    asyncpg_driver.pool = None
+    assert seen == [dsn]
+    asyncpg_handle._forget()
 
 
 @pytest.mark.parametrize("name", READABLE)
@@ -292,14 +330,15 @@ def test_when_a_uri_is_ambiguous__then_the_shared_check_refuses_it(
 async def test_when_a_connection_option_is_wrong__then_its_own_error_is_kept() -> None:
     # min_size > max_size fails inside asyncpg before it connects, and is not
     # about the string, so it must not read as an unreadable one.
-    driver = build_query(
-        import_driver("asyncpg").AsyncpgDriver,
-        "postgresql://u@localhost/d",
+    handle = (
+        import_driver("asyncpg")
+        .AsyncpgDriver(min_size=5, max_size=1)
+        .acquire("postgresql://u@localhost/d")
     )
-    driver.connection_kwargs.update(min_size=5, max_size=1)
+    await handle.open()
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.__aenter__()
+        await handle.native_pool()
 
     assert "min_size is greater than max_size" in str(raised.value)
     assert dsn_module().UNREADABLE_DSN not in str(raised.value)
@@ -307,13 +346,14 @@ async def test_when_a_connection_option_is_wrong__then_its_own_error_is_kept() -
 
 @pytest.mark.anyio
 async def test_when_psqlpy_rejects_a_setting__then_its_own_error_is_kept() -> None:
-    driver = build_query(
-        import_driver("psqlpy").PsqlpyDriver,
-        "postgresql://u@localhost/d",
+    handle = (
+        import_driver("psqlpy")
+        .PsqlpyDriver(max_db_pool_size=0)
+        .acquire("postgresql://u@localhost/d")
     )
-    driver.connection_kwargs.update(max_db_pool_size=0)
+    await handle.open()
 
     with pytest.raises(Exception, match="Maximum database pool size") as raised:
-        await driver.__aenter__()
+        await handle.native_pool()
 
     assert dsn_module().UNREADABLE_DSN not in str(raised.value)

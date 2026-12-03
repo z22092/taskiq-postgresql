@@ -230,8 +230,9 @@ async def test_when_asyncpg_times_out_without_text__then_the_error_names_the_typ
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pytest.importorskip("asyncpg")
-    from taskiq_postgresql.abc.query import PrimaryKeyColumn  # noqa: PLC0415
-    from taskiq_postgresql.drivers import _asyncpg  # noqa: PLC0415
+    from taskiq_postgresql.core.port.hold import HandleHold  # noqa: PLC0415
+    from taskiq_postgresql.core.sql.identifier import Identifier  # noqa: PLC0415
+    from taskiq_postgresql.drivers import _asyncpg, _asyncpg_port  # noqa: PLC0415
 
     async def timing_out(*_: object, **__: object) -> None:
         raise asyncio.TimeoutError
@@ -241,16 +242,12 @@ async def test_when_asyncpg_times_out_without_text__then_the_error_names_the_typ
 
     with pytest.raises(DatabaseConnectionError) as raised:
         if side == "listen":
-            await _asyncpg.AsyncpgListenDriver(URL, "chan").on_startup()
+            handle = _asyncpg_port.AsyncpgDriver().acquire(URL)
+            await handle.open()
+            await handle.listener(Identifier.parse("chan", what="channel name")).start()
         else:
-            driver = _asyncpg.AsyncpgDriver(
-                URL,
-                "tbl",
-                columns=[],
-                primary_key=PrimaryKeyColumn(),
-            )
-            async with driver:
-                pass
+            hold = HandleHold(_asyncpg_port.AsyncpgDriver(), URL)
+            await hold.enter(None)
 
     assert str(raised.value) == "TimeoutError with no message"
     assert SECRET not in str(raised.value)

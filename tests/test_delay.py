@@ -14,7 +14,7 @@ from taskiq_postgresql import broker as broker_module
 from taskiq_postgresql.abc import query as sql_builders
 from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
 from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
-from tests.helpers import NOTIFY_DELIVERS_WITHIN
+from tests.helpers import NOTIFY_DELIVERS_WITHIN, insert_message, run_sql
 
 pytestmark = pytest.mark.anyio
 
@@ -207,7 +207,8 @@ def plain_message(
 
 async def row_ids(broker: PostgresqlBroker) -> list[int]:
     """Return the ids of the rows in the broker's table, in order."""
-    rows = await broker.driver.execute(
+    rows = await run_sql(
+        broker,
         f"SELECT id FROM {broker.table_name} ORDER BY id",  # noqa: S608
     )
     return [row[0] for row in as_tuples(rows)]
@@ -225,7 +226,7 @@ async def test_when_a_delayed_message_is_announced_early__then_it_waits_until_du
     kicked_at = loop.time()
     await broker.kick(message)
     (row_id,) = await row_ids(broker)
-    await broker.driver.execute(f"NOTIFY {broker.channel_name}, '{row_id}'")
+    await run_sql(broker, f"NOTIFY {broker.channel_name}, '{row_id}'")
 
     done, _ = await asyncio.wait({worker_task}, timeout=1.5)
     assert not done
@@ -318,7 +319,7 @@ async def test_when_two_channels_share_a_table__then_each_worker_gets_its_own(
         workers = [asyncio.create_task(collect(other, their_received))]
         try:
             await asyncio.sleep(0.2)
-            await broker.driver.execute(f"NOTIFY {other.channel_name}, '{mine_id}'")
+            await run_sql(broker, f"NOTIFY {other.channel_name}, '{mine_id}'")
             # Over two poll_intervals with only the other channel's worker
             # running, so its sweeps passed over the due row more than once.
             await asyncio.sleep(2.5)
@@ -360,7 +361,7 @@ async def test_when_a_row_has_no_channel__then_only_a_notify_of_its_id_delivers_
             done, _ = await asyncio.wait({worker_task}, timeout=1.5)
             assert not done
 
-            await broker.driver.execute(f"NOTIFY {broker.channel_name}, '{row_id}'")
+            await run_sql(broker, f"NOTIFY {broker.channel_name}, '{row_id}'")
             received = await asyncio.wait_for(
                 worker_task,
                 timeout=QUERY_TIMEOUT + ABORT_WAIT,
@@ -379,7 +380,8 @@ async def test_when_delay_label_is_invalid__then_kick_raises_and_stores_nothing(
     with pytest.raises(ValueError) as error:
         await broker.kick(make_message(delay))
 
-    rows = await broker.driver.execute(
+    rows = await run_sql(
+        broker,
         f"SELECT * FROM {broker.table_name}",  # noqa: S608
     )
     assert rows == []
@@ -387,7 +389,7 @@ async def test_when_delay_label_is_invalid__then_kick_raises_and_stores_nothing(
 
 
 def as_tuples(rows: Any) -> list[tuple[Any, ...]]:
-    """Rows of ``QueryDriver.execute`` as tuples: psqlpy returns dicts."""
+    """Rows of ``run_sql`` as tuples: each one is a dict of its columns."""
     return [
         tuple(row.values()) if isinstance(row, dict) else tuple(row) for row in rows
     ]
@@ -417,7 +419,8 @@ async def test_when_kicked__then_the_row_holds_its_channel_and_server_due_time(
         ),
     )
 
-    rows = await broker.driver.execute(
+    rows = await run_sql(
+        broker,
         "SELECT channel, "  # noqa: S608
         "EXTRACT(EPOCH FROM not_before - created_at)::double precision "
         f"FROM {broker.table_name}",
@@ -573,22 +576,18 @@ async def insert_row(
     delay: float = 0.0,
 ) -> int:
     """
-    Insert a row straight through the driver and return its id.
+    Insert a row straight into the table and return its id.
 
     Without a channel the row is inserted as 0.4.x did, so it gets the column
     defaults: no channel, due at once.
     """
-    columns = [
-        broker.columns.task_id,
-        broker.columns.task_name,
-        broker.columns.message,
-        broker.columns.labels,
-    ]
-    values: list[object] = [uuid.uuid4().hex, "claim_test", message, "{}"]
-    if channel is not None:
-        columns += [broker.columns.channel, broker.columns.not_before]
-        values += [channel, delay]
-    return await broker.driver.insert(columns, values, [broker.columns.primary_key])
+    return await insert_message(
+        broker,
+        task_name="claim_test",
+        payload=message,
+        channel=channel,
+        delay=delay,
+    )
 
 
 def data_of(message: Optional[AckableMessage]) -> Optional[bytes]:

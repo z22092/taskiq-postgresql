@@ -1,7 +1,7 @@
 """
 The psqlpy adapter of the driver port.
 
-``PsqlpyPortDriver`` hands out one ``PsqlpyHandle`` per connection source.
+``PsqlpyDriver`` hands out one ``PsqlpyHandle`` per connection source.
 The handle owns a psqlpy connection pool; the connections it lends and the
 listener it builds speak to the server only through the core's ``Statement``
 and ``Script`` objects, with values the core encoded by type.
@@ -19,7 +19,7 @@ from asyncio import TimeoutError as AsyncTimeoutError
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from types import TracebackType
-from typing import Any, Optional, Union, cast
+from typing import Any, Final, Optional, Union, cast
 from uuid import UUID
 
 from psqlpy import Connection as PsqlpyConnection
@@ -47,6 +47,12 @@ from taskiq_postgresql.utils.dsn import Dsn
 logger = logging.getLogger(__name__)
 
 NO_NESTING = "psqlpy cannot nest a transaction inside another"
+
+# The options ``ConnectionPool`` has beyond the ones of psqlpy's ``connect``:
+# they size the pool and say how its connections are recycled. A listener keeps
+# one connection in a pool of its own, so it inherits the other options of the
+# pool (TLS, user, password, timeouts, keepalives) and not these.
+_POOL_ONLY_OPTIONS: Final = frozenset({"max_db_pool_size", "conn_recycling_method"})
 
 
 def is_dsn_parse_error(error: ConnectionPoolBuildError) -> bool:
@@ -88,22 +94,26 @@ async def _ignore_notify(*_: Any) -> None:
     """Register the channel; the payloads are read by iterating the listener."""
 
 
-class PsqlpyPortDriver(DriverBase):
+class PsqlpyDriver(DriverBase):
     """
     The psqlpy driver of the port.
 
     Every keyword argument is an option of psqlpy's ``ConnectionPool``, read
     when the pool is made. The listener has a pool of its own, built from
-    ``listen_options``.
+    ``listen_options``, or from the options of the pool that are not about its
+    size when ``listen_options`` is not given.
     """
 
     name = "psqlpy"
     capabilities = Capabilities(abort=False)
+    # Internal, read by the stores with getattr: psqlpy binds a value only once
+    # it is shaped, so a read's values are encoded before the lend.
+    encodes_before_lend = True
 
     def __init__(
         self,
         listen_options: Optional[dict[str, Any]] = None,
-        listen_probe_timeout: Optional[float] = None,
+        listen_probe_timeout: Optional[float] = 30.0,
         **pool_options: Any,
     ) -> None:
         """
@@ -111,15 +121,25 @@ class PsqlpyPortDriver(DriverBase):
 
         Args:
             listen_options: options of ``ConnectionPool``, for the pool that
-                holds the connection of a listener.
+                holds the connection of a listener. ``None`` gives it the
+                pool's options except the ones that exist for the pool's size;
+                a dict replaces them entirely, and is not merged with them.
             listen_probe_timeout: seconds the first ``LISTEN`` of a listener
                 may take before its pool is given up; ``None`` waits with no
-                deadline.
+                deadline. 30 seconds by default.
             **pool_options: options of ``ConnectionPool``.
         """
         super().__init__()
         self._pool_options = pool_options
-        self._listen_options = {} if listen_options is None else listen_options
+        self._listen_options = (
+            {
+                key: value
+                for key, value in pool_options.items()
+                if key not in _POOL_ONLY_OPTIONS
+            }
+            if listen_options is None
+            else listen_options
+        )
         self._listen_probe_timeout = listen_probe_timeout
 
     def encode(self, value: object, type_: ParamType) -> object:
@@ -148,7 +168,7 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
 
     def __init__(
         self,
-        driver: PsqlpyPortDriver,
+        driver: PsqlpyDriver,
         dsn_source: Dsn,
         pool_options: dict[str, Any],
         listen_options: dict[str, Any],
@@ -211,11 +231,10 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
         """
         Lend one connection; every error of the block is a connection error.
 
-        As the facade's own ``connection()`` does, so that a store on the port
-        raises the type its driver's methods raise: what the block holds
-        besides the adapter's calls (shaping a bind, reading a row) is
-        converted too. An error that is already a connection error passes
-        through as it is.
+        So that a store on the port raises one error type whatever the driver:
+        what the block holds besides the adapter's calls (shaping a bind,
+        reading a row) is converted too. An error that is already a connection
+        error passes through as it is.
 
         Args:
             timeout: seconds to wait for one, or ``None`` for no deadline.
@@ -445,8 +464,8 @@ class PsqlpyPortListener:
     @property
     def native_connection(self) -> Optional[ConnectionPool]:
         """The pool of the connection that listens, or ``None`` while stopped."""
-        # Outside the Listener protocol: the facade shows it as its
-        # ``connection``, and tests read it to tell a closed listener.
+        # Outside the Listener protocol: tests read it to tell a closed
+        # listener.
         return self._pool
 
     @property

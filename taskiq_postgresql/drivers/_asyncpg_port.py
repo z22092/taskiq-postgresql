@@ -1,7 +1,7 @@
 """
 The asyncpg adapter of the driver port.
 
-``AsyncpgPortDriver`` hands out one ``AsyncpgHandle`` per connection source.
+``AsyncpgDriver`` hands out one ``AsyncpgHandle`` per connection source.
 The handle owns an asyncpg pool; the connections it lends and the listener it
 builds speak to the server only through the core's ``Statement`` and
 ``Script`` objects, with values the core encoded by type.
@@ -17,7 +17,7 @@ from asyncio import TimeoutError as AsyncTimeoutError
 from asyncio import wait_for
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any, Optional
+from typing import Any, Final, Optional
 
 from asyncpg import Connection as AsyncpgConnection
 from asyncpg import Pool
@@ -40,18 +40,42 @@ from taskiq_postgresql.utils.dsn import Dsn
 
 logger = logging.getLogger(__name__)
 
+# The options of ``create_pool`` that size the pool or hook the connections it
+# makes. ``connect`` refuses them, or they mean nothing for one connection, so a
+# listener that inherits the pool's options leaves them out. Every other option
+# of ``create_pool`` is one of ``connect`` (``connect_kwargs``): TLS, user,
+# password, timeouts, server settings, and it is inherited as it is.
+_POOL_ONLY_OPTIONS: Final = frozenset(
+    {
+        "init_size",
+        "min_size",
+        "max_size",
+        "max_queries",
+        "max_inactive_connection_lifetime",
+        "connect",
+        "setup",
+        "init",
+        "reset",
+        "loop",
+    },
+)
 
-class AsyncpgPortDriver(DefaultCodec, DriverBase):
+
+class AsyncpgDriver(DefaultCodec, DriverBase):
     """
     The asyncpg driver of the port.
 
     Every keyword argument is an option of asyncpg's ``create_pool``, read when
-    the pool is made. The listener's connection takes ``listen_options``
-    instead, since ``connect`` refuses the options that size a pool.
+    the pool is made. The listener's connection takes the connection options of
+    the pool (TLS, user, password and the like) unless ``listen_options`` is
+    given, since ``connect`` refuses the options that size a pool.
     """
 
     name = "asyncpg"
     capabilities = Capabilities(abort=True)
+    # Internal, read by the stores with getattr: asyncpg's acquire timeout is
+    # also the budget a cancelled query gets, so a lend waits query_timeout.
+    lease_follows_query_timeout = True
 
     def __init__(
         self,
@@ -63,12 +87,22 @@ class AsyncpgPortDriver(DefaultCodec, DriverBase):
 
         Args:
             listen_options: options of asyncpg's ``connect``, for the
-                connection of a listener.
+                connection of a listener. ``None`` gives it the pool's
+                options except the ones that exist for the pool alone; a
+                dict replaces them entirely, and is not merged with them.
             **pool_options: options of asyncpg's ``create_pool``.
         """
         super().__init__()
         self._pool_options = pool_options
-        self._listen_options = {} if listen_options is None else listen_options
+        self._listen_options = (
+            {
+                key: value
+                for key, value in pool_options.items()
+                if key not in _POOL_ONLY_OPTIONS
+            }
+            if listen_options is None
+            else listen_options
+        )
 
     def _new_handle(self, dsn_source: Dsn) -> "AsyncpgHandle":
         return AsyncpgHandle(
@@ -84,7 +118,7 @@ class AsyncpgHandle(HandleBase[Pool, AsyncpgConnection]):
 
     def __init__(
         self,
-        driver: AsyncpgPortDriver,
+        driver: AsyncpgDriver,
         dsn_source: Dsn,
         pool_options: dict[str, Any],
         listen_options: dict[str, Any],
@@ -103,7 +137,7 @@ class AsyncpgHandle(HandleBase[Pool, AsyncpgConnection]):
         self._listen_options = listen_options
 
     async def _create_pool(self) -> Pool:
-        # Looked up now, on the facade's module, not bound at import.
+        # Looked up now, on the module that holds it, not bound at import.
         return await _asyncpg.create_pool(self._dsn, **self._pool_options)
 
     def _borrow(
@@ -219,8 +253,8 @@ class AsyncpgPortListener:
     @property
     def native_connection(self) -> Optional[AsyncpgConnection]:
         """The asyncpg connection that listens, or ``None`` while stopped."""
-        # Outside the Listener protocol: the facade shows it as its
-        # ``connection``, and tests read it to tell a closed listener.
+        # Outside the Listener protocol: tests read it to tell a closed
+        # listener.
         return self._connection
 
     async def start(self) -> None:

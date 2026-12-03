@@ -1,12 +1,11 @@
 """
-What only the psqlpy facades do, with no database.
+What only the psqlpy adapter does, on stand-ins of its pool and listener.
 
-The pool and the listener are stand-ins put where the adapter looks them up.
-``test_port_facades.py`` covers what every facade does with its handle; here
-are the errors the query facade converts, the wait for a connection that has no
-deadline, the pool options psqlpy refuses, and the errors of the listen
-facade's pool and listener, which psqlpy raises from places the other drivers
-do not have.
+``test_port_hold.py`` and ``test_listen_hold.py`` cover what every driver does
+with its handle; here are the errors the handle's lend converts, the wait for a
+connection that has no deadline, the pool options psqlpy refuses, and the errors
+of the listen hold's pool and listener, which psqlpy raises from places the
+other drivers do not have.
 """
 
 import asyncio
@@ -20,11 +19,13 @@ pytest.importorskip("psqlpy")
 
 from psqlpy.exceptions import ConnectionExecuteError, ConnectionPoolBuildError
 
-from taskiq_postgresql.abc.query import Column, PrimaryKeyColumn
-from taskiq_postgresql.drivers import _psqlpy, _psqlpy_port
+from taskiq_postgresql.core.port.hold import HandleHold, ListenHold
+from taskiq_postgresql.core.sql.identifier import as_identifier
+from taskiq_postgresql.core.stores.port_calls import PortLink
+from taskiq_postgresql.drivers import _psqlpy_port
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from tests.helpers import word
-from tests.unit.test_port_facades import (
+from tests.unit.port_stands import (
     FakePsqlpyListener,
     FakePsqlpyPool,
     _install_psqlpy,
@@ -33,6 +34,7 @@ from tests.unit.test_port_facades import (
 pytestmark = pytest.mark.anyio
 
 DSN = "postgresql://user@localhost/db"
+CHANNEL = as_identifier("channel", what="channel name")
 SOON = 0.3
 # The LISTEN of the start and the first probe.
 PROBES_THAT_ANSWER = 2
@@ -76,10 +78,10 @@ class EndingListener(FakePsqlpyListener):
 
 
 class Stand:
-    """The psqlpy facades on stand-ins."""
+    """The psqlpy adapter on stand-ins."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.pools, self.connections = _install_psqlpy(monkeypatch, _psqlpy)
+        self.pools, self.connections = _install_psqlpy(monkeypatch)
         self.monkeypatch = monkeypatch
         self.fail: Optional[Exception] = None
         self.wait: Optional[asyncio.Event] = None
@@ -111,20 +113,29 @@ class Stand:
 
         self.monkeypatch.setattr(_psqlpy_port, "ConnectionPool", make)
 
-    def query(self, dsn: str = DSN, **options: Any) -> Any:
-        """Build the query facade."""
-        key = PrimaryKeyColumn()
-        return _psqlpy.PsqlpyDriver(
-            dsn,
-            "t",
-            columns=[key, Column("v", "TEXT")],
-            primary_key=key,
-            **options,
-        )
+    def hold(self, dsn: str = DSN, **options: Any) -> HandleHold:
+        """Build the hold of a store's handle."""
+        return HandleHold(_psqlpy_port.PsqlpyDriver(**options), dsn)
 
-    def listen(self, dsn: str = DSN, **options: Any) -> Any:
-        """Build the listen facade."""
-        return _psqlpy.PsqlpyListenDriver(dsn, "channel", **options)
+    def listen(
+        self,
+        dsn: str = DSN,
+        probe: Optional[float] = None,
+        **options: Any,
+    ) -> ListenHold:
+        """
+        Build the hold of a listener.
+
+        Args:
+            dsn: the connection string.
+            probe: seconds the first ``LISTEN`` may take; none by default.
+            **options: the options of the listener's pool.
+        """
+        adapter = _psqlpy_port.PsqlpyDriver(
+            listen_options=options,
+            listen_probe_timeout=probe,
+        )
+        return ListenHold(adapter, dsn)
 
 
 @pytest.fixture
@@ -136,28 +147,22 @@ def stand(monkeypatch: pytest.MonkeyPatch) -> Stand:
 
 
 async def test_when_psqlpy_refuses_an_option__then_its_error_is_kept() -> None:
-    driver = _psqlpy.PsqlpyDriver(
-        DSN,
-        "t",
-        columns=[PrimaryKeyColumn()],
-        primary_key=PrimaryKeyColumn(),
-        max_db_pool_size=0,
-    )
+    hold = HandleHold(_psqlpy_port.PsqlpyDriver(max_db_pool_size=0), DSN)
 
     with pytest.raises(Exception, match="Maximum database pool size") as raised:
-        await driver.__aenter__()
+        await hold.enter(None)
 
     assert not isinstance(raised.value, DatabaseConnectionError)
-    assert driver.pool is None
-    assert driver._hold.handle is None
-    driver.connection_kwargs.update(max_db_pool_size=2)
-    async with driver:
-        assert driver.pool is not None
-    await driver.on_shutdown()
-    assert driver.pool is None
+    assert hold.current_pool() is None
+    assert hold.handle is None
+    retry = HandleHold(_psqlpy_port.PsqlpyDriver(max_db_pool_size=2), DSN)
+    await retry.enter(None)
+    assert retry.current_pool() is not None
+    await retry.release(None)
+    assert retry.current_pool() is None
 
 
-# The errors raised inside the block of connection().
+# The errors raised inside the block of the handle's connection().
 
 
 async def test_an_error_inside_the_block__is_a_connection_error_without_the_string(
@@ -165,11 +170,12 @@ async def test_an_error_inside_the_block__is_a_connection_error_without_the_stri
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    driver = stand.query(dsn)
+    hold = stand.hold(dsn)
+    handle, _ = await hold.enter(None)
     failed = ConnectionExecuteError(f"connection to {dsn} as {password} refused")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             raise failed
 
     error = raised.value
@@ -182,52 +188,55 @@ async def test_an_error_inside_the_block__is_a_connection_error_without_the_stri
     for text in (str(error), repr(error), *map(str, error.args)):
         assert password not in text
         assert dsn not in text
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_an_error_that_is_not_the_drivers__is_converted_the_same_way(
     stand: Stand,
 ) -> None:
-    driver = stand.query()
+    hold = stand.hold()
+    handle, _ = await hold.enter(None)
 
     with pytest.raises(DatabaseConnectionError, match="not a number") as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             msg = "not a number"
             raise ValueError(msg)
 
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__ is True
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_a_timeout_inside_the_block__is_converted_like_any_other_error(
     stand: Stand,
 ) -> None:
-    driver = stand.query()
+    hold = stand.hold()
+    handle, _ = await hold.enter(None)
 
     # psqlpy has no deadline of its own to tell apart, so, as always, one that
     # reaches the block is an error of the connection.
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             raise asyncio.TimeoutError
 
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__ is True
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_an_error_that_is_already_a_connection_error__passes_through_unchanged(
     stand: Stand,
 ) -> None:
-    driver = stand.query()
+    hold = stand.hold()
+    handle, _ = await hold.enter(None)
     failed = DatabaseConnectionError("already redacted")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             raise failed
 
     assert raised.value is failed
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_when_the_pool_cannot_lend__then_the_error_is_redacted_and_not_chained(
@@ -236,40 +245,50 @@ async def test_when_the_pool_cannot_lend__then_the_error_is_redacted_and_not_cha
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
     stand.fail = ConnectionExecuteError(f"timeout reaching {dsn} as {password}")
-    driver = stand.query(dsn)
+    hold = stand.hold(dsn)
+    handle, _ = await hold.enter(None)
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        async with driver, driver.connection():
+        async with handle.connection(timeout=None):
             pass
 
     assert str(raised.value) == "timeout reaching <connection string> as ***"
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
-    await driver.on_shutdown()
+    await hold.release(None)
 
 
 async def test_the_wait_for_a_connection_has_no_deadline(stand: Stand) -> None:
     stand.wait = asyncio.Event()
-    driver = stand.query()
-    driver.query_timeout = 0.05
+    adapter = _psqlpy_port.PsqlpyDriver()
+    link = PortLink(lambda: adapter, DSN)
+    link.query_timeout = 0.05
 
     async def borrow() -> object:
-        async with driver.connection() as connection:
-            return connection
+        handle, _ = await link.port_handle()
+        async with handle.connection(timeout=link.port_lease_timeout) as connection:
+            # The port's connection wraps the one the pool lent.
+            return connection._native  # type: ignore[attr-defined]
 
-    async with driver:
-        borrowing = asyncio.create_task(borrow())
-        done, _ = await asyncio.wait({borrowing}, timeout=SOON)
-        # Well past query_timeout, and still waiting: psqlpy's acquire has no
-        # deadline, so the facade does not add one.
-        assert not done
-        # The control: the same borrow ends once the pool has a connection.
-        stand.wait.set()
-        assert await asyncio.wait_for(borrowing, SOON) is stand.pools.made[0].lent[0]
-    await driver.on_shutdown()
+    borrowing = asyncio.create_task(borrow())
+    done, _ = await asyncio.wait({borrowing}, timeout=SOON)
+    # Well past query_timeout, and still waiting: psqlpy's acquire has no
+    # deadline, so the link does not add one.
+    assert not done
+    assert link.port_lease_timeout is None
+    # The control: the same borrow ends once the pool has a connection.
+    stand.wait.set()
+    assert await asyncio.wait_for(borrowing, SOON) is stand.pools.made[0].lent[0]
+    await link.release()
 
 
-# The pool and the listener of the listen facade.
+def native_listener(hold: ListenHold) -> Optional[Any]:
+    """The psqlpy listener of ``hold``, or ``None`` while it is not open."""
+    # An attribute of the adapter's listener, outside the Listener protocol.
+    return getattr(hold.listener, "native_listener", None)
+
+
+# The pool and the listener of the listen hold.
 
 
 @pytest.mark.parametrize(
@@ -285,18 +304,18 @@ async def test_when_the_pool_cannot_be_built__then_the_error_is_redacted_unchain
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    driver = stand.listen(dsn)
+    hold = stand.listen(dsn)
     stand.refuse_pools(make_error(f"refused {dsn} as {password}"))
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.on_startup()
+        await hold.start(CHANNEL, None)
 
     assert type(raised.value) is DatabaseConnectionError
     assert str(raised.value) == "refused <connection string> as ***"
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
-    assert driver.connection is None
-    await driver.on_shutdown()
+    assert hold.native_connection() is None
+    await hold.stop(None)
 
 
 async def test_when_the_listener_fails_to_start__then_the_pool_is_closed_and_redacted(
@@ -304,44 +323,42 @@ async def test_when_the_listener_fails_to_start__then_the_pool_is_closed_and_red
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    driver = stand.listen(dsn)
+    hold = stand.listen(dsn)
     stand.connections.fail_listen = ConnectionExecuteError(f"{dsn} as {password}")
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await driver.on_startup()
+        await hold.start(CHANNEL, None)
 
     assert str(raised.value) == "<connection string> as ***"
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     assert stand.connections.made[0].is_closed()
-    assert driver.connection is None
+    assert hold.native_connection() is None
 
 
 async def test_the_connection_is_the_pool_of_the_listener(stand: Stand) -> None:
-    driver = stand.listen()
+    hold = stand.listen()
 
-    await driver.on_startup()
+    await hold.start(CHANNEL, None)
 
-    assert driver.connection is stand.connections.made[0]
-    await driver.on_shutdown()
-    assert driver.connection is None
+    assert hold.native_connection() is stand.connections.made[0]
+    await hold.stop(None)
+    assert hold.native_connection() is None
     assert stand.connections.made[0].is_closed()
 
 
 async def test_the_listener_is_the_psqlpy_listener_and_read_only(
     stand: Stand,
 ) -> None:
-    driver = stand.listen()
-    assert driver.listener is None
-    with pytest.raises(AttributeError):
-        driver.listener = object()
+    hold = stand.listen()
+    assert native_listener(hold) is None
 
-    await driver.on_startup()
+    await hold.start(CHANNEL, None)
 
-    assert isinstance(driver.listener, FakePsqlpyListener)
-    assert driver.listener.pool is driver.connection
-    await driver.on_shutdown()
-    assert driver.listener is None
+    assert isinstance(native_listener(hold), FakePsqlpyListener)
+    assert native_listener(hold).pool is hold.native_connection()
+    await hold.stop(None)
+    assert native_listener(hold) is None
 
 
 # The end of the listener, as the iterator tells it.
@@ -354,44 +371,49 @@ async def test_when_the_server_ends_the_connection__then_iterating_raises_redact
     dsn = f"postgresql://u:{password}@localhost/d"
     stand.ends = True
     stand.ending = ConnectionExecuteError(f"terminated {dsn} as {password}")
-    driver = stand.listen(dsn)
-    await driver.on_startup()
+    hold = stand.listen(dsn)
+    await hold.start(CHANNEL, None)
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await asyncio.wait_for(driver.__aiter__().__anext__(), SOON)
+        await asyncio.wait_for(
+            hold.payloads(interval=None, timeout=None).__anext__(), SOON
+        )
 
     assert type(raised.value) is DatabaseConnectionError
     assert str(raised.value) == "terminated <connection string> as ***"
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
-    await driver.on_shutdown()
+    await hold.stop(None)
 
 
 async def test_when_the_listener_just_ends__then_iterating_raises_a_connection_error(
     stand: Stand,
 ) -> None:
     stand.ends = True
-    driver = stand.listen()
-    await driver.on_startup()
+    hold = stand.listen()
+    await hold.start(CHANNEL, None)
 
     with pytest.raises(DatabaseConnectionError, match="LISTEN connection was closed"):
-        await asyncio.wait_for(driver.__aiter__().__anext__(), SOON)
+        await asyncio.wait_for(
+            hold.payloads(interval=None, timeout=None).__anext__(), SOON
+        )
 
-    await driver.on_shutdown()
+    await hold.stop(None)
 
 
 async def test_when_it_is_shut_down__then_a_running_iteration_ends_at_once(
     stand: Stand,
 ) -> None:
-    driver = stand.listen()
+    hold = stand.listen()
+    await hold.start(CHANNEL, None)
     # A quiet connection: the iteration would wait for an hour.
-    driver.health_check_interval = 3600.0
-    await driver.on_startup()
-    iterating = asyncio.create_task(driver.__aiter__().__anext__())
+    iterating = asyncio.create_task(
+        hold.payloads(interval=3600.0, timeout=None).__anext__(),
+    )
     await asyncio.sleep(0.05)
     assert not iterating.done()
 
-    await driver.on_shutdown()
+    await hold.stop(None)
 
     with pytest.raises(DatabaseConnectionError):
         await asyncio.wait_for(iterating, SOON)
@@ -402,9 +424,7 @@ async def test_when_it_is_quiet__then_the_listener_is_probed_on_its_own_connecti
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    driver = stand.listen(dsn)
-    driver.health_check_interval = 0.02
-    driver.query_timeout = 1.0
+    hold = stand.listen(dsn, probe=1.0)
     probes: list[str] = []
 
     async def execute(self: FakePsqlpyListener, text: str) -> None:
@@ -416,10 +436,13 @@ async def test_when_it_is_quiet__then_the_listener_is_probed_on_its_own_connecti
             raise ConnectionExecuteError(msg)
 
     stand.monkeypatch.setattr(FakePsqlpyListener, "execute", execute)
-    await driver.on_startup()
+    await hold.start(CHANNEL, 1.0)
 
     with pytest.raises(DatabaseConnectionError) as raised:
-        await asyncio.wait_for(driver.__aiter__().__anext__(), SOON * 10)
+        await asyncio.wait_for(
+            hold.payloads(interval=0.02, timeout=1.0).__anext__(),
+            SOON * 10,
+        )
 
     assert str(raised.value).startswith("the LISTEN connection failed its health check")
     for text in (str(raised.value), repr(raised.value), *map(str, raised.value.args)):
@@ -429,10 +452,10 @@ async def test_when_it_is_quiet__then_the_listener_is_probed_on_its_own_connecti
     assert len(probes) == PROBES_THAT_ANSWER + 1
     assert len(set(probes)) == 1
     assert stand.connections.made[0].is_closed()
-    await driver.on_shutdown()
+    await hold.stop(1.0)
 
 
-# The first LISTEN of the listen facade.
+# The first LISTEN of the listen hold.
 
 
 async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time(
@@ -440,8 +463,8 @@ async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time
 ) -> None:
     password = word()
     dsn = f"postgresql://u:{password}@localhost/d"
-    driver = stand.listen(dsn)
-    driver.query_timeout = 0.05
+    # The deadline of the first LISTEN, which the driver was given.
+    hold = stand.listen(dsn, probe=0.05)
     never = asyncio.Event()
 
     async def execute(self: FakePsqlpyListener, text: str) -> None:
@@ -451,9 +474,9 @@ async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time
 
     started = asyncio.get_running_loop().time()
     with pytest.raises(DatabaseConnectionError) as raised:
-        # The outer bound only keeps a facade without a deadline from hanging
+        # The outer bound only keeps a hold without a deadline from hanging
         # the test; it is not the deadline under test.
-        await asyncio.wait_for(driver.on_startup(), SOON * 10)
+        await asyncio.wait_for(hold.start(CHANNEL, 0.05), SOON * 10)
     elapsed = asyncio.get_running_loop().time() - started
 
     assert elapsed < SOON
@@ -465,9 +488,9 @@ async def test_when_the_first_listen_gets_no_answer__then_it_is_given_up_in_time
     assert raised.value.__context__ is None
     (pool,) = stand.connections.made
     assert pool.is_closed()
-    assert driver.connection is None
-    assert driver._hold._handle is None
-    await driver.on_shutdown()
+    assert hold.native_connection() is None
+    assert hold._handle is None
+    await hold.stop(None)
 
 
 def record_listeners(stand: Stand) -> list[FakePsqlpyListener]:
@@ -488,7 +511,7 @@ async def test_when_the_first_listen_fails__then_the_started_listener_is_shut_do
     stand: Stand,
 ) -> None:
     made = record_listeners(stand)
-    driver = stand.listen()
+    hold = stand.listen()
 
     async def execute(self: FakePsqlpyListener, text: str) -> None:
         msg = "the probe failed"
@@ -497,21 +520,21 @@ async def test_when_the_first_listen_fails__then_the_started_listener_is_shut_do
     stand.monkeypatch.setattr(FakePsqlpyListener, "execute", execute)
 
     with pytest.raises(DatabaseConnectionError, match="the probe failed"):
-        await driver.on_startup()
+        await hold.start(CHANNEL, None)
 
     # Its connection is not the pool's to close: a listener left running keeps
     # it open until it is collected.
     (native,) = made
     assert native.shut_down
     assert stand.connections.made[0].is_closed()
-    assert driver.listener is None
+    assert native_listener(hold) is None
 
 
 async def test_when_the_start_is_cancelled__then_the_started_listener_is_shut_down(
     stand: Stand,
 ) -> None:
     made = record_listeners(stand)
-    driver = stand.listen()
+    hold = stand.listen()
     never = asyncio.Event()
 
     async def execute(self: FakePsqlpyListener, text: str) -> None:
@@ -520,19 +543,19 @@ async def test_when_the_start_is_cancelled__then_the_started_listener_is_shut_do
     stand.monkeypatch.setattr(FakePsqlpyListener, "execute", execute)
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(driver.on_startup(), 0.05)
+        await asyncio.wait_for(hold.start(CHANNEL, None), 0.05)
 
     (native,) = made
     assert native.shut_down
     assert stand.connections.made[0].is_closed()
-    assert driver.listener is None
+    assert native_listener(hold) is None
 
 
 async def test_when_the_native_startup_fails__then_the_listener_is_shut_down(
     stand: Stand,
 ) -> None:
     made = record_listeners(stand)
-    driver = stand.listen()
+    hold = stand.listen()
 
     async def startup(self: FakePsqlpyListener) -> None:
         msg = "the startup failed"
@@ -541,7 +564,7 @@ async def test_when_the_native_startup_fails__then_the_listener_is_shut_down(
     stand.monkeypatch.setattr(FakePsqlpyListener, "startup", startup)
 
     with pytest.raises(DatabaseConnectionError, match="the startup failed") as raised:
-        await driver.on_startup()
+        await hold.start(CHANNEL, None)
 
     # The listener exists before its startup returns: a failure in between
     # must not leave it to be collected with its connection open.
@@ -550,14 +573,14 @@ async def test_when_the_native_startup_fails__then_the_listener_is_shut_down(
     assert type(raised.value) is DatabaseConnectionError
     assert raised.value.__context__ is None
     assert stand.connections.made[0].is_closed()
-    assert driver.listener is None
+    assert native_listener(hold) is None
 
 
 async def test_when_the_native_startup_is_cancelled__then_the_listener_is_shut_down(
     stand: Stand,
 ) -> None:
     made = record_listeners(stand)
-    driver = stand.listen()
+    hold = stand.listen()
     never = asyncio.Event()
 
     async def startup(self: FakePsqlpyListener) -> None:
@@ -566,22 +589,23 @@ async def test_when_the_native_startup_is_cancelled__then_the_listener_is_shut_d
     stand.monkeypatch.setattr(FakePsqlpyListener, "startup", startup)
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(driver.on_startup(), 0.05)
+        await asyncio.wait_for(hold.start(CHANNEL, None), 0.05)
 
     (native,) = made
     assert native.shut_down
     assert stand.connections.made[0].is_closed()
-    assert driver.listener is None
+    assert native_listener(hold) is None
 
 
 async def test_when_there_is_no_query_timeout__then_the_first_listen_waits(
     stand: Stand,
 ) -> None:
     stand.connections.hold_listen = asyncio.Event()
-    driver = stand.listen()
+    # No deadline, asked for: the default of a driver is 30 seconds.
+    hold = stand.listen(probe=None)
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(driver.on_startup(), 0.1)
+        await asyncio.wait_for(hold.start(CHANNEL, None), 0.1)
 
     assert stand.connections.made[0].is_closed()
-    assert driver.connection is None
+    assert hold.native_connection() is None

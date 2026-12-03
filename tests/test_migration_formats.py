@@ -153,6 +153,25 @@ def test_a_name_two_packages_register_is_refused(
     assert available_formats().count("tables") == 1
 
 
+def test_a_non_bundled_name_this_package_and_another_declare_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The distribution's name is claimable, so it decides nothing: only the
+    # bundled table does.
+    register(
+        monkeypatch,
+        FakeEntryPoint(
+            "tables", never_loaded, dist=FakeDistribution("taskiq-postgresql")
+        ),
+        FakeEntryPoint("tables", never_loaded, dist=FakeDistribution("acme-tables")),
+    )
+
+    with pytest.raises(AmbiguousMigrationFormatError) as ambiguous:
+        load_format("tables")
+
+    assert ambiguous.value.distributions == ("acme-tables", "taskiq-postgresql")
+
+
 def test_the_package_s_own_format_wins_over_the_same_name_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -2,10 +2,8 @@
 Every data operation of the three components, with the literal values it returns.
 
 The expected values are the ones the components return today, on each driver.
-Each test runs once per way the operation reaches the database: ``port`` is the
-current way of the stores, and ``today`` pins the legacy query-driver way by
-giving the driver instance its own ``select``. Both ways must give the same
-values, so the assertions never follow a change of path.
+Each test runs once per way the operation reaches the database; the stores have
+one way left, ``port``, and the assertions never follow a change of it.
 """
 
 import asyncio
@@ -22,7 +20,7 @@ from taskiq_postgresql.broker import PostgresqlBroker
 from taskiq_postgresql.exceptions import ResultIsMissingError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from tests.helpers import fetch_on_server
+from tests.helpers import fetch_on_server, notified
 
 pytestmark = pytest.mark.anyio
 
@@ -31,19 +29,15 @@ LISTEN_WAIT = 10.0
 EXECUTION_TIME = 1.5
 
 
-@pytest.fixture(params=["port", "today"])
+@pytest.fixture(params=["port"])
 def path(request: pytest.FixtureRequest) -> str:
     """The way an operation reaches the database."""
     return request.param
 
 
 def on_path(component: Any, path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``component`` use the way ``path`` names."""
-    if path == "today":
-        # An instance attribute that names the class's own method: the legacy
-        # path, and a mark a store can read to know it was asked for.
-        monkeypatch.setattr(component.driver, "select", component.driver.select)
-        assert "select" in vars(component.driver)
+    """Make ``component`` use the way ``path`` names: only the port is left."""
+    assert path == "port"
 
 
 def message(payload: bytes, **labels: str) -> BrokerMessage:
@@ -84,21 +78,19 @@ async def test_broker_kick__stores_the_message_and_notifies_its_id(
     on_path(broker, path, monkeypatch)
     sent = message(b"kicked", label="value")
 
-    await broker.kick(sent)
+    async with notified(broker.dsn, broker.channel_name) as notifications:
+        await broker.kick(sent)
 
-    assert await stored(broker) == [
-        (
-            str(uuid.UUID(sent.task_id)),
-            "characterized_task",
-            b"kicked",
-            {"label": "value"},
-        ),
-    ]
-    # The first row of a new table has id 1, and the NOTIFY carries it as text.
-    payload = await asyncio.wait_for(
-        anext(aiter(broker.listen_driver)),
-        LISTEN_WAIT,
-    )
+        assert await stored(broker) == [
+            (
+                str(uuid.UUID(sent.task_id)),
+                "characterized_task",
+                b"kicked",
+                {"label": "value"},
+            ),
+        ]
+        # The first row of a new table has id 1, and the NOTIFY carries it as text.
+        payload = await asyncio.wait_for(notifications.get(), LISTEN_WAIT)
     assert payload == "1"
 
 
@@ -110,11 +102,14 @@ async def test_broker_kick__a_delayed_message_is_stored_without_a_notify(
     on_path(broker, path, monkeypatch)
     sent = message(b"later", delay="60")
 
-    await broker.kick(sent)
+    async with notified(broker.dsn, broker.channel_name) as notifications:
+        await broker.kick(sent)
 
-    assert [row[2:] for row in await stored(broker)] == [(b"later", {"delay": "60"})]
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(anext(aiter(broker.listen_driver)), 0.5)
+        assert [row[2:] for row in await stored(broker)] == [
+            (b"later", {"delay": "60"}),
+        ]
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(notifications.get(), 0.5)
 
 
 async def test_broker_claim_by_id__returns_the_message_once(

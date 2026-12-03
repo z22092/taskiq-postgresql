@@ -4,69 +4,38 @@ import datetime as dt
 import json
 import uuid
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 
 from taskiq_postgresql.core.port.codec import binds, rows
 from taskiq_postgresql.core.sql import ParamType, Statement
-from taskiq_postgresql.core.sql.catalog import Column
-from taskiq_postgresql.drivers._params import (
-    decode_value,
-    encode_params,
-    encode_value,
-)
+from taskiq_postgresql.drivers._params import decode_value, encode_value
 
-SQL_TYPE = {
-    ParamType.TEXT: "TEXT",
-    ParamType.INT8: "BIGINT",
-    ParamType.JSONB: "JSONB",
-    ParamType.UUID: "UUID",
-    ParamType.BYTEA: "BYTEA",
-    ParamType.TIMESTAMPTZ: "TIMESTAMPTZ",
-}
 NOW = dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone.utc)
 TASK_ID = uuid.uuid4()
 
 
 def _psqlpy_encode() -> Callable[[object, ParamType], object]:
     pytest.importorskip("psqlpy")
-    from taskiq_postgresql.drivers._psqlpy import (  # noqa: PLC0415
+    from taskiq_postgresql.drivers._psqlpy_port import (  # noqa: PLC0415
         encode_psqlpy_value,
     )
 
     return encode_psqlpy_value
 
 
-def _psqlpy_params() -> Callable[..., Any]:
-    pytest.importorskip("psqlpy")
-    from taskiq_postgresql.drivers._psqlpy import (  # noqa: PLC0415
-        encode_psqlpy_params,
-    )
-
-    return encode_psqlpy_params
-
-
 @pytest.mark.parametrize(
     ("type_", "value"),
     [
-        (ParamType.JSONB, {"a": 1}),
         (ParamType.JSONB, '{"a": 1}'),
-        (ParamType.UUID, TASK_ID),
         (ParamType.UUID, "plain text"),
-        (ParamType.TEXT, "x"),
-        (ParamType.INT8, 7),
-        (ParamType.TIMESTAMPTZ, NOW),
-        (ParamType.BYTEA, b"\x00\x01"),
     ],
 )
-def test_encode_equals_what_encode_params_does_for_one_column(
+def test_a_text_for_a_json_or_uuid_column_passes_through(
     type_: ParamType,
     value: object,
 ) -> None:
-    column = Column("c", SQL_TYPE[type_])
-
-    assert encode_value(value, type_) == encode_params([column], [value])[0]
+    assert encode_value(value, type_) is value
 
 
 def test_jsonb_dict_becomes_json_text() -> None:
@@ -104,28 +73,6 @@ def test_psqlpy_wraps_json_in_jsonb() -> None:
 
 def test_psqlpy_uuid_is_a_uuid() -> None:
     assert _psqlpy_encode()(str(TASK_ID), ParamType.UUID) == TASK_ID
-
-
-@pytest.mark.parametrize(
-    ("type_", "value"),
-    [
-        (ParamType.JSONB, {"a": 1}),
-        (ParamType.JSONB, '{"a": 1}'),
-        (ParamType.UUID, str(TASK_ID)),
-        (ParamType.TEXT, "x"),
-    ],
-)
-def test_psqlpy_encode_equals_what_encode_psqlpy_params_does(
-    type_: ParamType,
-    value: object,
-) -> None:
-    column = Column("c", SQL_TYPE[type_])
-    expected = _psqlpy_params()([column], [value])[0]
-    got = _psqlpy_encode()(value, type_)
-
-    assert type(got) is type(expected)
-    if type_ is not ParamType.JSONB:
-        assert got == expected
 
 
 @pytest.mark.parametrize("raw", [b"ab", memoryview(b"ab"), bytearray(b"ab")])

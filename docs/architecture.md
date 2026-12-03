@@ -17,8 +17,9 @@ without pickle in
 
 ## Components
 
-Three classes implement taskiq's extension points. Each builds its own driver
-at construction, so creating one never opens a connection.
+Three classes implement taskiq's extension points. Each takes its driver at
+construction, by name or as an instance, so creating one never opens a
+connection.
 
 | Component | Module | taskiq base | Table (default name) |
 |---|---|---|---|
@@ -28,63 +29,92 @@ at construction, so creating one never opens a connection.
 
 A component does not call its driver directly: it holds a store from
 `taskiq_postgresql/core/stores/` (`MessageStore`, `ResultStore`,
-`ScheduleStore`), which calls the `QueryDriver`. The layers are component,
-store, driver. Each component has its own `SchemaStore`, which keeps the
-component's `TableDeclaration` and runs its driver's startup and shutdown;
-`build_driver` makes the driver from that declaration. The CLI and
+`ScheduleStore`), which sends each statement through the driver port. The
+layers are component, store, driver. Each component has its own `SchemaStore`,
+which keeps the component's `TableDeclaration` and starts, migrates and closes
+its driver; `resolve_driver` makes or returns the driver. The CLI and
 `migrations.py` reach the component's `SchemaStore` through `schema_store`, so
 they too never read `component.driver`. A test that reads the source keeps the
 boundary.
 
 Every component takes a `dsn` (a string, or a callable returning one) and a
-`driver` name. The DSN helpers live in `utils/dsn.py`: `require_dsn` rejects
-`None`, an empty or blank string, or a value that is neither a string nor a
-callable with `TypeError` at construction. A callable is resolved once, by
-`startup()` (`resolve_dsn`), which hands the string to every driver of the
-component; until then the drivers hold an empty connection string
-(`dsn_before_startup`) and refuse to connect. The broker also builds a listen
-driver for `LISTEN`.
+`driver`: a name, or an instance of a driver class. The DSN helpers live in
+`utils/dsn.py`: `require_dsn` rejects `None`, an empty or blank string, or a
+value that is neither a string nor a callable with `TypeError` at construction.
+A callable is resolved once, by `startup()` (`resolve_dsn`), which hands the
+string to the store; until then the store holds an empty connection string
+(`dsn_before_startup`) and refuses to connect. The broker's store also holds a
+second handle of the same driver for `LISTEN`.
 
-## Driver abstraction
+## Drivers
 
-`taskiq_postgresql/abc/driver.py` defines the two interfaces:
+`driver=` takes a name or an instance. `resolve_driver`
+(`core/stores/schema.py`) sends a name to the registry and calls the factory it
+returns with the component's options: the result backend and the scheduler
+source pass their `**connect_kwargs`; the broker passes `connection_kwargs` as
+the pool options and as `listen_options`, the options of the `LISTEN`
+connection, and, to the bundled psqlpy and psycopg only, its `query_timeout` as
+`listen_probe_timeout`, the deadline of the first `LISTEN`. An instance is
+used as it is, with no copy, so it carries its own options (and its own
+`listen_probe_timeout`, 30 seconds by default for psqlpy and psycopg). Its
+`LISTEN` connection takes the connection options of its pool (every option but
+the ones that exist for the pool alone) unless it was given `listen_options`,
+which replace them whole. Two components given one instance and one connection
+string share its handle.
+The same function refuses an instance given together with connection
+options, a class where an instance belongs, any other type, and a plugin
+whose factory returns something that is not a driver, each with a `TypeError`
+that names the component (and the plugin) and quotes no option. The broker
+refuses a `connection_kwargs` key it sets itself (`listen_options`, and
+`listen_probe_timeout` for psqlpy and psycopg), naming the key.
 
-- `QueryDriver` holds the table definition (primary key, columns,
-  `created_at`, index columns, and the `added_columns` and `added_indexes`
-  that `on_startup` adds to a table that may already exist) and one builder
-  per statement from `core/sql/catalog/`, created in its `__init__`. Drivers
-  implement `insert`, `insert_or_update`, `delete`, `fetch_row`,
-  `delete_by_date`, `select`, `exists`, `execute`, `on_startup` and
-  `on_shutdown`. `fetch_row(query, *values)` runs a query its caller built
-  and returns the first row as a `dict`, or `None`; the broker runs its claims
-  through it. Every query method enters `async with driver`, which creates the
-  connection pool on first use; `on_shutdown` closes it, and does nothing when
-  no query ever created it or a previous call closed it. The `query_timeout`
-  attribute (seconds; `None`, the default, waits for as long as it takes) is
-  set by the broker on its own driver. asyncpg and psycopg bound `fetch_row`
-  and `on_shutdown` by it, and `fetch_row` raises `asyncio.TimeoutError` when
-  it runs out, at most `ABORT_WAIT` (1 second, `core/port/deadlines.py`) after
-  `query_timeout`. psqlpy does not bound its claims, since it can neither cancel
-  a query on the server nor drop one pooled connection; its close returns at
-  once.
-- `ListenDriver` owns the connection that listens on the channel (for psqlpy,
-  a pool listener). Iterating it (`async for`) yields the payload of each
-  `NOTIFY` unparsed, as the `str` the server sent, and ends or raises when
-  the connection is lost. The broker reopens a lost connection by calling
-  `on_shutdown()` and then `on_startup()`, so both must work any number of
-  times. The broker also sets its `health_check_interval` and `query_timeout`
-  attributes (`None` by default: no check, no bound). The bundled drivers
-  then check a connection that stayed silent for `health_check_interval`
-  seconds (psycopg: every `health_check_interval` seconds) by sending the same
-  `LISTEN` again (`check_listen` in `core/port/health.py`); with no answer
-  within `query_timeout`, they close the connection and the iterator raises
-  `DatabaseConnectionError`.
+The registry (`core/registry.py`) finds a driver by exact name. A bundled name
+(`asyncpg`, `psqlpy`, `psycopg`) resolves from a table inside the package
+(`BUNDLED`, which a test keeps equal to the entry points of `pyproject.toml`)
+before any entry point is read, so no installed package can replace it. Any
+other name loads only the entry point with that name from the
+`taskiq_postgresql.drivers` group, and a name two installed packages register
+raises `AmbiguousDriverError`; a name nobody registers raises
+`UnknownDriverError`, a `LookupError` and a `ValueError` that lists the names
+available. A name that differs from a bundled one only by case is refused the
+same way, with the bundled spelling in the message and no entry point loaded;
+a value that looks like a connection string is refused without being quoted
+anywhere in the error. A bundled driver whose extra is missing raises `ImportError`
+naming `taskiq-postgresql[<driver>]`. `drivers/__init__.py` exports
+`AsyncpgDriver`, `PsqlpyDriver` and `PsycopgDriver`, which a module
+`__getattr__` loads through the registry on first use, so importing the
+package imports no driver. The migration formats use the same `Registry`, with
+the group `taskiq_postgresql.migration_formats`. A plugin runs in the worker
+with its full rights: the registry narrows which code a name loads and does
+not isolate it.
 
-`utils/get_db_driver.py` and `utils/get_db_listen_driver.py` map the `driver`
-name to a class. `drivers/__init__.py` imports a driver module only when
-`utils/libs_available.py` finds its library, so a missing extra raises
-`ImportError` naming `taskiq-postgresql[<driver>]`, and an unknown name raises
-`ValueError`.
+A driver is the port's `Driver` and nothing else: it holds no table, no
+columns and no SQL. Each store sends the statements of the catalog through
+it, with the values to bind.
+
+A store holds its handle through `HandleHold` (`core/port/hold.py`), and the
+broker's `LISTEN` connection through `ListenHold`, which takes a handle of its
+own from the same driver, so the store's pool and the `LISTEN` connection are
+released one by one and the last release closes the pool. `MessageStore`
+owns the `LISTEN` connection: `listen_start` connects and subscribes, and
+returns once the subscription is in effect; `payloads()` yields the payload of
+each `NOTIFY` unparsed, as the `str` the server sent, and raises
+`DatabaseConnectionError` when the connection is lost; `listen_stop` closes
+it. The broker reopens a lost connection by calling `listen_stop()` and then
+`listen_start()`, so both must work any number of times. The bundled adapters
+check a connection that stayed silent for `health_check_interval` seconds
+(psycopg: every `health_check_interval` seconds) by sending the same `LISTEN`
+again (`check_listen` in `core/port/health.py`); with no answer within
+`query_timeout`, they close the connection and `payloads()` raises
+`DatabaseConnectionError`.
+
+The broker sets `query_timeout` on its store (seconds; the other components
+use none and wait for as long as it takes). A claim is bounded by it on asyncpg
+and psycopg, which can abort one connection: it raises `asyncio.TimeoutError`
+when it runs out, at most `ABORT_WAIT` (1 second, `core/port/deadlines.py`)
+after `query_timeout`. psqlpy does not bound its claims, since it can neither
+cancel a query on the server nor drop one pooled connection; its close returns
+at once.
 
 ### The driver port
 
@@ -103,35 +133,36 @@ idle), `errors.py` builds a connection error with neither the connection
 string nor its password in it and raises it outside the `except` block that
 caught the driver's error (`guarded` for one call, `redacting` for a block),
 `codec.py` applies a driver's `encode` and
-`decode` by the types of a `Statement`, and `facade.py` tells the exact
-facade class (`port_facade`, `port_of`) from a subclass or a swapped method.
+`decode` by the types of a `Statement`, and `hold.py` holds a handle for a
+store and for a listener.
 
 `Listener.receive(*, idle)` yields each payload, and `None` after `idle`
 seconds without one, so the health loop lives in the core and not in each
-driver. The port is internal in this release; its names and signatures may
-change without notice.
+driver. The port is the public contract of a third-party driver:
+`core/port/__init__.py` publishes `Driver`, `Handle`, `Connection`, `Listener`,
+`Capabilities` and `Row`, with the SQL types they mention, in `__all__`;
+`HandleBase`, `DriverBase` and `hold.py` are internal. A driver implements the
+protocols, never builds SQL, and registers a factory under the
+`taskiq_postgresql.drivers` entry-point group.
 
-Each driver has an adapter, `drivers/_asyncpg_port.py`,
-`drivers/_psycopg_port.py` and `drivers/_psqlpy_port.py`, and the facade
-classes of `drivers/_asyncpg.py`, `_psycopg.py` and `_psqlpy.py` run on its
-handle, through the holds and the two base classes of `drivers/_facade.py`
-(`PortQueryFacade` and `PortListenFacade`). The stores
-(`core/stores/`) have two paths. When `port_of(driver)` returns the driver, as
-it does for the exact facade class, they send each statement through
-`core/stores/port_calls.py` (`fetch_first`, `fetch_rows`,
-`execute_statement`) and run startup through `start_port`. A third-party
-driver, a subclass of a facade, or a facade with a method replaced on its
-class or instance keeps the path that calls the driver's own methods. A failed
-startup closes what it opened before it raises, on both paths.
+The three bundled drivers are adapters of the port: `AsyncpgDriver`
+(`drivers/_asyncpg_port.py`), `PsycopgDriver` (`drivers/_psycopg_port.py`) and
+`PsqlpyDriver` (`drivers/_psqlpy_port.py`). Their constructors take the options
+of the pool, `listen_options` for the connection of a listener (the
+pool's connection options when it is not given) and, for psqlpy and psycopg,
+`listen_probe_timeout`. The stores send each statement
+through `core/stores/port_calls.py` (`fetch_first`, `fetch_rows`,
+`execute_statement`) and run startup through `start_store`. A failed startup
+closes what it opened before it raises.
 
 ### The three drivers
 
-| | asyncpg (`drivers/_asyncpg.py`) | psqlpy (`drivers/_psqlpy.py`) | psycopg (`drivers/_psycopg.py`) |
+| | asyncpg (`drivers/_asyncpg_port.py`) | psqlpy (`drivers/_psqlpy_port.py`) | psycopg (`drivers/_psycopg_port.py`) |
 |---|---|---|---|
 | Pool | `asyncpg.create_pool` | `psqlpy.ConnectionPool` | `psycopg_pool.AsyncConnectionPool` with `AsyncRawCursor`, so `$n` placeholders work |
 | JSONB values | dict -> JSON text (`pydantic_core.to_json`) | wrapped in `psqlpy.extra_types.JSONB` (JSON text is parsed first) | dict -> JSON text (`pydantic_core.to_json`) |
 | UUID values | `UUID` -> hex text | text -> `uuid.UUID` | `UUID` -> hex text |
-| Listen | `asyncpg.connect` + `add_listener` callback into a queue; a termination listener ends the iteration when the connection closes | pool `listener()`; `add_callback` with a no-op registers the channel, `LISTEN <channel>` on the listener's connection subscribes before `on_startup()` returns (psqlpy sends its own only on the first read), and a task iterates the listener into a queue, then queues the error that ended it | autocommit connection, `LISTEN <channel>`, then `notifies(timeout=health_check_interval)` in rounds, with no notify handler |
+| Listen | `asyncpg.connect` + `add_listener` callback into a queue; a termination listener ends the iteration when the connection closes | pool `listener()`; `add_callback` with a no-op registers the channel, `LISTEN <channel>` on the listener's connection subscribes before the listener's `start()` returns (psqlpy sends its own only on the first read), and a task iterates the listener into a queue, then queues the error that ended it | autocommit connection, `LISTEN <channel>`, then `notifies(timeout=health_check_interval)` in rounds, with no notify handler |
 | Bounded waits (`query_timeout`) | `pool.acquire(timeout=...)`; `bounded` terminates the connection when a query runs out; a close that runs out aborts the connections (`terminate()`) | the startup `LISTEN`, the LISTEN health check and its close only | `bounded` shuts the connection's socket down, through a duplicate of its descriptor, when a query runs out, and the connection is closed afterwards; `pool.close(timeout=...)` |
 
 The broker is the only place a payload is parsed: `_read_notified_ids` in
@@ -140,15 +171,11 @@ not an integer from 1 to 2147483647, the range of the broker's `id` column,
 is logged, cut to its first 64 characters (`_payload_excerpt`) because any
 role that can connect can notify the channel, and skipped.
 
-On the port, each adapter shapes a bind by its `ParamType` (`encode_value` and
+Each adapter shapes a bind by its `ParamType` (`encode_value` and
 `decode_value` in `drivers/_params.py` for asyncpg and psycopg,
 `encode_psqlpy_value` in `drivers/_psqlpy_port.py`), and `binds` in
 `core/port/codec.py` pairs the values with the statement's parameters, so a
-count mismatch raises `ValueError` before anything reaches the server. The
-drivers' own methods, which the other path calls, shape their parameters with
-the shared `encode_params` in `drivers/_params.py` (asyncpg and psycopg) or
-`encode_psqlpy_params` (psqlpy), pairing columns and values with
-`zip(..., strict=True)`.
+count mismatch raises `ValueError` before anything reaches the server.
 
 ## SQL
 
@@ -156,8 +183,9 @@ the shared `encode_params` in `drivers/_params.py` (asyncpg and psycopg) or
 every DDL statement, row query, the `pg_notify` call, the `LISTEN` script and
 the catalog read, each as a `Statement` or `Script` that declares the type of
 its binds and result columns (`statement.py`). `abc/query.py` re-exports the
-builders for third-party drivers. No other module formats SQL, and a test that
-reads the source keeps it so.
+builders for code that imports them from there. No other module formats SQL,
+and a test that reads the source keeps it so. A driver never builds SQL either:
+the core hands it a `Statement` or a `Script` and the values to bind.
 
 Values are always bind parameters (`$1`, `$2`, ...). A table or channel name
 is checked by `Identifier` (`core/sql/identifier.py`, ADR 0008) when a
@@ -171,7 +199,7 @@ notification, a mixed-case channel included.
 
 ### Tables
 
-Created by `on_startup` only when the component gets `run_migrations=True`,
+Created at startup only when the component gets `run_migrations=True`,
 with `CREATE TABLE IF NOT EXISTS` and hash indexes. The broker's table then
 gets its `channel` and `not_before` columns and a btree index on them from
 `AddColumnsQuery` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, then `CREATE
@@ -188,11 +216,10 @@ pins the `CREATE TABLE` and hash index DDL below, and
 `tests/test_migrations.py::test_add_claim_columns_query_is_the_upgrade_sql` the
 added columns and their index.
 
-The three drivers' `on_startup` is one flow, `start_table` in
-`core/stores/startup.py` (a component starts it through its store, which calls
-`on_startup`); each driver lends it only its primitives, a `Session`
-(fetch one value, execute a statement or a script) on one pooled connection in
-one transaction. With `run_migrations` it first reads the catalog with the
+The startup of a table is one flow, `start_store` in `core/stores/startup.py`
+(a component starts it through its store), on one connection its handle lends:
+the catalog read, and with `run_migrations` the lock and the DDL in one
+transaction. With `run_migrations` it first reads the catalog with the
 comparison engine described below (`read_catalog`, then `plan_migration`); if
 no migration step is pending, it returns without a lock or DDL, so a role with
 only DML privileges can start. Otherwise it takes
@@ -206,22 +233,18 @@ the objects. The lock key stays the same across releases, so two versions in a
 rolling deploy also wait for each other. Then it logs a warning for each
 problem no step fixes, which `IF NOT EXISTS` skipped.
 
-Without `run_migrations`, `on_startup` runs the same catalog query through
-`fetch_row`, on the driver's own pool, and no DDL. A missing table or column,
+Without `run_migrations`, startup runs the same catalog query on a lent
+connection, and no DDL. A missing table or column,
 or a problem the components cannot work with, raises `SchemaNotReadyError`,
 which names the table, the steps, the missing columns and indexes, and, when
 a step is what is missing, the commands that run it (`HOW_TO_MIGRATE`); a
 missing index, or an index no step can fix, is logged as a warning. The flow
-describes the table from the driver's declaration and `QueryDriver.component_kind`
-(`table_schema(driver)`), which each component sets at construction and again
-in `startup()`. A driver no component owns cannot describe its table: without
-`run_migrations` it checks nothing, and with it it keeps the probe of the
-releases before the engine, `RelationsExistQuery`, and skips the lock and the
-DDL once its table and indexes exist.
+describes the table from the component's own declaration and its kind
+(`table_schema(component)`).
 
 `taskiq_postgresql/migrations.py` describes each table twice, from the same
 builders: as columns and indexes (`TableSchema`), and as the ordered
-statements `on_startup` runs (`MigrationStep`: step 1 is `CREATE TABLE` and
+statements startup runs (`MigrationStep`: step 1 is `CREATE TABLE` and
 its indexes; step 2 and later come from the declaration's ordered list of
 `DeclaredStep`: on the broker's table the added columns and their index, on the
 result backend's two steps (the `progress` column and the relaxed `result`,
@@ -268,8 +291,8 @@ its password, and when the driver could not read the string at all (asyncpg's
 `ValueError`, psqlpy's `ConnectionPoolBuildError`), the driver's message too,
 since it can quote any part of the string.
 `tests/test_migration_script.py` checks that the
-steps are the statements the drivers build for `on_startup` and that the
-script builds the catalog `on_startup` builds.
+steps are the statements the stores run at startup and that the
+script builds the catalog startup builds.
 
 The same module compares a database with that description. Each step also names
 what it creates (`MigrationStep.objects`, a `StepObjects`: whether it creates
@@ -378,13 +401,13 @@ row, progress included, when a result is read.
 | Operation | Builder | SQL shape |
 |---|---|---|
 | `PostgresqlBroker.kick` | `InsertQuery` | `INSERT ... (..., channel, not_before) VALUES ($1, ..., $5, NOW() + make_interval(secs => $6::double precision)) RETURNING id`, then `NOTIFY` when the message is due at once |
-| `PostgresqlBroker.listen`, sweep | `ClaimDueQuery`, run by `fetch_row` | `DELETE FROM ... WHERE id = (SELECT id ... WHERE channel = $1 AND not_before <= NOW() ORDER BY not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING message` |
-| `PostgresqlBroker.listen`, notified id | `ClaimByIdQuery`, run by `fetch_row` | `DELETE FROM ... WHERE id = $2 AND not_before <= NOW() AND (channel = $1 OR channel IS NULL) RETURNING message` |
+| `PostgresqlBroker.listen`, sweep | `ClaimDueQuery`, run by `fetch_first` | `DELETE FROM ... WHERE id = (SELECT id ... WHERE channel = $1 AND not_before <= NOW() ORDER BY not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING message` |
+| `PostgresqlBroker.listen`, notified id | `ClaimByIdQuery`, run by `fetch_first` | `DELETE FROM ... WHERE id = $2 AND not_before <= NOW() AND (channel = $1 OR channel IS NULL) RETURNING message` |
 | `PostgresqlResultBackend.set_result` | `InsertOrUpdateQuery` | `INSERT ... ON CONFLICT (task_id) DO UPDATE SET result = EXCLUDED.result, updated_at = EXCLUDED.updated_at` |
 | `is_result_ready` | `ExistsQuery` | `SELECT 1 FROM ... WHERE task_id = $1 AND result IS NOT NULL` |
 | `get_result` | `SelectQuery`, then `DeleteQuery` unless `keep_results` | `SELECT result ... WHERE task_id = $1 AND result IS NOT NULL`; a row without a result raises `ResultIsMissingError` before any `DELETE` |
 | `set_progress` (nothing when `store_progress` is `False`) | `InsertOrUpdateQuery` | `INSERT (task_id, progress) ... ON CONFLICT (task_id) DO UPDATE SET progress = EXCLUDED.progress, updated_at = EXCLUDED.updated_at` |
-| `PostgresqlResultBackend.cleanup`, the timer `startup()` starts with `result_ttl`, and the task `register_cleanup` registers | `CleanupQuery`, run by `fetch_row`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time runs a batch against a table |
+| `PostgresqlResultBackend.cleanup`, the timer `startup()` starts with `result_ttl`, and the task `register_cleanup` registers | `CleanupQuery`, run by `fetch_first`, repeated while a batch is full | `WITH gate AS (SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS taken), doomed AS (SELECT task_id ... WHERE (SELECT taken FROM gate) AND updated_at < NOW() - make_interval(secs => $3) ORDER BY updated_at LIMIT $4 FOR UPDATE SKIP LOCKED), deleted AS (DELETE ... WHERE task_id IN (SELECT task_id FROM doomed) RETURNING 1) SELECT taken, count(deleted)`; `$1` is the namespace `taskiq_postgresql.cleanup` and `$2` the folded table name, so one process at a time runs a batch against a table |
 | `get_progress` | `SelectQuery` | `SELECT progress ... WHERE task_id = $1`; `None` without a row or with a `NULL` |
 | `delete_by_date` | `DeleteByDateQuery` | `DELETE ... WHERE created_at >= $1 AND ($2::... IS NULL OR created_at <= $2)`, so a `NULL` `to_date` means no upper bound |
 | `PostgresqlSchedulerSource.get_schedules` | `SelectQuery` | `SELECT id, schedule FROM ...` |
@@ -417,7 +440,8 @@ sequenceDiagram
    once gets a `NOTIFY` with the new row id; a delayed one waits in the table
    for a sweep, so its delivery does not depend on the producer's process. A
    failed `NOTIFY` is logged as a warning, and the sweep delivers the message.
-2. `listen()` starts two tasks: one reads the listen driver, queues the id the
+2. `listen()` starts two tasks: one reads the store's `LISTEN` connection
+   (`payloads`), queues the id the
    broker parses from each payload and reopens the connection when it is lost
    (`_queue_notified_ids`); the other waits for `shutdown()` and then wakes
    the loop up (`_end_on_shutdown`). The loop of `listen()` itself claims a
@@ -429,15 +453,15 @@ sequenceDiagram
    `AckableMessage` whose `ack` is a no-op, because the row is already gone.
 4. When reading `LISTEN` ends or fails (the connection was lost, or failed
    its health check), `listen()` logs a warning, keeps delivering by the sweep
-   and reopens the connection through the listen driver's `on_shutdown()` and
-   `on_startup()` (`_reopen_listen`). The wait before an attempt is drawn
+   and reopens the connection through the store's `listen_stop()` and
+   `listen_start()` (`_reopen_listen`). The wait before an attempt is drawn
    between half and all of a ceiling that starts at 0.5 s and doubles after
    each failed attempt, up to 30 s (`_ReopenWaits`); a reopened connection
    that drops within 30 s counts as one more failure. Each failed attempt logs
    a warning, a reopened connection an INFO line.
 5. `shutdown()` sets an `Event` that ends `listen()` and cancels the tasks
    that read `LISTEN`, so neither the sweep nor a reopen brings back what it
-   closes. It closes both drivers side by side, each bounded by twice
+   closes. It closes the store's pool and the `LISTEN` connection side by side, each bounded by twice
    `query_timeout`, so a silent pool and a silent `LISTEN` connection cost one
    wait, not two.
 
@@ -445,35 +469,37 @@ sequenceDiagram
 
 `taskiq_postgresql/exceptions.py` defines `DatabaseConnectionError`,
 `ResultIsMissingError` and `SchemaNotReadyError`, all subclasses of
-`BaseTaskiqAsyncpgError`.
+`BaseTaskiqAsyncpgError`, and `UnknownDriverError` and `AmbiguousDriverError`,
+two `LookupError` of the registry.
 
 - `SchemaNotReadyError`: `startup()` without `run_migrations` found the table,
   or a column a migration step adds, missing, or a problem the component
-  cannot work with; it carries `table`, `pending` and `problems`. The query
-  driver raises it after leaving its connection block, so psqlpy and psycopg
-  do not wrap it in `DatabaseConnectionError`.
+  cannot work with; it carries `table`, `pending` and `problems`. The startup
+  raises it after leaving its connection block, so psqlpy and psycopg do not
+  wrap it in `DatabaseConnectionError`.
 
 - `DatabaseConnectionError`:
-  - every `ListenDriver.on_startup` raises it when the `LISTEN` connection
+  - `MessageStore.listen_start` raises it when the `LISTEN` connection
     cannot start, so `PostgresqlBroker.startup()` fails with it;
   - asyncpg raises it when the pool cannot be created;
   - psqlpy and psycopg raise it for any error while a pooled connection is
     held, query errors included, because their `connection()` context wraps
     the whole block (psycopg lets `asyncio.TimeoutError` through);
-  - a listen driver's iterator raises it when its connection fails the
-    health check, and psqlpy's when the server ends the connection;
-  - every driver raises it from `connection()` when called outside
-    `async with driver`, before any pool exists;
+  - `payloads()` raises it when its connection fails the health check, and
+    psqlpy's when the server ends the connection;
   - a component built with a callable DSN raises it when used before
-    `startup()`, since its drivers have no connection string yet.
+    `startup()`, since its store has no connection string yet.
 - `ResultIsMissingError`: `get_result` finds no result for the task id: no
   row, or a row that holds only progress.
-- `asyncio.TimeoutError`: asyncpg's and psycopg's `fetch_row` got no answer
+- `asyncio.TimeoutError`: asyncpg's and psycopg's claim got no answer
   within `query_timeout`; asyncpg's `connection()` found no free pooled
   connection within it, so `kick()` raises it when the pool stays exhausted.
 - `TypeError`: a component is built without a usable DSN, or its DSN
-  callable returns no usable DSN at `startup()`.
-- `ValueError`: an unknown driver name, a column/value count mismatch, an
+  callable returns no usable DSN at `startup()`, or `driver=` is a driver
+  instance given together with connection options, a class or another type.
+- `UnknownDriverError` (also a `ValueError`): `driver=` is a name no installed
+  package registers. `AmbiguousDriverError`: several packages register it.
+- `ValueError`: a column/value count mismatch, an
   upsert without update columns, a `delay` label that is not a finite number
   of seconds, or a `poll_interval`, `health_check_interval` or
   `query_timeout` that is not one above zero.

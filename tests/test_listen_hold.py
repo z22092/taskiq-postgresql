@@ -1,4 +1,4 @@
-"""Integration tests for the listen drivers against a real PostgreSQL."""
+"""Integration tests for the listen hold against a real PostgreSQL."""
 
 import asyncio
 import logging
@@ -9,9 +9,10 @@ import pytest
 from taskiq import AckableMessage, BrokerMessage
 
 from taskiq_postgresql import PostgresqlBroker
-from taskiq_postgresql.core.sql.identifier import excerpt
-from taskiq_postgresql.utils import get_db_listen_driver
-from tests.helpers import NOTIFY_DELIVERS_WITHIN
+from taskiq_postgresql.core.port.hold import ListenHold
+from taskiq_postgresql.core.sql.identifier import as_identifier, excerpt
+from taskiq_postgresql.core.stores.schema import resolve_driver
+from tests.helpers import NOTIFY_DELIVERS_WITHIN, run_sql
 
 pytestmark = pytest.mark.anyio
 
@@ -31,7 +32,7 @@ async def first_message(worker: PostgresqlBroker) -> AckableMessage:
         return await anext(messages)
 
 
-async def test_when_a_payload_is_not_an_integer__then_the_listen_driver_yields_it(
+async def test_when_a_payload_is_not_an_integer__then_the_listen_hold_yields_it(
     broker: PostgresqlBroker,
     driver: str,
     postgres_table: str,
@@ -40,31 +41,31 @@ async def test_when_a_payload_is_not_an_integer__then_the_listen_driver_yields_i
     # The broker is the only place a payload is parsed, so a driver passes
     # every one through as the str it received, and logs nothing about it.
     channel = f"{postgres_table}_unparsed"
-    listener = get_db_listen_driver(driver)(  # type: ignore[arg-type]
-        broker.dsn,
-        channel,
-    )
-    await listener.on_startup()
+    listener = ListenHold(resolve_driver(driver, component="a test"), broker.dsn)
+    await listener.start(as_identifier(channel, what="channel name"), None)
     sent = ["not-a-number", str(MESSAGE_ID)]
     received = []
     try:
         await asyncio.sleep(0.2)  # let the listener subscribe before notifying
         for payload in sent:
             # psqlpy cannot map the void result of pg_notify, hence the cast.
-            await broker.driver.execute(
+            await run_sql(
+                broker,
                 "SELECT pg_notify($1, $2)::text",
                 channel,
                 payload,
             )
 
-        async with aclosing(listener.__aiter__()) as notifications:
+        async with aclosing(
+            listener.payloads(interval=None, timeout=None),
+        ) as notifications:
             with caplog.at_level(logging.WARNING):
                 for _ in sent:
                     received.append(
                         await asyncio.wait_for(anext(notifications), timeout=5),
                     )
     finally:
-        await listener.on_shutdown()
+        await listener.stop(None)
 
     assert received == sent
     assert all(type(payload) is str for payload in received)
@@ -96,7 +97,8 @@ async def test_when_payload_is_long_and_not_an_integer__then_log_line_is_bounded
         # The sweep that starts listen() finds nothing; then it reads LISTEN.
         await asyncio.sleep(0.2)
         # psqlpy cannot map the void result of pg_notify, hence the cast.
-        await broker.driver.execute(
+        await run_sql(
+            broker,
             "SELECT pg_notify($1, $2)::text",
             broker.channel_name,
             "x" * LONG_PAYLOAD_LENGTH,
@@ -144,7 +146,8 @@ async def test_when_payload_is_an_integer_out_of_the_id_range__then_it_is_skippe
         await asyncio.sleep(0.2)
         for payload in OUT_OF_RANGE_IDS:
             # psqlpy cannot map the void result of pg_notify, hence the cast.
-            await broker.driver.execute(
+            await run_sql(
+                broker,
                 "SELECT pg_notify($1, $2)::text",
                 broker.channel_name,
                 payload,
@@ -173,22 +176,21 @@ async def test_when_on_startup_returns__then_a_notify_sent_at_once_is_read(
     """on_startup() returns once LISTEN is in effect, before anything reads."""
     psycopg = pytest.importorskip("psycopg")
     channel = f"{postgres_table}_at_once"
-    listener = get_db_listen_driver(driver)(  # type: ignore[arg-type]
-        postgresql_dsn,
-        channel,
-    )
-    await listener.on_startup()
+    listener = ListenHold(resolve_driver(driver, component="a test"), postgresql_dsn)
+    await listener.start(as_identifier(channel, what="channel name"), None)
     try:
         # Blocking on purpose: the event loop runs nothing of the listener's
         # between on_startup() and this NOTIFY.
         with psycopg.connect(postgresql_dsn, autocommit=True) as sender:
             sender.execute("SELECT pg_notify(%s, %s)", (channel, "at-once"))
-        async with aclosing(listener.__aiter__()) as notifications:
+        async with aclosing(
+            listener.payloads(interval=None, timeout=None),
+        ) as notifications:
             received = await asyncio.wait_for(
                 anext(notifications),
                 timeout=NOTIFY_DELIVERS_WITHIN,
             )
     finally:
-        await listener.on_shutdown()
+        await listener.stop(None)
 
     assert received == "at-once"

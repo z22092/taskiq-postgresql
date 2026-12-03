@@ -44,24 +44,26 @@ import os
 from taskiq import TaskiqScheduler
 
 from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
+from taskiq_postgresql.drivers import AsyncpgDriver
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 
 dsn = os.environ["POSTGRESQL_URL"]
 
-# "asyncpg" is the default; "psycopg" and "psqlpy" are the other drivers.
+# Each component takes its own driver instance; the drivers live in
+# taskiq_postgresql.drivers, one class per extra.
 result_backend = PostgresqlResultBackend(
     dsn=dsn,
-    driver="asyncpg",
+    driver=AsyncpgDriver(),
     run_migrations=True,
 )
 broker = PostgresqlBroker(
     dsn=dsn,
-    driver="asyncpg",
+    driver=AsyncpgDriver(),
     run_migrations=True,
 ).with_result_backend(result_backend)
 scheduler_source = PostgresqlSchedulerSource(
     dsn=dsn,
-    driver="asyncpg",
+    driver=AsyncpgDriver(),
     run_migrations=True,
 )
 scheduler = TaskiqScheduler(broker=broker, sources=[scheduler_source])
@@ -72,6 +74,13 @@ async def add(a: int, b: int) -> int:
     """Add two numbers."""
     return a + b
 ```
+
+`driver` takes an instance of one of the three classes of
+`taskiq_postgresql.drivers`, `AsyncpgDriver`, `PsycopgDriver` and
+`PsqlpyDriver`, or the driver's name. The default `"asyncpg"` is the by-name
+form of `AsyncpgDriver()`, and `"psycopg"` and `"psqlpy"` are the by-name forms
+of the other two; the instance is where the driver's own options go ([Driver
+options](#driver-options)).
 
 `run_migrations=True` creates the tables and indexes on startup (`CREATE ... IF
 NOT EXISTS`) and adds the broker's `channel` and `not_before` columns to its
@@ -172,9 +181,9 @@ once, at startup, for all three components and all drivers; if it returns
 | `field_for_task_id` | `"VarChar"`, `"Text"` or `"Uuid"` | `"Uuid"` | SQL type of the `task_id` column. |
 | `channel_name` | `str` | `"taskiq"` | `LISTEN`/`NOTIFY` channel, also stored with each message: a worker's sweep takes only the messages of its own channel. Use a different one per queue that shares a database. |
 | `table_name` | `str` | `"taskiq_messages"` | Table that holds pending messages. |
-| `driver` | `"asyncpg"`, `"psqlpy"` or `"psycopg"` | `"asyncpg"` | Database driver. |
+| `driver` | `str` or `Driver` | `"asyncpg"` | Database driver. |
 | `max_retry_attempts` | `int` | `5` | Accepted for compatibility, currently unused. |
-| `connection_kwargs` | `dict` or `None` | `None` | Keyword arguments for the driver's pool and for its `LISTEN` connection, so each option must be valid for both. |
+| `connection_kwargs` | `dict` or `None` | `None` | Keyword arguments for the pool and for the `LISTEN` connection of a driver chosen by name, so each option must be valid for both. With a driver instance, leave it unset and give the options to the instance. |
 | `pool_kwargs` | `dict` or `None` | `None` | Accepted for compatibility, currently unused. Use `connection_kwargs`. |
 | `run_migrations` | `bool` | `False` | Create the table and index on startup, and add the `channel` and `not_before` columns with their index. Off, startup only checks them; see [Check at startup](#check-at-startup). |
 | `poll_interval` | `float` | `1.0` | Seconds between two sweeps of the table for due messages; see [Delivery](#delivery). A value that is not a finite number above zero raises `ValueError`. |
@@ -190,13 +199,13 @@ once, at startup, for all three components and all drivers; if it returns
 | `table_name` | `str` | `"taskiq_results"` | Table that holds results. |
 | `field_for_task_id` | `"VarChar"`, `"Text"` or `"Uuid"` | `"Uuid"` | SQL type of the `task_id` column. |
 | `serializer` | `TaskiqSerializer` or `None` | `None` | Result serializer; `None` means `PickleSerializer()`; see the note below before changing it. |
-| `driver` | `"asyncpg"`, `"psqlpy"` or `"psycopg"` | `"asyncpg"` | Database driver. |
+| `driver` | `str` or `Driver` | `"asyncpg"` | Database driver. |
 | `run_migrations` | `bool` | `False` | Create the table and index on startup, add the `progress` column, make `result` accept `NULL`, and add the `updated_at` column with its index. Off, startup only checks them; see [Check at startup](#check-at-startup). |
 | `store_progress` | `bool` | `True` | When `False`, `set_progress` writes nothing; reading progress and the table do not change. See [Task progress](#task-progress). |
 | `result_ttl` | `float`, `timedelta` or `None` | `None` | Delete results not written for this long, in seconds or as a `timedelta`; `None` deletes nothing. See [Cleaning up old results](#cleaning-up-old-results). |
 | `cleanup_interval` | `float`, `timedelta` or `None` | `3600.0` | Time between two cleanups of the timer `startup()` starts when `result_ttl` is set, in seconds or as a `timedelta`; `None` starts no timer; pass `None` with `register_cleanup`. |
 | `cleanup_batch_size` | `int` | `1000` | The most rows one cleanup statement deletes, from 1 to 2147483647. |
-| `**connect_kwargs` | `Any` | none | Keyword arguments for the driver's connection pool. |
+| `**connect_kwargs` | `Any` | none | Keyword arguments for the connection pool of a driver chosen by name. With a driver instance, pass none and give the options to the instance. |
 
 Results are stored with pickle, and unpickling can run code. Treat the results
 table as trusted data that only your own workers write: anyone who can write to
@@ -452,11 +461,11 @@ it again.
 |---|---|---|---|
 | `dsn` | `str` or `Callable[[], str]` | required | Connection string. |
 | `table_name` | `str` | `"taskiq_schedulers"` | Table that holds schedules. |
-| `driver` | `"asyncpg"`, `"psqlpy"` or `"psycopg"` | `"asyncpg"` | Database driver. |
+| `driver` | `str` or `Driver` | `"asyncpg"` | Database driver. |
 | `startup_schedule` | `dict[str, list[dict]]` or `None` | `None` | Schedules to insert on startup, keyed by task name. Each entry needs `cron` or `time` and may have `args`, `kwargs` and `cron_offset`. A task that already has a stored schedule is skipped, and so is a task the broker does not know. |
 | `broker` | `AsyncBroker` or `None` | `None` | Needed only with `startup_schedule`, to look the tasks up. |
 | `run_migrations` | `bool` | `False` | Create the table and indexes on startup. Off, startup only checks them; see [Check at startup](#check-at-startup). |
-| `**connect_kwargs` | `Any` | none | Keyword arguments for the driver's connection pool. |
+| `**connect_kwargs` | `Any` | none | Keyword arguments for the connection pool of a driver chosen by name. With a driver instance, pass none and give the options to the instance. |
 
 The source implements taskiq's `ScheduleSource` (`get_schedules`,
 `add_schedule`, `delete_schedule`, `post_send`). A schedule with a `time` is
@@ -485,13 +494,29 @@ never user input.
 
 ### Driver options
 
-The keyword arguments go to the driver you chose:
+With a driver chosen by name, the keyword arguments (`connection_kwargs` of the
+broker, `**connect_kwargs` of the other two) go to that driver. With an
+instance they go to its constructor,
+`AsyncpgDriver(listen_options=..., **pool_options)`, and the component takes no
+`connection_kwargs` or `**connect_kwargs` of its own: passing one raises
+`TypeError`. The other options of the component, such as `table_name`, are
+still accepted. The options are the ones of the library the driver wraps:
 
 | Driver | Pool | `LISTEN` connection |
 |---|---|---|
 | `asyncpg` | `asyncpg.create_pool` | `asyncpg.connect` |
 | `psycopg` | `psycopg_pool.AsyncConnectionPool` | `psycopg.AsyncConnection.connect` |
 | `psqlpy` | `psqlpy.ConnectionPool` | `psqlpy.ConnectionPool` |
+
+The `LISTEN` connection of a driver instance takes the connection options of
+its pool, so a TLS or credential option given once reaches both. The options
+that exist for the pool alone stay out: for `asyncpg` those that size it or
+hook its connections (`init_size`, `min_size`, `max_size`, `max_queries`,
+`max_inactive_connection_lifetime`, `connect`, `setup`, `init`, `reset` and
+`loop`); for `psqlpy` `max_db_pool_size` and `conn_recycling_method`; for
+`psycopg` everything but the pool's `kwargs`, which holds the options of its
+connections. Give `listen_options` to use another set: it replaces them, and is
+not merged with them.
 
 ```python
 import os
@@ -508,6 +533,12 @@ broker = PostgresqlBroker(
     connection_kwargs={"command_timeout": 30},
 ).with_result_backend(result_backend)
 ```
+
+A driver instance has its own first-`LISTEN` deadline. psqlpy and psycopg give
+up the first `LISTEN` of a listener after the `listen_probe_timeout` of the
+instance, 30 s by default, or wait with no deadline for `None`; asyncpg has no
+such option. Chosen by name, the broker passes its own `query_timeout` as that
+deadline, so with an instance the broker's `query_timeout` does not set it.
 
 ## Delivery
 
@@ -591,22 +622,24 @@ certificate and its host name, each driver takes its own options:
   libpq parameters, so the same DSN serves all three components.
 - **psqlpy**: the `ssl_mode` and `ca_file` keyword arguments.
 
-The broker takes keyword arguments in `connection_kwargs`; the result backend
-and the scheduler source take them directly.
+The blocks below give each component its own driver instance, with the options
+in its constructor. The broker's `LISTEN` connection takes the same options as
+its pool, so it verifies the server too.
 
 ```python
 import os
 import ssl
 
 from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
+from taskiq_postgresql.drivers import AsyncpgDriver
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 
 dsn = os.environ["POSTGRESQL_URL"]
 tls = {"ssl": ssl.create_default_context(cafile="/path/to/ca.pem")}
 
-broker = PostgresqlBroker(dsn=dsn, driver="asyncpg", connection_kwargs=tls)
-result_backend = PostgresqlResultBackend(dsn=dsn, driver="asyncpg", **tls)
-scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver="asyncpg", **tls)
+broker = PostgresqlBroker(dsn=dsn, driver=AsyncpgDriver(**tls))
+result_backend = PostgresqlResultBackend(dsn=dsn, driver=AsyncpgDriver(**tls))
+scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver=AsyncpgDriver(**tls))
 ```
 
 For psycopg the options live in the DSN, so nothing else changes:
@@ -619,13 +652,14 @@ postgresql://<user>@<host>:5432/<database>?sslmode=verify-full&sslrootcert=/path
 import os
 
 from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
+from taskiq_postgresql.drivers import PsycopgDriver
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 
 dsn = os.environ["POSTGRESQL_URL"]  # the DSN above
 
-broker = PostgresqlBroker(dsn=dsn, driver="psycopg")
-result_backend = PostgresqlResultBackend(dsn=dsn, driver="psycopg")
-scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver="psycopg")
+broker = PostgresqlBroker(dsn=dsn, driver=PsycopgDriver())
+result_backend = PostgresqlResultBackend(dsn=dsn, driver=PsycopgDriver())
+scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver=PsycopgDriver())
 ```
 
 For psqlpy:
@@ -636,14 +670,15 @@ import os
 from psqlpy import SslMode
 
 from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
+from taskiq_postgresql.drivers import PsqlpyDriver
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 
 dsn = os.environ["POSTGRESQL_URL"]
 tls = {"ssl_mode": SslMode.VerifyFull, "ca_file": "/path/to/ca.pem"}
 
-broker = PostgresqlBroker(dsn=dsn, driver="psqlpy", connection_kwargs=tls)
-result_backend = PostgresqlResultBackend(dsn=dsn, driver="psqlpy", **tls)
-scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver="psqlpy", **tls)
+broker = PostgresqlBroker(dsn=dsn, driver=PsqlpyDriver(**tls))
+result_backend = PostgresqlResultBackend(dsn=dsn, driver=PsqlpyDriver(**tls))
+scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver=PsqlpyDriver(**tls))
 ```
 
 Keep the password out of the source and out of version control: read the DSN
@@ -1406,6 +1441,37 @@ only the steps the database it reads still lacks, under a first comment line
 that names that database. A released step never changes, so when a release
 adds one, add a migration with the new step.
 
+## Plugins
+
+A package can add what this one loads by name, through two entry-point groups
+in its own `pyproject.toml`: `taskiq_postgresql.drivers` adds a driver, which
+`driver="name"` selects, and `taskiq_postgresql.migration_formats` adds a
+migration format ([Writing a migration format](#writing-a-migration-format)).
+A driver implements the protocols of `taskiq_postgresql.core.port` and never
+builds SQL; [the contributing
+guide](https://github.com/z22092/taskiq-postgresql/blob/main/.github/CONTRIBUTING.md)
+says how to write and prove one. The component calls the registered factory
+with the connection options it received (and `listen_options` for the broker),
+or you pass an instance of the driver as `driver=` and skip the name.
+
+The registry loads by exact name and on demand, and only the entry point with
+that name is imported. The names this package registers (`asyncpg`, `psqlpy`
+and `psycopg` for drivers, `sql`, `alembic` and `django` for formats) resolve
+inside this package before any entry point is read, so no installed package can
+replace them. Any other name that two or more installed packages register is an
+error that names them: uninstall all but one. An unknown driver name
+raises `UnknownDriverError` and an unknown format name raises
+`UnknownMigrationFormatError`; each lists the names available. A name that
+differs from a bundled one only by case, such as `Asyncpg`, is unknown too, and
+the error names the bundled spelling; no entry point is loaded for it. A value
+that looks like a connection string, given as `driver=` by mistake, is refused
+with an error that says so and quotes none of it.
+
+A plugin is dangerous functionality. It runs in your process with your rights,
+and a driver sees every connection string and every payload. The registry
+narrows which code a name loads; it does not isolate that code. Install plugins
+only from packages you trust, from the index you expect, and pin their versions.
+
 ## Compatibility
 
 - **Python and dependencies**: the supported Python versions are the
@@ -1415,7 +1481,8 @@ adds one, add a migration with the new step.
   pydantic, the drivers, SQLAlchemy, SQLModel and Alembic.
 - **PostgreSQL**: the test suite runs on PostgreSQL 17 and 18.
 - **Drivers**: asyncpg, psycopg 3 and psqlpy, selected with the `driver`
-  argument. The test suite runs against all three.
+  argument, by name or as an instance of `AsyncpgDriver`, `PsycopgDriver` or
+  `PsqlpyDriver`. The test suite runs against all three.
 
 ## Upgrading
 
@@ -1444,6 +1511,11 @@ It is the only upgrade guide.
   [Migrations](#migrations).
 - `ImportError: ... is not installed`: install the extra for the driver you
   selected, for example `pip install "taskiq-postgresql[psycopg]"`.
+- `UnknownDriverError: unknown driver '...'`: the name is not a bundled driver
+  or a plugin that is installed; the message lists the names available.
+- `TypeError: ... was given a driver instance and connection options`: you gave
+  an instance and `connection_kwargs` or `**connect_kwargs` too. Give the
+  options to the instance ([Driver options](#driver-options)).
 - `DatabaseConnectionError` on startup: the DSN, the network path or TLS
   settings are wrong; the message carries the driver's own error.
 - A task is sent but no worker runs it: use the same `channel_name` and

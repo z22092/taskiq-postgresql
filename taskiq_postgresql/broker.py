@@ -24,11 +24,11 @@ from typing import (
     Literal,
     Optional,
     TypeVar,
+    Union,
 )
 
 from taskiq import AckableMessage, AsyncBroker, AsyncResultBackend, BrokerMessage
 
-from taskiq_postgresql.abc.driver import ListenDriver
 from taskiq_postgresql.core.sql.catalog import (
     AddedIndex,
     ClaimColumns,
@@ -44,19 +44,20 @@ from taskiq_postgresql.core.stores.declaration import TableDeclaration
 from taskiq_postgresql.core.stores.messages import MessageStore
 from taskiq_postgresql.core.stores.schema import (
     SchemaStore,
-    build_driver,
     close_quietly,
+    resolve_driver,
 )
 from taskiq_postgresql.utils import (
     Dsn,
     dsn_before_startup,
-    get_db_listen_driver,
     require_dsn,
     resolve_dsn,
 )
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Coroutine
+
+    from taskiq_postgresql.core.port.protocol import Driver
 
 
 _T = TypeVar("_T")
@@ -265,7 +266,7 @@ class PostgresqlBroker(AsyncBroker):
         field_for_task_id: Literal["VarChar", "Text", "Uuid"] = "Uuid",
         channel_name: str = "taskiq",
         table_name: str = "taskiq_messages",
-        driver: Literal["asyncpg", "psqlpy", "psycopg"] = "asyncpg",
+        driver: Union[str, Driver] = "asyncpg",
         max_retry_attempts: int = 5,
         connection_kwargs: dict[str, Any] | None = None,
         pool_kwargs: dict[str, Any] | None = None,
@@ -291,12 +292,16 @@ class PostgresqlBroker(AsyncBroker):
                 Name of the channel to listen on.
             table_name (str, optional): \
                 Name of the table to store messages.
-            driver (Literal["asyncpg"], optional): \
-                Driver to use. Defaults to "asyncpg".
+            driver (str | Driver, optional): \
+                Name of the driver ("asyncpg", "psqlpy", "psycopg", or one \
+                an installed package registers), or a driver instance, which \
+                is used as it is: pass its connection options to its \
+                constructor. Defaults to "asyncpg".
             max_retry_attempts (int, optional): \
                 Maximum number of message processing attempts.
             connection_kwargs (dict[str, Any] | None, optional): \
-                Additional arguments for asyncpg connection.
+                Additional arguments for the connection of a driver given by \
+                name; with an instance, pass them to its constructor.
             pool_kwargs (dict[str, Any] | None, optional): \
                 Additional arguments for asyncpg pool creation.
             run_migrations (bool, optional): \
@@ -316,7 +321,9 @@ class PostgresqlBroker(AsyncBroker):
                 up. Defaults to 30.0.
 
         Raises:
-            TypeError: if ``dsn`` is ``None``, empty or blank.
+            TypeError: if ``dsn`` is ``None``, empty or blank, ``driver`` is \
+                neither a name nor a driver instance, or it is an instance \
+                and ``connection_kwargs`` is not empty.
             ValueError: if ``poll_interval``, ``health_check_interval`` or \
                 ``query_timeout`` is not a finite number of seconds above \
                 zero.
@@ -371,35 +378,53 @@ class PostgresqlBroker(AsyncBroker):
             index_columns=[self.columns.primary_key],
             steps=[claim_step(self.table_name, self.columns)],
         )
-        self.driver = build_driver(
-            "broker",
-            declaration,
+        # An instance was built with its own options, the deadline of its first
+        # LISTEN among them: only a driver found by name is given these.
+        driver_options: dict[str, Any] = {}
+        if isinstance(driver, str):
+            driver_options["listen_options"] = dict(self.connection_kwargs)
+            if driver in ("psqlpy", "psycopg"):
+                # The deadline of the first LISTEN is the bundled drivers'
+                # option, which asyncpg has no use for.
+                driver_options["listen_probe_timeout"] = self.query_timeout
+            # The broker sets these itself: a connection option of the same
+            # name would reach the driver twice. Only the key is named.
+            for key in driver_options:
+                if key in self.connection_kwargs:
+                    msg = (
+                        f"{type(self).__name__}: connection_kwargs cannot hold "
+                        f"{key!r}, which the broker sets itself"
+                    )
+                    raise TypeError(msg)
+        # One driver for the queries and the LISTEN connection: the store and
+        # the listener each hold a handle of it, and the last one closes the pool.
+        self.driver: Driver = resolve_driver(
             driver,
-            dsn_before_startup(dsn),
-            run_migrations=run_migrations,
+            component=type(self).__name__,
+            **driver_options,
             **self.connection_kwargs,
         )
         self._store = MessageStore(
-            SchemaStore("broker", declaration, lambda: self.driver),
+            SchemaStore(
+                "broker",
+                declaration,
+                lambda: self.driver,
+                dsn=dsn_before_startup(dsn),
+                run_migrations=run_migrations,
+            ),
             self.columns,
         )
         # The text of the claims, which tests read.
         self._claim_due_query = self._store.claim_due_statement.text
         self._claim_by_id_query = self._store.claim_by_id_statement.text
-        self.listen_driver: ListenDriver = get_db_listen_driver(driver)(
-            connection_string=dsn_before_startup(dsn),
-            channel_name=self._channel,
-            **self.connection_kwargs,
-        )
-        self._configure_drivers()
+        self._configure_store()
 
-    def _configure_drivers(self) -> None:
-        """Hand the recovery settings to the drivers."""
-        # Attributes, not constructor arguments: the bundled drivers pass every
-        # keyword argument on to the connection.
-        self._store.configure(self.query_timeout)
-        self.listen_driver.health_check_interval = self.health_check_interval
-        self.listen_driver.query_timeout = self.query_timeout
+    def _configure_store(self) -> None:
+        """Hand the recovery settings to the store."""
+        # Attributes the store reads at each use, so a setting changed after
+        # the constructor reaches the claims and the health checks. The driver
+        # of a name got the deadline of its first LISTEN when it was built.
+        self._store.configure(self.query_timeout, self.health_check_interval)
 
     @property
     def dsn(self) -> str:
@@ -420,32 +445,30 @@ class PostgresqlBroker(AsyncBroker):
         Raises:
             TypeError: if the DSN callable returns ``None`` or an empty string.
             SchemaNotReadyError: with ``run_migrations=False``, if the table
-                or one of its columns is missing; see
-                ``QueryDriver.on_startup``.
+                or one of its columns is missing.
         """
-        # Resolved once, so both drivers connect to the same server.
+        # Resolved once, so the pool and the LISTEN connection use the same server.
         dsn = self.dsn
         self._store.bind(dsn)
-        self.listen_driver.connection_string = dsn
-        # Again here, for drivers swapped in after the constructor.
-        self._configure_drivers()
+        # Again here, for settings changed after the constructor.
+        self._configure_store()
         await super().startup()
 
         await self._store.start()
         try:
-            await self.listen_driver.on_startup()
+            await self._store.listen_start(self._channel)
         except BaseException:
             # The store started, so its pool and the LISTEN connection would
             # leak: a caller may never call shutdown() after startup() raised.
             await close_quietly(self._close(self._store.close()))
-            await close_quietly(self._close(self.listen_driver.on_shutdown()))
+            await close_quietly(self._close(self._store.listen_stop()))
             raise
         self._stopping = Event()
 
     async def shutdown(self) -> None:
         """Close all connections on shutdown; a running listen() then ends."""
         self._stopping.set()
-        # A reopen in flight would open a LISTEN after on_shutdown() below.
+        # A reopen in flight would open a LISTEN after the one closed below.
         readers = list(self._listen_readers)
         for reader in readers:
             reader.cancel()
@@ -455,7 +478,7 @@ class PostgresqlBroker(AsyncBroker):
         # check the reader may still be waiting on.
         closed = await gather(
             self._close(self._store.close()),
-            self._close(self.listen_driver.on_shutdown()),
+            self._close(self._store.listen_stop()),
             return_exceptions=True,
         )
         if readers:
@@ -466,11 +489,11 @@ class PostgresqlBroker(AsyncBroker):
 
     async def _close(self, closing: Coroutine[Any, Any, None]) -> None:
         """
-        Await a driver's ``on_shutdown()`` for at most twice ``query_timeout``.
+        Await a close for at most twice ``query_timeout``.
 
-        A driver bounds its own close by ``query_timeout`` and then aborts the
-        connection; this wider bound only stops a custom driver that does not,
-        and leaves a bundled one the time to abort.
+        A close bounds itself by ``query_timeout`` and then aborts the
+        connection; this wider bound only stops a driver that does not, and
+        leaves a bundled one the time to abort.
         """
         await wait_for(closing, 2 * self.query_timeout)
 
@@ -593,10 +616,9 @@ class PostgresqlBroker(AsyncBroker):
         """
         Queue the message id of each NOTIFY, reopening LISTEN when it stops.
 
-        Each time reading the ListenDriver ends or fails, this warns once and
-        reopens the connection through the driver's own on_shutdown() and
-        on_startup(); the sweep delivers meanwhile. It returns once its
-        listen() has ended.
+        Each time reading the LISTEN connection ends or fails, this warns once
+        and reopens it through the store; the sweep delivers meanwhile. It
+        returns once its listen() has ended.
         """
         loop = get_running_loop()
         waits = _ReopenWaits()
@@ -623,7 +645,7 @@ class PostgresqlBroker(AsyncBroker):
     async def _read_notified_ids(self, notified: AsyncQueue[Optional[int]]) -> str:
         """Queue the id of each NOTIFY until reading LISTEN ends; say why it did."""
         try:
-            async for payload in self.listen_driver:
+            async for payload in self._store.payloads():
                 message_id = _parse_message_id(payload)
                 if message_id is None:
                     # Any role with CONNECT can NOTIFY the channel, and a
@@ -655,11 +677,14 @@ class PostgresqlBroker(AsyncBroker):
         while not await _is_set_within(ended, waits.next_wait()):
             # Whatever is left of the old connection; a dead one may refuse.
             try:
-                await self._close(self.listen_driver.on_shutdown())
+                await self._close(self._store.listen_stop())
             except Exception:
                 logger.debug("Closing the old LISTEN connection failed", exc_info=True)
             try:
-                await wait_for(self.listen_driver.on_startup(), self.query_timeout)
+                await wait_for(
+                    self._store.listen_start(self._channel),
+                    self.query_timeout,
+                )
             except Exception as error:
                 waits.failed()
                 logger.warning(
@@ -671,7 +696,7 @@ class PostgresqlBroker(AsyncBroker):
                 continue
             if ended.is_set():
                 # wait_for() may return a result that raced its cancellation.
-                await self._close(self.listen_driver.on_shutdown())
+                await self._close(self._store.listen_stop())
                 return False
             logger.info("LISTEN on channel %s reopened", self.channel_name)
             return True

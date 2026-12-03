@@ -42,7 +42,7 @@ from typing import (
     get_args,
 )
 
-from taskiq_postgresql.abc.driver import QueryDriver
+from taskiq_postgresql.core.registry import BUNDLED, FORMATS_GROUP, Registry
 from taskiq_postgresql.core.sql.catalog import (
     CatalogTable,
     Column,
@@ -178,7 +178,7 @@ ProblemCode = Literal[
 ]
 """What is wrong with an object in a way no migration step fixes."""
 
-MIGRATION_FORMATS_GROUP: Final = "taskiq_postgresql.migration_formats"
+MIGRATION_FORMATS_GROUP: Final = FORMATS_GROUP
 """The entry-point group that ``taskiq postgresql generate --format`` reads."""
 
 DEFAULT_LOCK_TIMEOUT: Final = 10
@@ -484,25 +484,22 @@ class TableSchema:
 
 
 def table_schema(
-    component: Union[Component, QueryDriver, ComponentKind],
+    component: Union[Component, ComponentKind],
     *,
     table_name: Optional[str] = None,
     field_for_task_id: Optional[TaskIdType] = None,
 ) -> TableSchema:
     """
-    Describe the table of a component, of its query driver, or of a kind.
+    Describe the table of a component, or of a kind.
 
-    Given a component, the description comes from the columns its driver
-    uses. Given that query driver, it comes from the driver's declaration,
-    under the ``component_kind`` the component set on it, so a driver can
-    describe its own table. Given a kind, it needs no instance, no DSN and no
-    driver: the component's defaults apply unless ``table_name`` or
-    ``field_for_task_id`` say otherwise.
+    Given a component, the description comes from the declaration of its
+    table. Given a kind, it needs no instance, no DSN and no driver: the
+    component's defaults apply unless ``table_name`` or ``field_for_task_id``
+    say otherwise.
 
     Args:
         component: A ``PostgresqlBroker``, ``PostgresqlResultBackend`` or
-            ``PostgresqlSchedulerSource``, the ``QueryDriver`` of one, or one
-            of ``COMPONENT_KINDS``.
+            ``PostgresqlSchedulerSource``, or one of ``COMPONENT_KINDS``.
         table_name: With a kind, the table name; the component's default
             otherwise.
         field_for_task_id: With the ``broker`` or ``result_backend`` kind, the
@@ -512,10 +509,8 @@ def table_schema(
         The table's description.
 
     Raises:
-        TypeError: if ``component`` is neither a component, a query driver
-            nor a kind, if a query driver has no ``component_kind``, or if
-            ``table_name`` or ``field_for_task_id`` come with a component or
-            a driver.
+        TypeError: if ``component`` is neither a component nor a kind, or if
+            ``table_name`` or ``field_for_task_id`` come with a component.
         ValueError: if the kind is unknown, ``field_for_task_id`` is not one
             of ``TASK_ID_TYPES`` or is given for the scheduler source, the
             table name cannot be written in a script, or a column type has no
@@ -527,16 +522,6 @@ def table_schema(
         raise TypeError(
             "table_name and field_for_task_id describe a component kind; "
             "a component already has its own",
-        )
-    if isinstance(component, QueryDriver):
-        if component.component_kind is None:
-            raise TypeError(
-                "this query driver has no component_kind, so it cannot tell "
-                "which table it holds: describe the component that owns it",
-            )
-        return declared_schema(
-            component.component_kind,
-            TableDeclaration.of_driver(component),
         )
     # The kind first, so that what is not a component is refused here.
     kind = _kind_of(component)
@@ -1362,11 +1347,23 @@ MigrationFormat = Callable[[Sequence[TableSchema], FormatOptions], str]
 class UnknownMigrationFormatError(LookupError):
     """No installed package registers the migration format asked for."""
 
-    def __init__(self, format_name: str, available: Iterable[str]) -> None:
+    def __init__(
+        self,
+        format_name: str,
+        available: Iterable[str],
+        bundled: Optional[str] = None,
+    ) -> None:
         self.format_name = format_name
         self.available = tuple(available)
+        # A name that only differs from a bundled one by case is refused, and
+        # the bundled spelling is the way out.
+        hint = (
+            f": the bundled migration format is spelled {bundled!r}"
+            if bundled is not None
+            else ""
+        )
         super().__init__(
-            f"unknown migration format {format_name!r}; available formats: "
+            f"unknown migration format {format_name!r}{hint}; available formats: "
             f"{', '.join(self.available) or 'none'}",
         )
 
@@ -1627,16 +1624,16 @@ def available_formats() -> list[str]:
     Returns:
         The format names, sorted.
     """
-    return sorted({entry_point.name for entry_point in _entry_points()})
+    return _format_registry().names()
 
 
 def load_format(name: str) -> MigrationFormat:
     """
     Load a migration format registered under ``MIGRATION_FORMATS_GROUP``.
 
-    A format this package registers, such as ``sql``, is always the one
-    loaded, whatever else registers its name. Any other name must be
-    registered by one installed package only.
+    A format this package ships, such as ``sql``, is always the one loaded,
+    whatever else registers its name. Any other name must be registered by
+    one installed package only, and only that entry point is loaded.
 
     Args:
         name: The entry-point name, for example ``"sql"``.
@@ -1647,63 +1644,31 @@ def load_format(name: str) -> MigrationFormat:
     Raises:
         UnknownMigrationFormatError: if no installed package registers ``name``;
             the error lists the available formats.
-        AmbiguousMigrationFormatError: if several installed packages, none of
-            them this one, register ``name``; the error names them.
+        AmbiguousMigrationFormatError: if several installed packages register
+            ``name`` and this package does not ship it; the error names them.
         ImportError: if the format cannot be imported, usually because its
             optional dependency is missing; the message says what to install.
         TypeError: if the entry point does not name a callable.
     """
-    found = [entry_point for entry_point in _entry_points() if entry_point.name == name]
-    if not found:
-        raise UnknownMigrationFormatError(name, available_formats())
-    own = [
-        entry_point
-        for entry_point in found
-        if _distribution_name(entry_point) == _DISTRIBUTION
-    ]
-    # Otherwise the order of sys.path would choose, and an installed package
-    # could replace a format without anyone noticing.
-    if not own and len(found) > 1:
-        raise AmbiguousMigrationFormatError(
-            name,
-            sorted(
-                _distribution_name(entry_point) or "<unknown>" for entry_point in found
-            ),
-        )
-    entry_point = (own or found)[0]
-    try:
-        loaded = entry_point.load()
-    except ImportError as error:
-        raise ImportError(_install_hint(entry_point, error)) from error
-    if not callable(loaded):
-        raise TypeError(
-            f"the migration format {name!r} names {type(loaded).__name__}, "
-            "not a callable",
-        )
-    return loaded
+    return _format_registry().load(name)
+
+
+def _format_registry() -> Registry:
+    # Built on each call, so ``_entry_points`` is read when it is used and a
+    # test can swap it.
+    return Registry(
+        MIGRATION_FORMATS_GROUP,
+        "migration format",
+        BUNDLED[MIGRATION_FORMATS_GROUP],
+        UnknownMigrationFormatError,
+        AmbiguousMigrationFormatError,
+        _entry_points,
+    )
 
 
 def _entry_points() -> Iterable[Any]:
     """Return the entry points of ``MIGRATION_FORMATS_GROUP``, unloaded."""
     return entry_points(group=MIGRATION_FORMATS_GROUP)
-
-
-def _distribution_name(entry_point: Any) -> Optional[str]:
-    # An EntryPoint built by hand, rather than read from an installed
-    # package, has no distribution.
-    distribution = getattr(entry_point, "dist", None)
-    return None if distribution is None else distribution.name
-
-
-def _install_hint(entry_point: Any, error: ImportError) -> str:
-    package = _distribution_name(entry_point) or _DISTRIBUTION
-    # A format's optional dependencies go in an extra named after the format,
-    # unless the entry point names its extras.
-    extra = ",".join(getattr(entry_point, "extras", None) or [entry_point.name])
-    return (
-        f"Migration format {entry_point.name!r} is not installed ({error}). "
-        f"Please install it with `pip install '{package}[{extra}]'`."
-    )
 
 
 def _component_kind(kind: object) -> ComponentKind:
@@ -2087,8 +2052,8 @@ def declared_schema(kind: ComponentKind, declaration: TableDeclaration) -> Table
     """
     Describe a table from its declaration, with the catalog's own builders.
 
-    The one description of a table, whatever it comes from: a component, a
-    query driver or a kind. The builders and their arguments are the ones the
+    The one description of a table, whatever it comes from: a component or a
+    kind. The builders and their arguments are the ones the
     drivers run in ``on_startup``, so the steps are the statements it runs.
 
     Args:

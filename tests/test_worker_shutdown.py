@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from taskiq_postgresql.broker import PostgresqlBroker
+from tests.helpers import run_sql
 
 pytestmark = pytest.mark.anyio
 
@@ -56,7 +57,8 @@ def is_running(pid: int) -> bool:
 async def listen_sessions(broker: PostgresqlBroker, channel: str) -> int:
     # Inlined because each driver spells parameters differently; the channel
     # is the random lowercase table name plus a suffix.
-    rows = await broker.driver.execute(
+    rows = await run_sql(
+        broker,
         f"SELECT pid FROM pg_stat_activity WHERE query ILIKE 'LISTEN %{channel}%'",  # noqa: S608
     )
     return len(rows)

@@ -18,7 +18,7 @@ from taskiq import TaskiqResult
 from taskiq.depends.progress_tracker import TaskProgress, TaskState
 
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
-from tests.helpers import drop_and_shutdown, fetch_on_server
+from tests.helpers import drop_and_shutdown, fetch_on_server, run_sql
 
 pytestmark = pytest.mark.anyio
 
@@ -226,7 +226,8 @@ async def test_one_statement_deletes_at_most_one_batch(
     await seed(backend, postgresql_dsn, postgres_table, 5, 0)
     store = backend._store
 
-    row = await store.driver.fetch_row(
+    rows = await run_sql(
+        backend,
         store.cleanup_statement.text,
         "taskiq_postgresql.cleanup",
         postgres_table,
@@ -234,7 +235,7 @@ async def test_one_statement_deletes_at_most_one_batch(
         2,
     )
 
-    assert row == {"taken": True, "deleted": 2}
+    assert rows == [{"taken": True, "deleted": 2}]
     assert await rows_left(postgresql_dsn, postgres_table) == 3  # noqa: PLR2004
 
 

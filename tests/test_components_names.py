@@ -18,10 +18,12 @@ import pytest
 from taskiq import AckableMessage, BrokerMessage
 
 from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
+from taskiq_postgresql.core.port.hold import ListenHold
 from taskiq_postgresql.core.sql.catalog import notify_statement
-from taskiq_postgresql.core.sql.identifier import IdentifierError
+from taskiq_postgresql.core.sql.identifier import IdentifierError, as_identifier
+from taskiq_postgresql.core.stores import messages
+from taskiq_postgresql.core.stores.schema import resolve_driver
 from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
-from taskiq_postgresql.utils import get_db_listen_driver
 from tests.helpers import (
     NOTIFY_DELIVERS_WITHIN,
     UNUSED_DSN,
@@ -198,16 +200,17 @@ async def test_a_mixed_case_channel_is_delivered_by_notify_on_every_driver(
 
 
 @pytest.mark.anyio
-async def test_a_listen_driver_built_with_mixed_case_receives_the_folded_notify(
+async def test_a_listen_hold_on_a_mixed_case_channel_receives_the_folded_notify(
     postgresql_dsn: str,
     postgres_table: str,
     driver: str,
 ) -> None:
     channel = f"Jobs_{postgres_table}"
-    listener = get_db_listen_driver(driver)(postgresql_dsn, channel)  # type: ignore[arg-type]
-    await listener.on_startup()
+    identifier = as_identifier(channel, what="channel name")
+    listener = ListenHold(resolve_driver(driver, component="a test"), postgresql_dsn)
+    await listener.start(identifier, None)
     try:
-        assert listener.channel_name == channel.lower()
+        assert identifier.name == channel.lower()
         await asyncio.sleep(0.3)  # let the listener subscribe before notifying
         await fetch_on_server(
             postgresql_dsn,
@@ -216,10 +219,12 @@ async def test_a_listen_driver_built_with_mixed_case_receives_the_folded_notify(
             "7",
         )
 
-        async with aclosing(listener.__aiter__()) as notifications:
+        async with aclosing(
+            listener.payloads(interval=None, timeout=None),
+        ) as notifications:
             received = await asyncio.wait_for(anext(notifications), timeout=5)
     finally:
-        await listener.on_shutdown()
+        await listener.stop(None)
 
     assert received == "7"
 
@@ -228,24 +233,27 @@ async def test_a_listen_driver_built_with_mixed_case_receives_the_folded_notify(
 async def test_a_kick_sends_the_notify_statement_with_the_channel_and_id_as_binds(
     broker: PostgresqlBroker,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The values reach the server as binds: tests/test_driver_binds.py proves
     # that for every driver. Here the broker is held to what it hands over.
     executed: list[tuple[Any, ...]] = []
     inserted: list[int] = []
-    execute = broker.driver.execute
-    insert = broker.driver.insert
+    execute = messages.execute_statement
+    fetch_rows = messages.fetch_rows
+    key = broker.columns.primary_key.name
 
-    async def spy_execute(*args: Any) -> Any:
-        executed.append(args)
-        return await execute(*args)
+    async def spy_execute(link: Any, statement: Any, values: Any) -> Any:
+        executed.append((statement.text, *values))
+        return await execute(link, statement, values)
 
-    async def spy_insert(*args: Any) -> int:
-        inserted.append(await insert(*args))
-        return inserted[-1]
+    async def spy_insert(link: Any, statement: Any, values: Any) -> Any:
+        rows = await fetch_rows(link, statement, values)
+        inserted.append(rows[0][key])
+        return rows
 
-    broker.driver.execute = spy_execute  # type: ignore[method-assign]
-    broker.driver.insert = spy_insert  # type: ignore[method-assign]
+    monkeypatch.setattr(messages, "execute_statement", spy_execute)
+    monkeypatch.setattr(messages, "fetch_rows", spy_insert)
 
     with caplog.at_level(logging.WARNING):
         await broker.kick(message_for(b"binds"))

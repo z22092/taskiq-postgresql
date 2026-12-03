@@ -1,12 +1,10 @@
 """
-Every operation of the three stores, on the port and on the path of today.
+Every operation of the three stores, on the port.
 
-A store sends an operation through the port only when its driver is exactly a
-facade; a subclass, or a data method swapped on the instance or the class,
-keeps the calls to the driver's own methods. The stand-in of ``fake_port``
-records both: its data methods only record, so a test can tell which path an
-operation took, and the text it sent is compared with the one today's driver
-builds for the same call.
+A store sends each operation through the port of its driver. The stand-in of
+``fake_port`` records what reaches its connection, in order: the text, the
+binds and whether the port was asked to ``fetch`` or to ``execute``, with the
+lend and the encoding of the values in the log of the events.
 """
 
 from __future__ import annotations
@@ -18,7 +16,7 @@ import logging
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -28,19 +26,28 @@ from taskiq import BrokerMessage
 
 from taskiq_postgresql.core.port.deadlines import ABORT_WAIT
 from taskiq_postgresql.core.port.errors import connection_error
-from taskiq_postgresql.core.port.facade import port_of
 from taskiq_postgresql.core.sql.catalog import (
     CLEANUP_LOCK_NAMESPACE,
+    ClaimDueQuery,
+    DeleteByDateQuery,
+    DeleteQuery,
+    ExistsQuery,
     InsertOrUpdateQuery,
     InsertQuery,
+    SelectQuery,
     notify_statement,
 )
 from taskiq_postgresql.core.sql.identifier import Identifier
 from taskiq_postgresql.core.stores import schedules
-from taskiq_postgresql.drivers._params import encode_params
+from taskiq_postgresql.core.stores.declaration import TableDeclaration
+from taskiq_postgresql.drivers._params import encode_value
 from taskiq_postgresql.exceptions import DatabaseConnectionError, ResultIsMissingError
 from tests.helpers import word
-from tests.unit.fake_port import LEASE_TIMEOUT, FakeFacade, store_over
+from tests.unit.fake_port import QUERY_TIMEOUT as FAKE_QUERY_TIMEOUT
+from tests.unit.fake_port import (
+    FakePort,
+    port_store,
+)
 from tests.unit.test_unreadable_dsn import assert_nothing_leaked
 
 pytestmark = pytest.mark.anyio
@@ -80,14 +87,14 @@ class Case:
     name: str
     kind: str
     call: Callable[[Any], Awaitable[Any]]
-    # The data method of the driver that today's path calls.
+    # What the retired driver interface called this operation; not asserted.
     today: str
     # Whether the port is asked to ``fetch`` or to ``execute`` it.
     sent: str
-    # The text and the binds today's driver builds, from the facade, the store
-    # and the columns of the component.
-    text: Callable[[FakeFacade, Any, Any], str]
-    binds: Callable[[FakeFacade, Any, Any], tuple[Any, ...]]
+    # The text and the binds the catalog builds for the call, from the table's
+    # declaration, the store and the columns of the component.
+    text: Callable[[TableDeclaration, Any, Any], str]
+    binds: Callable[[TableDeclaration, Any, Any], tuple[Any, ...]]
     rows: tuple[Row, ...] = ()
     returns: Any = None
     # A select-shaped operation encodes its values before it lends.
@@ -105,8 +112,8 @@ def _insert_columns(table: Any) -> list[Any]:
     ]
 
 
-def _upsert_text(facade: FakeFacade, table: Any, column: Any) -> str:
-    return facade.insert_or_update_query.make_query(
+def _upsert_text(declaration: TableDeclaration, table: Any, column: Any) -> str:
+    return InsertOrUpdateQuery(declaration.table).make_query(
         [table.primary_key, column],
         None,
         [table.primary_key],
@@ -114,8 +121,16 @@ def _upsert_text(facade: FakeFacade, table: Any, column: Any) -> str:
     )
 
 
+def _encoded(columns: Sequence[Any], values: Sequence[Any]) -> tuple[Any, ...]:
+    """What the drivers' codec makes of each value, by the bind type of its column."""
+    return tuple(
+        encode_value(value, column.bind_type)
+        for column, value in zip(columns, values, strict=True)
+    )
+
+
 def _keyed(table: Any, value: object) -> tuple[Any, ...]:
-    return tuple(encode_params([table.primary_key], [value]))
+    return _encoded([table.primary_key], [value])
 
 
 CASES = [
@@ -125,15 +140,13 @@ CASES = [
         call=lambda s: s.insert(MESSAGE, "MixedChannel", 2.5),
         today="insert",
         sent="fetch",
-        text=lambda f, s, t: f.insert_query.make_query(
+        text=lambda d, s, t: InsertQuery(d.table).make_query(
             _insert_columns(t),
             [t.primary_key],
         ),
-        binds=lambda f, s, t: tuple(
-            encode_params(
-                _insert_columns(t),
-                [TASK, "tests:work", b"payload", {"a": "b"}, "MixedChannel", 2.5],
-            ),
+        binds=lambda d, s, t: _encoded(
+            _insert_columns(t),
+            [TASK, "tests:work", b"payload", {"a": "b"}, "MixedChannel", 2.5],
         ),
         rows=({"id": 7},),
         returns=7,
@@ -144,8 +157,8 @@ CASES = [
         call=lambda s: s.notify(folded("MixedChannel"), 7),
         today="execute",
         sent="execute",
-        text=lambda f, s, t: notify_statement().text,
-        binds=lambda f, s, t: ("mixedchannel", "7"),
+        text=lambda d, s, t: notify_statement().text,
+        binds=lambda d, s, t: ("mixedchannel", "7"),
     ),
     Case(
         name="message claim due",
@@ -153,8 +166,8 @@ CASES = [
         call=lambda s: s.claim_due("chan"),
         today="fetch_row",
         sent="fetch",
-        text=lambda f, s, t: s.claim_due_statement.text,
-        binds=lambda f, s, t: ("chan",),
+        text=lambda d, s, t: s.claim_due_statement.text,
+        binds=lambda d, s, t: ("chan",),
         rows=({"message": memoryview(b"claimed")},),
         returns={"message": b"claimed"},
     ),
@@ -164,8 +177,8 @@ CASES = [
         call=lambda s: s.claim_by_id("chan", 5),
         today="fetch_row",
         sent="fetch",
-        text=lambda f, s, t: s.claim_by_id_statement.text,
-        binds=lambda f, s, t: ("chan", 5),
+        text=lambda d, s, t: s.claim_by_id_statement.text,
+        binds=lambda d, s, t: ("chan", 5),
         rows=({"message": memoryview(b"claimed")},),
         returns={"message": b"claimed"},
     ),
@@ -175,10 +188,8 @@ CASES = [
         call=lambda s: s.set(TASK, b"data"),
         today="insert_or_update",
         sent="execute",
-        text=lambda f, s, t: _upsert_text(f, t, t.result),
-        binds=lambda f, s, t: tuple(
-            encode_params([t.primary_key, t.result], [TASK, b"data"]),
-        ),
+        text=lambda d, s, t: _upsert_text(d, t, t.result),
+        binds=lambda d, s, t: _encoded([t.primary_key, t.result], [TASK, b"data"]),
     ),
     Case(
         name="result exists",
@@ -186,8 +197,8 @@ CASES = [
         call=lambda s: s.exists(TASK),
         today="exists",
         sent="fetch",
-        text=lambda f, s, t: f.exists_query.make_query(f.primary_key, [t.result]),
-        binds=lambda f, s, t: _keyed(t, TASK),
+        text=lambda d, s, t: ExistsQuery(d.table).make_query(d.primary_key, [t.result]),
+        binds=lambda d, s, t: _keyed(t, TASK),
         rows=({"?column?": 1},),
         returns=True,
     ),
@@ -197,8 +208,8 @@ CASES = [
         call=lambda s: s.exists(TASK),
         today="exists",
         sent="fetch",
-        text=lambda f, s, t: f.exists_query.make_query(f.primary_key, [t.result]),
-        binds=lambda f, s, t: _keyed(t, TASK),
+        text=lambda d, s, t: ExistsQuery(d.table).make_query(d.primary_key, [t.result]),
+        binds=lambda d, s, t: _keyed(t, TASK),
         returns=False,
     ),
     Case(
@@ -207,12 +218,12 @@ CASES = [
         call=lambda s: s.get(TASK),
         today="select",
         sent="fetch",
-        text=lambda f, s, t: f.select_query.make_query(
+        text=lambda d, s, t: SelectQuery(d.table).make_query(
             [t.result],
             [t.primary_key],
             [t.result],
         ),
-        binds=lambda f, s, t: _keyed(t, TASK),
+        binds=lambda d, s, t: _keyed(t, TASK),
         rows=({"result": memoryview(b"stored")},),
         returns=b"stored",
         encode_first=True,
@@ -223,10 +234,8 @@ CASES = [
         call=lambda s: s.set_progress(TASK, b"half"),
         today="insert_or_update",
         sent="execute",
-        text=lambda f, s, t: _upsert_text(f, t, t.progress),
-        binds=lambda f, s, t: tuple(
-            encode_params([t.primary_key, t.progress], [TASK, b"half"]),
-        ),
+        text=lambda d, s, t: _upsert_text(d, t, t.progress),
+        binds=lambda d, s, t: _encoded([t.primary_key, t.progress], [TASK, b"half"]),
     ),
     Case(
         name="result get progress",
@@ -234,8 +243,10 @@ CASES = [
         call=lambda s: s.get_progress(TASK),
         today="select",
         sent="fetch",
-        text=lambda f, s, t: f.select_query.make_query([t.progress], [t.primary_key]),
-        binds=lambda f, s, t: _keyed(t, TASK),
+        text=lambda d, s, t: SelectQuery(d.table).make_query(
+            [t.progress], [t.primary_key]
+        ),
+        binds=lambda d, s, t: _keyed(t, TASK),
         rows=({"progress": memoryview(b"half")},),
         returns=b"half",
         encode_first=True,
@@ -246,8 +257,10 @@ CASES = [
         call=lambda s: s.get_progress(TASK),
         today="select",
         sent="fetch",
-        text=lambda f, s, t: f.select_query.make_query([t.progress], [t.primary_key]),
-        binds=lambda f, s, t: _keyed(t, TASK),
+        text=lambda d, s, t: SelectQuery(d.table).make_query(
+            [t.progress], [t.primary_key]
+        ),
+        binds=lambda d, s, t: _keyed(t, TASK),
         rows=({"progress": None},),
         encode_first=True,
     ),
@@ -257,8 +270,8 @@ CASES = [
         call=lambda s: s.delete(TASK),
         today="delete",
         sent="execute",
-        text=lambda f, s, t: f.delete_query.make_query(t.primary_key),
-        binds=lambda f, s, t: _keyed(t, TASK),
+        text=lambda d, s, t: DeleteQuery(d.table).make_query(t.primary_key),
+        binds=lambda d, s, t: _keyed(t, TASK),
     ),
     Case(
         name="result delete by date",
@@ -266,8 +279,8 @@ CASES = [
         call=lambda s: s.delete_by_date(*SPAN),
         today="delete_by_date",
         sent="execute",
-        text=lambda f, s, t: f.delete_by_date_query.make_query(f.created_at),
-        binds=lambda f, s, t: tuple(encode_params([f.created_at, f.created_at], SPAN)),
+        text=lambda d, s, t: DeleteByDateQuery(d.table).make_query(d.created_at),
+        binds=lambda d, s, t: _encoded([d.created_at, d.created_at], SPAN),
     ),
     Case(
         name="result cleanup",
@@ -275,8 +288,8 @@ CASES = [
         call=lambda s: s.cleanup(90, 5),
         today="fetch_row",
         sent="fetch",
-        text=lambda f, s, t: s.cleanup_statement.text,
-        binds=lambda f, s, t: (CLEANUP_LOCK_NAMESPACE, "jobs", 90.0, 5),
+        text=lambda d, s, t: s.cleanup_statement.text,
+        binds=lambda d, s, t: (CLEANUP_LOCK_NAMESPACE, "jobs", 90.0, 5),
         rows=({"taken": True, "deleted": 2},),
         returns=2,
     ),
@@ -286,8 +299,10 @@ CASES = [
         call=lambda s: s.rows(),
         today="select",
         sent="fetch",
-        text=lambda f, s, t: f.select_query.make_query([t.primary_key, t.schedule]),
-        binds=lambda f, s, t: (),
+        text=lambda d, s, t: SelectQuery(d.table).make_query(
+            [t.primary_key, t.schedule]
+        ),
+        binds=lambda d, s, t: (),
         rows=({"id": TASK, "schedule": SCHEDULE, "task_name": "tests:t"},),
         returns=[{"id": TASK, "schedule": SCHEDULE}],
         encode_first=True,
@@ -298,14 +313,12 @@ CASES = [
         call=lambda s: s.add(TASK, "tests:t", SCHEDULE),
         today="insert",
         sent="execute",
-        text=lambda f, s, t: f.insert_query.make_query(
+        text=lambda d, s, t: InsertQuery(d.table).make_query(
             [t.primary_key, t.task_name, t.schedule],
         ),
-        binds=lambda f, s, t: tuple(
-            encode_params(
-                [t.primary_key, t.task_name, t.schedule],
-                [TASK, "tests:t", SCHEDULE],
-            ),
+        binds=lambda d, s, t: _encoded(
+            [t.primary_key, t.task_name, t.schedule],
+            [TASK, "tests:t", SCHEDULE],
         ),
     ),
     Case(
@@ -314,8 +327,8 @@ CASES = [
         call=lambda s: s.delete(TASK),
         today="delete",
         sent="execute",
-        text=lambda f, s, t: f.delete_query.make_query(t.primary_key),
-        binds=lambda f, s, t: _keyed(t, TASK),
+        text=lambda d, s, t: DeleteQuery(d.table).make_query(t.primary_key),
+        binds=lambda d, s, t: _keyed(t, TASK),
     ),
 ]
 WITH_BINDS = [case for case in CASES if case.name != "schedule rows"]
@@ -325,34 +338,58 @@ def by_name(cases: list[Case]) -> Any:
     return pytest.mark.parametrize("case", cases, ids=[case.name for case in cases])
 
 
-# The exact facade: every operation goes through the port.
+def built(
+    kind: str = "result_backend",
+    table_name: str = "jobs",
+    *,
+    abort: bool = True,
+    query_timeout: Optional[float] = FAKE_QUERY_TIMEOUT,
+    encodes_before_lend: bool = True,
+) -> tuple[FakePort, Any]:
+    """
+    Build the store of ``kind`` over a fake driver of the port.
+
+    The driver's pool takes the wait of a lend from ``query_timeout``, as
+    asyncpg's does, and it encodes a select's values before the lend unless
+    told not to, as psqlpy's does.
+    """
+    port = FakePort(abort=abort)
+    port.lease_follows_query_timeout = True
+    port.encodes_before_lend = encodes_before_lend
+    store = port_store(
+        [port],
+        kind,
+        table_name,
+        query_timeout=query_timeout,
+    )
+    return port, store
+
+
+# Every operation goes through the port.
 
 
 @by_name(CASES)
-async def test_on_the_exact_facade__the_operation_runs_on_the_port(case: Case) -> None:
-    facade = FakeFacade(case.kind)
-    store = store_over([facade])
-    facade.connection_.rows = [dict(row) for row in case.rows]
+async def test_the_operation_runs_on_the_port(case: Case) -> None:
+    port, store = built(case.kind)
+    port.connection_.rows = [dict(row) for row in case.rows]
 
     returned = await case.call(store)
 
-    table = facade.component_table
+    table = store._table
+    declaration = store.schema.declaration
     assert returned == case.returns
     assert type(returned) is type(case.returns)
-    assert facade.data_calls == []
-    assert facade.handle_calls == 1
-    assert facade.connection_.kinds == [case.sent]
-    assert facade.connection_.calls == [
-        (case.text(facade, store, table), case.binds(facade, store, table)),
+    assert port.handle.opened == 1
+    assert port.connection_.kinds == [case.sent]
+    assert port.connection_.calls == [
+        (case.text(declaration, store, table), case.binds(declaration, store, table)),
     ]
-    # Lent with the facade's own wait, which the fake sets apart from the
-    # query timeout.
-    assert facade.handle.timeouts == [LEASE_TIMEOUT]
+    # Lent with the wait the driver's pool takes from the query timeout.
+    assert port.handle.timeouts == [FAKE_QUERY_TIMEOUT]
 
 
 async def test_a_result_that_is_not_stored__is_reported_with_the_same_text() -> None:
-    facade = FakeFacade("result_backend")
-    store = store_over([facade])
+    port, store = built("result_backend")
 
     with pytest.raises(ResultIsMissingError) as raised:
         await store.get(TASK)
@@ -360,22 +397,18 @@ async def test_a_result_that_is_not_stored__is_reported_with_the_same_text() -> 
     assert (
         str(raised.value) == f"Cannot find record with task_id = {TASK} in PostgreSQL"
     )
-    assert facade.data_calls == []
-    assert facade.connection_.kinds == ["fetch"]
+    assert port.connection_.kinds == ["fetch"]
 
 
 async def test_a_schedule_row__keeps_the_stored_value_the_codec_would_decode() -> None:
-    facade = FakeFacade("scheduler_source")
-    store = store_over([facade])
-    facade.connection_.rows = [{"id": TASK, "schedule": SCHEDULE}]
+    port, store = built("scheduler_source")
+    port.connection_.rows = [{"id": TASK, "schedule": SCHEDULE}]
 
     (row,) = await store.rows()
 
-    # The port's codec turns JSONB text into a dict; today's drivers hand the
-    # column back as they got it, and so does the store.
-    assert facade.port.decode(SCHEDULE, facade.component_table.schedule.bind_type) != (
-        SCHEDULE
-    )
+    # The port's codec turns JSONB text into a dict; the store hands the
+    # column back as it got it.
+    assert port.decode(SCHEDULE, store._table.schedule.bind_type) != SCHEDULE
     assert row == {"id": TASK, "schedule": SCHEDULE}
     assert type(row["schedule"]) is str
 
@@ -386,7 +419,7 @@ async def test_the_schedule_rows__are_a_select_read_native(
     seen: dict[str, Any] = {}
 
     async def select_rows(
-        facade: Any,
+        link: Any,
         statement: Any,
         values: Any,
         **options: Any,
@@ -394,59 +427,14 @@ async def test_the_schedule_rows__are_a_select_read_native(
         seen.update(options)
         return [{"id": TASK, "schedule": SCHEDULE}]
 
-    # Where the values are encoded is the facade's to declare, so the call
+    # Where the values are encoded is the driver's to declare, so the call
     # carries no flag for it: only the decoding is asked for.
     monkeypatch.setattr(schedules, "select_rows", select_rows)
-    store = store_over([FakeFacade("scheduler_source")])
+    _, store = built("scheduler_source")
 
     await store.rows()
 
     assert seen == {"decode": False}
-
-
-# Off the exact facade: the driver's own methods, as before.
-
-
-def _swapped(form: str, kind: str, monkeypatch: pytest.MonkeyPatch) -> FakeFacade:
-    if form == "a subclass":
-
-        class Subclass(FakeFacade):
-            pass
-
-        return Subclass(kind)
-    if form == "an instance with select set":
-        facade = FakeFacade(kind)
-        facade.select = facade.select  # type: ignore[method-assign]
-        return facade
-
-    async def fetch_row(self: FakeFacade, query: str, *values: Any) -> Optional[Row]:
-        self._data("fetch_row", (query, *values), {})
-        return self.row
-
-    monkeypatch.setattr(FakeFacade, "fetch_row", fetch_row)
-    return FakeFacade(kind)
-
-
-@pytest.mark.parametrize(
-    "form",
-    ["a subclass", "an instance with select set", "the class with fetch_row replaced"],
-)
-@by_name(CASES)
-async def test_off_the_exact_facade__the_operation_runs_on_the_driver(
-    case: Case,
-    form: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    facade = _swapped(form, case.kind, monkeypatch)
-    assert port_of(facade) is None
-    store = store_over([facade])
-
-    with contextlib.suppress(ResultIsMissingError):
-        await case.call(store)
-
-    assert [name for name, *_ in facade.data_calls] == [case.today]
-    assert facade.handle_calls == 0
-    assert facade.connection_.calls == []
 
 
 # Values are encoded inside the lend, except for the three select-shaped ones.
@@ -456,13 +444,12 @@ async def test_off_the_exact_facade__the_operation_runs_on_the_driver(
 async def test_values_are_encoded_before_the_lend_only_for_a_select(
     case: Case,
 ) -> None:
-    facade = FakeFacade(case.kind)
-    store = store_over([facade])
-    facade.connection_.rows = [dict(row) for row in case.rows]
+    port, store = built(case.kind)
+    port.connection_.rows = [dict(row) for row in case.rows]
 
     await case.call(store)
 
-    first = facade.events[0]
+    first = port.events[0]
     assert first == ("encode" if case.encode_first else "lend")
 
 
@@ -470,9 +457,8 @@ async def test_values_are_encoded_before_the_lend_only_for_a_select(
 async def test_a_value_that_cannot_be_encoded__fails_where_the_driver_fails(
     case: Case,
 ) -> None:
-    facade = FakeFacade(case.kind)
-    store = store_over([facade])
-    facade.port.encode_error = ValueError("not a value")
+    port, store = built(case.kind)
+    port.encode_error = ValueError("not a value")
 
     with pytest.raises(ValueError, match="not a value"):
         await case.call(store)
@@ -480,43 +466,41 @@ async def test_a_value_that_cannot_be_encoded__fails_where_the_driver_fails(
     # Inside the lend the connection is given back as the error leaves, so the
     # lend's own conversion sees it; before the lend nothing was lent.
     expected = ["encode"] if case.encode_first else ["lend", "encode", "release"]
-    assert facade.events == expected
-    assert facade.connection_.calls == []
+    assert port.events == expected
+    assert port.connection_.calls == []
 
 
 SELECTS = [case for case in WITH_BINDS if case.encode_first]
 
 
 @by_name(SELECTS)
-async def test_a_facade_that_does_not_shape_before_the_lend__encodes_inside_it(
+async def test_a_driver_that_does_not_shape_before_the_lend__encodes_inside_it(
     case: Case,
 ) -> None:
-    # asyncpg's and psycopg's own ``select`` encode inside the lend, where
-    # psycopg converts the error; the facade says so, and a select follows.
-    facade = FakeFacade(case.kind, encode_before_lend=False)
-    store = store_over([facade])
-    facade.connection_.rows = [dict(row) for row in case.rows]
+    # asyncpg and psycopg encode a select's values inside the lend, where
+    # psycopg converts the error; the driver says so, and a select follows.
+    port, store = built(case.kind, encodes_before_lend=False)
+    port.connection_.rows = [dict(row) for row in case.rows]
 
     await case.call(store)
 
-    assert facade.events[:2] == ["lend", "encode"]
+    assert port.events[:2] == ["lend", "encode"]
 
 
 @by_name(SELECTS)
-async def test_a_facade_that_does_not_shape_before_the_lend__fails_inside_it(
+async def test_a_driver_that_does_not_shape_before_the_lend__fails_inside_it(
     case: Case,
 ) -> None:
-    facade = FakeFacade(case.kind, encode_before_lend=False)
-    store = store_over([facade])
-    facade.port.encode_error = ValueError("not a value")
+    port, store = built(case.kind, encodes_before_lend=False)
+    port.encode_error = ValueError("not a value")
 
     with pytest.raises(ValueError, match="not a value"):
         await case.call(store)
 
-    assert facade.events == ["lend", "encode", "release"]
+    assert port.events == ["lend", "encode", "release"]
 
 
-# The claims and the cleanup batch are bounded like today's fetch_row.
+# The claims and the cleanup batch are bounded like any other fetch of the store.
 
 CLAIMS = {
     "claim_due": ("broker", lambda s: s.claim_due("chan"), {"message": b"m"}),
@@ -534,9 +518,8 @@ async def test_a_claim_that_gets_no_answer__is_aborted_and_raises_in_time(
     operation: str,
 ) -> None:
     kind, call, _ = CLAIMS[operation]
-    facade = FakeFacade(kind, query_timeout=QUERY_TIMEOUT)
-    facade.connection_.hang = True
-    store = store_over([facade])
+    port, store = built(kind, query_timeout=QUERY_TIMEOUT)
+    port.connection_.hang = True
 
     started = time.monotonic()
     with pytest.raises(asyncio.TimeoutError):
@@ -544,8 +527,8 @@ async def test_a_claim_that_gets_no_answer__is_aborted_and_raises_in_time(
     elapsed = time.monotonic() - started
 
     assert QUERY_TIMEOUT <= elapsed < QUERY_TIMEOUT + ABORT_WAIT + SLACK
-    assert facade.connection_.aborts == 1
-    assert facade.handle.timeouts == [LEASE_TIMEOUT]
+    assert port.connection_.aborts == 1
+    assert port.handle.timeouts == [QUERY_TIMEOUT]
 
 
 @pytest.mark.parametrize("operation", CLAIMS)
@@ -553,15 +536,14 @@ async def test_when_the_driver_cannot_abort__then_a_slow_claim_completes(
     operation: str,
 ) -> None:
     kind, call, row = CLAIMS[operation]
-    facade = FakeFacade(kind, abort=False, query_timeout=0.1)
-    facade.connection_.delay = 0.4
-    facade.connection_.rows = [dict(row)]
-    store = store_over([facade])
+    port, store = built(kind, abort=False, query_timeout=0.1)
+    port.connection_.delay = 0.4
+    port.connection_.rows = [dict(row)]
 
     returned = await call(store)
 
     assert returned is not None
-    assert facade.connection_.aborts == 0
+    assert port.connection_.aborts == 0
 
 
 @pytest.mark.parametrize("operation", CLAIMS)
@@ -569,14 +551,13 @@ async def test_when_no_query_timeout_is_set__then_a_claim_is_never_aborted(
     operation: str,
 ) -> None:
     kind, call, row = CLAIMS[operation]
-    facade = FakeFacade(kind, query_timeout=None)
-    facade.connection_.delay = 0.2
-    facade.connection_.rows = [dict(row)]
-    store = store_over([facade])
+    port, store = built(kind, query_timeout=None)
+    port.connection_.delay = 0.2
+    port.connection_.rows = [dict(row)]
 
     await call(store)
 
-    assert facade.connection_.aborts == 0
+    assert port.connection_.aborts == 0
 
 
 @pytest.mark.parametrize("operation", CLAIMS)
@@ -585,10 +566,9 @@ async def test_a_claim_whose_row_was_read__is_delivered_when_the_release_fails(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     kind, call, row = CLAIMS[operation]
-    facade = FakeFacade(kind)
-    facade.connection_.rows = [dict(row)]
-    facade.handle.exit_error = RuntimeError("giving the connection back failed")
-    store = store_over([facade])
+    port, store = built(kind)
+    port.connection_.rows = [dict(row)]
+    port.handle.exit_error = RuntimeError("giving the connection back failed")
 
     with caplog.at_level(logging.WARNING):
         returned = await call(store)
@@ -607,10 +587,9 @@ async def test_a_connection_error_of_a_claim__propagates_unchanged(
     operation: str,
 ) -> None:
     kind, call, _ = CLAIMS[operation]
-    facade = FakeFacade(kind)
+    port, store = built(kind)
     failure = DatabaseConnectionError("the server went away")
-    facade.connection_.error = failure
-    store = store_over([facade])
+    port.connection_.error = failure
 
     with pytest.raises(DatabaseConnectionError) as raised:
         await call(store)
@@ -621,33 +600,33 @@ async def test_a_connection_error_of_a_claim__propagates_unchanged(
 # The loop of the cleanup keeps its meaning on the port.
 
 
-def _answers(facade: FakeFacade, rows: list[Row]) -> None:
+def _answers(port: FakePort, rows: list[Row]) -> None:
     answers = iter(rows)
-    facade.connection_.answer = lambda statement, binds: [next(answers)]
+    port.connection_.answer = lambda statement, binds: [next(answers)]
 
 
 async def test_a_cleanup_whose_lock_is_held__deletes_nothing_and_stops() -> None:
-    facade = FakeFacade("result_backend")
-    _answers(facade, [{"taken": False, "deleted": 0}])
+    port, store = built("result_backend")
+    _answers(port, [{"taken": False, "deleted": 0}])
 
-    assert await store_over([facade]).cleanup(60.0, 3) == 0
+    assert await store.cleanup(60.0, 3) == 0
 
-    assert facade.connection_.kinds == ["fetch"]
+    assert port.connection_.kinds == ["fetch"]
 
 
 async def test_a_cleanup_stops_after_a_short_batch() -> None:
-    facade = FakeFacade("result_backend")
-    _answers(facade, [{"taken": True, "deleted": 2}])
+    port, store = built("result_backend")
+    _answers(port, [{"taken": True, "deleted": 2}])
 
-    assert await store_over([facade]).cleanup(60.0, 3) == 2  # noqa: PLR2004
+    assert await store.cleanup(60.0, 3) == 2  # noqa: PLR2004
 
-    assert facade.connection_.kinds == ["fetch"]
+    assert port.connection_.kinds == ["fetch"]
 
 
 async def test_a_cleanup_goes_on_while_each_batch_is_full_and_sums_them() -> None:
-    facade = FakeFacade("result_backend")
+    port, store = built("result_backend")
     _answers(
-        facade,
+        port,
         [
             {"taken": True, "deleted": 3},
             {"taken": True, "deleted": 3},
@@ -655,118 +634,81 @@ async def test_a_cleanup_goes_on_while_each_batch_is_full_and_sums_them() -> Non
         ],
     )
 
-    assert await store_over([facade]).cleanup(60.0, 3) == 7  # noqa: PLR2004
+    assert await store.cleanup(60.0, 3) == 7  # noqa: PLR2004
 
-    assert facade.connection_.kinds == ["fetch"] * 3
+    assert port.connection_.kinds == ["fetch"] * 3
 
 
 async def test_a_cleanup_keeps_what_it_deleted_when_the_lock_is_lost_midway() -> None:
-    facade = FakeFacade("result_backend")
+    port, store = built("result_backend")
     _answers(
-        facade,
+        port,
         [{"taken": True, "deleted": 3}, {"taken": False, "deleted": 0}],
     )
 
-    assert await store_over([facade]).cleanup(60.0, 3) == 3  # noqa: PLR2004
+    assert await store.cleanup(60.0, 3) == 3  # noqa: PLR2004
 
 
 async def test_a_cleanup_binds_the_seconds_as_a_float_and_the_folded_table() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        facade = FakeFacade("result_backend", "Mixed_Table")
-    _answers(facade, [{"taken": True, "deleted": 0}])
+        port, store = built("result_backend", "Mixed_Table")
+    _answers(port, [{"taken": True, "deleted": 0}])
 
-    await store_over([facade]).cleanup(90, 3)
+    await store.cleanup(90, 3)
 
-    ((_, binds),) = facade.connection_.calls
+    ((_, binds),) = port.connection_.calls
     assert binds == (CLEANUP_LOCK_NAMESPACE, "mixed_table", 90.0, 3)
     assert type(binds[2]) is float
 
 
-# The statements are built once per driver, for the table of that driver.
-
-BUILDERS = {
-    "result_backend": (InsertOrUpdateQuery, lambda s: s.set(TASK, b"d")),
-    "broker": (InsertQuery, lambda s: s.insert(MESSAGE, "chan", 0.0)),
-    "scheduler_source": (InsertQuery, lambda s: s.add(TASK, "tests:t", SCHEDULE)),
-}
+# The statements are built once, with the store, for the table of its component.
 
 
-@pytest.mark.parametrize("kind", BUILDERS)
-async def test_a_swapped_driver__builds_its_statements_for_its_own_table(
-    kind: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    builder, call = BUILDERS[kind]
-    built: list[str] = []
-    original = builder.statement
-
-    def counting(self: Any, *args: Any, **kwargs: Any) -> Any:
-        built.append(self.table_name)
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(builder, "statement", counting)
-    first, second = FakeFacade(kind, "first_table"), FakeFacade(kind, "second_table")
+async def test_a_store_builds_its_statements_once_and_a_new_driver_runs_them() -> None:
+    first, second = FakePort(), FakePort()
     held = [first]
-    store = store_over(held)
+    built_by: dict[str, list[str]] = {"insert": [], "claim": []}
+    originals = {"insert": InsertQuery.statement, "claim": ClaimDueQuery.statement}
 
-    await call(store)
-    built_once = len(built)
-    await call(store)
-    await call(store)
-    # One build for the driver, however many calls it serves.
-    assert built_once >= 1
-    assert len(built) == built_once
+    def counting(name: str) -> Callable[..., Any]:
+        def statement(self: Any, *args: Any, **kwargs: Any) -> Any:
+            built_by[name].append(self.table_name)
+            return originals[name](self, *args, **kwargs)
 
-    held[0] = second
-    await call(store)
+        return statement
 
-    assert len(built) > built_once
-    assert all("first_table" in text for text, _ in first.connection_.calls)
-    assert len(first.connection_.calls) == 3  # noqa: PLR2004
-    ((text, _),) = second.connection_.calls
-    assert "second_table" in text
-    assert "first_table" not in text
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(InsertQuery, "statement", counting("insert"))
+        patch.setattr(ClaimDueQuery, "statement", counting("claim"))
+        store = port_store(held, "broker", "first_table")
+        once = {name: list(tables) for name, tables in built_by.items()}
+        # The insert and the claim alternate on every call; neither builds again.
+        for _ in range(2):
+            await store.insert(MESSAGE, "chan", 0.0)
+            await store.claim_due("chan")
+        sent = [text for text, _ in first.connection_.calls]
 
+        held[0] = second
+        await store.insert(MESSAGE, "chan", 0.0)
+        await store.claim_due("chan")
 
-async def test_a_store_with_two_builders__keeps_what_each_built_for_its_driver() -> (
-    None
-):
-    first, second = FakeFacade("broker", "first_table"), FakeFacade("broker", "second")
-    held = [first]
-    store = store_over(held)
-    built: list[str] = []
-
-    def one(declaration: Any) -> str:
-        built.append("one")
-        return f"one {declaration.table.name}"
-
-    def two(declaration: Any) -> str:
-        built.append("two")
-        return f"two {declaration.table.name}"
-
-    # Alternating between builders must not make either one build again.
-    assert store._prepared(one) == "one first_table"
-    assert store._prepared(two) == "two first_table"
-    assert store._prepared(one) == "one first_table"
-    assert store._prepared(two) == "two first_table"
-    assert built == ["one", "two"]
-
-    held[0] = second
-
-    # A driver of its own declares a table of its own: both build again.
-    assert store._prepared(one) == "one second"
-    assert store._prepared(two) == "two second"
-    assert built == ["one", "two", "one", "two"]
+    # Each statement was built with the store, for its table, and not again by
+    # a call; a driver put in its place runs them as they are.
+    assert all(once[name] for name in once)
+    assert all(table == "first_table" for tables in once.values() for table in tables)
+    assert built_by == once
+    assert all("first_table" in text for text in sent)
+    assert [text for text, _ in second.connection_.calls] == sent[:2]
 
 
-# The errors a lend gives, per driver: the same type as the facade's own methods.
+# The errors a lend gives, per driver: the type each driver raises.
 
 
 def _opened(name: str) -> Any:
     pytest.importorskip(name)
     module = importlib.import_module(f"taskiq_postgresql.drivers._{name}_port")
-    return getattr(module, f"{name.capitalize()}PortDriver")()
+    return getattr(module, f"{name.capitalize()}Driver")()
 
 
 async def _lend(name: str, dsn: str, monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -842,7 +784,7 @@ async def test_a_query_that_got_no_answer__is_kept_or_converted_as_the_driver_do
         async with handle.connection(timeout=None):
             raise timeout
 
-    # psycopg's facade lets the timeout of a bounded query through; psqlpy's
+    # psycopg's adapter lets the timeout of a bounded query through; psqlpy's
     # converts every error but its own, and asyncpg's converts none.
     if name == "psqlpy":
         assert type(raised.value) is DatabaseConnectionError
@@ -869,16 +811,15 @@ async def test_an_error_with_the_password__reaches_the_caller_without_it(
     halves = (word(), word())
     password = "".join(halves)
     failure = _refusal(f"postgresql://u:{password}@localhost/d", password)
-    facade = FakeFacade(case.kind)
+    port, store = built(case.kind)
     if where == "port_handle":
 
-        async def refuse() -> Any:
+        def refuse(dsn_source: Any) -> Any:
             raise failure
 
-        facade.port_handle = refuse  # type: ignore[method-assign]
+        port.acquire = refuse  # type: ignore[method-assign]
     else:
-        facade.connection_.error = failure
-    store = store_over([facade])
+        port.connection_.error = failure
 
     with (
         caplog.at_level(logging.DEBUG),

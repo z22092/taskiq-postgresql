@@ -386,11 +386,95 @@ Use the feature request template and include:
 
 ### Adding New Drivers
 
-1. **Create driver module**: Add to `taskiq_postgresql/drivers/`
-2. **Implement interfaces**: Inherit from `QueryDriver` and `ListenDriver`
-3. **Add detection**: Update `libs_available.py`
-4. **Write tests**: Test all functionality
-5. **Update documentation**: Add to README and examples
+A driver is a class that implements the protocols published by
+`taskiq_postgresql.core.port` (`Driver`, `Handle`, `Connection`, `Listener`
+and `Capabilities`; `Row`, `Statement`, `Script`, `ParamType` and `Identifier`
+are the types they mention). It can live in its own package: the registry
+loads it by name, so this repository needs no change.
+
+1. **Implement the protocols**: Structurally, with no base class from this
+   package. `HandleBase` and `DriverBase` are internal and may change; the
+   bundled drivers in `taskiq_postgresql/drivers/` show one way to build on
+   them.
+2. **Never build SQL**: The core hands the driver `Statement` and `Script`
+   objects and the values to bind. The core calls `Driver.encode` on each value
+   before it reaches the `Connection` and `Driver.decode` on each column of
+   the rows that come back that the statement declares (`Statement.columns`;
+   any other key is kept as received), so a `Connection` receives values that are already
+   encoded. A driver runs the statements it is given; it does not write,
+   format or concatenate SQL text.
+3. **Register it by name**: Declare a factory that returns a `Driver` under
+   the `taskiq_postgresql.drivers` entry-point group in your own
+   `pyproject.toml`:
+
+   ```toml
+   [project.entry-points."taskiq_postgresql.drivers"]
+   acme = "acme_postgresql:AcmeDriver"
+   ```
+
+   A user selects it with `driver="acme"`. The component calls the factory
+   with the connection options it received: the keyword arguments as they
+   are, plus `listen_options=` for the broker. Only the components take a
+   name; the CLI has no `--driver` and reads the catalog with the first
+   bundled driver installed.
+4. **Prove it with the conformance tests**: `tests/test_port_conformance.py`
+   and `tests/test_port_listener.py` state what every adapter must do (lend a
+   connection, bind and decode, abort, deadlines, redacted connection errors,
+   and the listener). They run on a real PostgreSQL once per bundled driver and
+   are not published as a package, so copy their checks for your driver. A
+   driver that cannot drop one connection without waiting for the server
+   declares `Capabilities(abort=False)`.
+5. **Keep secrets out of errors**: No connection string and no password in an
+   exception, a `repr` or a log line.
+6. **Document it**: Say in your README which extra and which PostgreSQL
+   versions it needs.
+
+A driver that joins this repository also touches the places that spell out the
+bundled names, among them:
+
+- `pyproject.toml`: a line in
+  `[project.entry-points."taskiq_postgresql.drivers"]` and an extra (run
+  `make sync` afterwards).
+- `taskiq_postgresql/core/registry.py`: the `BUNDLED` table (a test keeps it
+  equal to the entry points).
+- `taskiq_postgresql/drivers/__init__.py`: the `_NAMES` table and the
+  `TYPE_CHECKING` import and `__all__`, so the class can be imported from
+  `taskiq_postgresql.drivers`.
+- `taskiq_postgresql/utils/libs_available.py` and `_catalog_driver` in
+  `taskiq_postgresql/core/stores/schema.py`: the CLI reads the catalog with the
+  first bundled driver installed, and never picks one that is not listed there.
+- `PostgresqlBroker` in `taskiq_postgresql/broker.py`: the names that receive
+  `listen_probe_timeout` when a driver is chosen by name (`psqlpy` and
+  `psycopg` today), if the new driver has that option.
+- `tests/conftest.py`: the name in the `driver` fixture, so every test runs on
+  it.
+- `tests/test_port_conformance.py`: the adapter module
+  `taskiq_postgresql/drivers/_<name>_port.py` that its `adapter_class` fixture
+  imports, with the class `<Name>Driver`, and an entry in `SMALLEST_POOL` (also
+  in `tests/test_migrations.py`) with the smallest pool the driver accepts.
+- `tests/helpers.py`: `run_script` picks the driver's own library by name, and
+  the conformance fixtures use it.
+- The docstrings of `PostgresqlBroker`, `PostgresqlResultBackend` and
+  `PostgresqlSchedulerSource`, which list the names `driver=` accepts.
+- `README.md`: a section for the driver.
+
+#### Plugins are dangerous functionality
+
+A driver registered by entry point runs in the worker, in the same process and
+with the same rights as the application, and it sees every connection string
+and every payload. The registry narrows what loads; it does not isolate what
+loaded:
+
+- A bundled name (`asyncpg`, `psqlpy`, `psycopg`) resolves inside this package
+  before any entry point is read, so no installed package can replace it.
+- Any other name loads only the entry point with that exact name; a broken or
+  hostile entry point under another name is never imported.
+- A name registered by two or more installed packages is an error that names
+  them: uninstall all but one.
+
+Install only drivers from packages you trust, from the index you expect, and
+pin their versions. Review a pull request that adds or changes a driver as you
+would review the worker's own code.
 
 ### Performance Considerations
 
