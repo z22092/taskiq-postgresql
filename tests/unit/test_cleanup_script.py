@@ -200,6 +200,31 @@ def test_the_checks_return_plain_numbers() -> None:
     assert type(batch) is int
 
 
+class WideInt(int):
+    """An int whose conversion leaves the range its own value sits in."""
+
+    def __int__(self) -> int:
+        return 10**30
+
+
+def test_a_number_whose_conversion_leaves_the_range_is_refused() -> None:
+    from taskiq_postgresql.core.sql.catalog import (  # noqa: PLC0415
+        check_cleanup_batch_size,
+        cleanup_script,
+    )
+
+    with pytest.raises(ValueError, match="batch size"):
+        check_cleanup_batch_size(WideInt(1000))
+    with pytest.raises(ValueError, match="batch size"):
+        cleanup_script(
+            "results",
+            TASK_ID,
+            UpdatedAtColumn(),
+            seconds=3600,
+            batch_size=WideInt(1000),
+        )
+
+
 def test_a_number_subclass_writes_its_value_not_its_repr() -> None:
     from taskiq_postgresql.core.sql.catalog import cleanup_script  # noqa: PLC0415
 
