@@ -27,6 +27,7 @@ import queue
 import random
 import re
 import secrets
+import shlex
 import signal
 import ssl
 import string
@@ -55,10 +56,16 @@ from taskiq import BrokerMessage, ScheduledTask, TaskiqResult
 from taskiq.abc.serializer import TaskiqSerializer
 from taskiq.serializers import JSONSerializer, MSGPackSerializer
 
-from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend, migrations
+from taskiq_postgresql import (
+    PostgresqlBroker,
+    PostgresqlResultBackend,
+    cli,
+    migrations,
+)
 from taskiq_postgresql.cli import PostgresqlCMD
 from taskiq_postgresql.contrib.alembic import alembic_format
 from taskiq_postgresql.contrib.sqlalchemy import add_taskiq_tables
+from taskiq_postgresql.core.sql.catalog import cleanup_unschedule_script, script_lines
 from taskiq_postgresql.drivers import PsqlpyDriver, PsycopgDriver
 from taskiq_postgresql.migrations import (
     FormatOptions,
@@ -70,9 +77,11 @@ from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 from tests.helpers import (
     address_of,
     assert_exited_cleanly,
+    closed_local_port,
     create_database,
     declaration_of,
     drop_database,
+    importable_modules,
     in_database,
     library_of,
     listen_options,
@@ -106,6 +115,7 @@ GENERATE_SECTION = "generate-the-sql"
 MIGRATE_SECTION = "apply-it-with-migrate"
 TOOLS_SECTION = "alembic-django-and-flyway"
 FORMAT_SECTION = "writing-a-migration-format"
+CLEANUP_SECTION = "cleaning-up-old-results"
 INTEGRATIONS_SECTION = "integrations"
 SQLALCHEMY_SECTION = "sqlalchemy-and-sqlmodel"
 ALEMBIC_SECTION = "alembic"
@@ -1460,3 +1470,121 @@ def test_when_the_django_examples_run__then_migrate_creates_the_tables(
         FormatOptions(extra={"dependencies": "shop.0004_orders"}),
     )
     assert target == "shop/migrations/0005_taskiq_tables.py"
+
+
+# --- the cleanup command and the pg_cron recipe -------------------------------
+
+CLEANUP_COMMAND = "taskiq postgresql cleanup"
+# What the README's pg_cron example builds: the default table, a week of result_ttl,
+# no built-in timer (the command refuses a backend whose timer would run).
+CLEANUP_APP = """\
+import os
+from datetime import timedelta
+
+from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend
+
+dsn = os.environ["POSTGRESQL_URL"]
+result_backend = PostgresqlResultBackend(
+    dsn=dsn,
+    result_ttl=timedelta(days=7),
+    cleanup_interval=None,
+)
+broker = PostgresqlBroker(dsn=dsn).with_result_backend(result_backend)
+"""
+README_TABLE = "taskiq_results"
+
+
+def _cleanup_lines() -> list[str]:
+    """Return the README's ``taskiq postgresql cleanup`` lines, without a redirect."""
+    return [
+        line.partition(" > ")[0]
+        for line in _shell_lines(CLEANUP_SECTION)
+        if line.startswith(CLEANUP_COMMAND)
+    ]
+
+
+@pytest.fixture
+def cleanup_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[str]:
+    """
+    Name an application module like the README's, with no server to reach.
+
+    ``POSTGRESQL_URL`` points at a closed local port, so a command that tried to
+    connect would fail instead of passing.
+    """
+    monkeypatch.setenv(
+        "POSTGRESQL_URL",
+        f"postgresql://u@127.0.0.1:{closed_local_port()}/db",
+    )
+    monkeypatch.delenv("APP_DRIVER", raising=False)
+    with importable_modules(tmp_path, monkeypatch) as write:
+        yield write(CLEANUP_APP)
+
+
+def _run_cleanup(
+    arguments: list[str],
+    module: str,
+    directory: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> str:
+    """Run ``cleanup`` (``arguments`` after the target) on ``module``; return stdout."""
+    code = PostgresqlCMD().exec(
+        ["cleanup", f"{module}:broker", *arguments, "--app-dir", str(directory)],
+    )
+    captured = capsys.readouterr()
+    assert (code, captured.err) == (0, "")
+    return captured.out
+
+
+def test_when_the_pg_cron_blocks_are_read__then_they_are_what_cleanup_prints(
+    cleanup_app: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The SQL the README shows is what the command prints, not a copy."""
+    (line,) = [
+        line
+        for line in _cleanup_lines()
+        if "--pg-cron" in line and "--job-name" not in line and "--database" not in line
+    ]
+    words = shlex.split(line)
+    assert words[3] == "app:broker"
+    schedule = words[words.index("--pg-cron") + 1]
+    printed = _run_cleanup(["--pg-cron", schedule], cleanup_app, tmp_path, capsys)
+    assert printed.startswith("SELECT cron.schedule('")
+    sql = [block for block in _blocks("sql") if block.section == CLEANUP_SECTION]
+    (scheduled,) = [b for b in sql if b.source.startswith("SELECT cron.schedule(")]
+    (unscheduled,) = [b for b in sql if b.source.startswith("SELECT cron.unschedule(")]
+    assert scheduled.source == printed
+    assert unscheduled.source == script_lines([cleanup_unschedule_script(README_TABLE)])
+
+
+def test_when_the_cleanup_lines_are_parsed__then_the_cli_accepts_them() -> None:
+    """The real parser reads every ``taskiq postgresql cleanup`` line of the README."""
+    lines = _cleanup_lines()
+    parser = cli._parser(migrations)
+    parsed = {line: parser.parse_args(shlex.split(line)[2:]) for line in lines}
+    shown = {word for line in lines for word in shlex.split(line)}
+    assert {"--dry-run", "--older-than", "--pg-cron", "--job-name", "--database"} <= (
+        shown
+    )
+    (second_database,) = [
+        namespace for namespace in parsed.values() if namespace.database is not None
+    ]
+    assert second_database.database == "billing"
+    assert second_database.pg_cron is not None
+
+
+def test_when_the_second_database_line_is_run__then_it_prints_schedule_in_database(
+    cleanup_app: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The line that names another database prints ``cron.schedule_in_database``."""
+    (line,) = [line for line in _cleanup_lines() if "--database" in line]
+    arguments = shlex.split(line)[4:]
+    printed = _run_cleanup(arguments, cleanup_app, tmp_path, capsys)
+    assert printed.startswith("SELECT cron.schedule_in_database(")
+    assert printed.endswith(", 'billing');\n")
