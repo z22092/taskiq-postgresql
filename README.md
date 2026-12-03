@@ -497,11 +497,20 @@ setup its README describes at `v1.6.8`; read that README for your version.
    table as you configured it, without a schema, and a new session takes the
    `search_path` of its role and database, not the one in your application's
    connection string. With the table outside the default path, set it for the
-   role (names here are examples):
+   role (names here are examples; `taskiq` is the schema that holds the table):
 
    ```sql
-   ALTER ROLE taskiq IN DATABASE app SET search_path = taskiq, public;
+   ALTER ROLE taskiq IN DATABASE app SET search_path = taskiq;
    ```
+
+   The example leaves `public` out on purpose: the job resolves the table, and
+   any function a trigger on it calls without a schema, through this path, and
+   the first match wins. `pg_catalog` is searched first unless the path names
+   it. A schema that other roles can create objects in has no place on the
+   path: in a database upgraded from PostgreSQL 14 or earlier, everyone can
+   create objects in `public` unless `REVOKE CREATE ON SCHEMA public FROM PUBLIC`
+   was run. See the PostgreSQL documentation on
+   [schemas](https://www.postgresql.org/docs/current/ddl-schemas.html).
 
 Build the backend with `cleanup_interval=None` in every process, as for the
 `taskiq scheduler`: the command exits with 2 for a backend whose built-in timer
@@ -527,6 +536,10 @@ SELECT cron.schedule('taskiq_postgresql.cleanup.taskiq_results', '*/5 * * * *', 
   backlog. `pg_cron` starts one instance of a job at a time and queues a second
   until the first ends. The lock above still applies: a run that finds it held
   deletes nothing.
+- A session that keeps the lock for good stops every cleanup, whichever way it
+  runs, and none of them reports it as a failure: the CLI exits with 0 and
+  `cron.job_run_details` records the run as a success. An advisory lock needs no
+  privilege to take. "A held lock" below shows how to find it.
 - `--older-than` and `--batch-size` set the age and the batch size written into
   the SQL, and the warning for an `--older-than` below `result_ttl` is the same.
 - The schedule takes the five numeric fields `register_cleanup` takes. The
@@ -545,13 +558,46 @@ SELECT cron.schedule('taskiq_postgresql.cleanup.taskiq_results', '*/5 * * * *', 
   permissions of the role that called it, and a role sees only its own jobs.
   Schedule it with the role that writes the results, which needs `SELECT`,
   `UPDATE` and `DELETE` on the table ([Privileges](#privileges)), not with a
-  superuser, who bypasses the privilege checks. The command
-  lives in the `cron.job` table, so anyone who can write that table can change
-  it.
+  superuser. The reason is more than the privilege checks a superuser skips:
+  each run's `DELETE` fires the triggers on the results table, and a trigger
+  function runs as the role that runs the `DELETE` unless it is declared
+  `SECURITY DEFINER`. The table's name, and any function a trigger calls
+  without a schema, resolve through that role's `search_path`. So a job that
+  belongs to a role more privileged than the table's owner lets the owner, or
+  anyone who can create a relation of the same name earlier on that path, run
+  SQL as that role every time the job fires. Keep the job's owner no more
+  privileged than the table's owner, and keep schemas that other roles can
+  write to off its `search_path` (step 6). The command lives in the `cron.job`
+  table, so anyone who can write that table can change it.
 - `pg_cron` records each run in `cron.job_run_details`: the job, the status, a
   return message and the start and end times. It does not clean that table, and
   `cron.log_run = off` turns it off. Look there first when a job does not do
   what you expect, and use `--dry-run` for the number of results that are due.
+
+**A held lock.** This query shows the sessions that hold, or wait for, the
+cleanup lock of the default table. For another table, put its name, in lower
+case, in the last `hashtext`:
+
+```sql
+SELECT l.pid, l.granted, a.usename, a.application_name, a.state, a.xact_start, a.query
+FROM pg_locks AS l
+JOIN pg_stat_activity AS a ON a.pid = l.pid
+WHERE l.locktype = 'advisory'
+  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND l.objsubid = 2
+  AND l.classid = hashtext('taskiq_postgresql.cleanup')::oid
+  AND l.objid = hashtext('taskiq_results')::oid;
+```
+
+`pg_locks` shows the two keys of an advisory lock as `oid`, which is unsigned,
+and `hashtext` returns a signed integer, hence the casts. A cleanup that is
+running holds the lock until its statement ends, so a row that stays for
+minutes is the one to look at: `xact_start` says since when, and
+`pg_terminate_backend(pid)` ends that session. The details of another role's
+session need a superuser or a member of `pg_read_all_stats`. Watch the table as
+well: its size (`pg_total_relation_size('taskiq_results')`) and the age of its
+oldest row, `SELECT now() - min(updated_at) FROM taskiq_results`, which should
+stay near `result_ttl` plus the time between runs.
 
 **Stopping the job.** Remove it by name, in the `pg_cron` database. The name
 below is the default for the example's table; with `--job-name`, use that one:
@@ -565,7 +611,8 @@ it is called, the one `pg_cron` is installed in. For a results table in
 another database of the same server, `--database NAME` prints
 `cron.schedule_in_database(..., 'NAME')` instead (version 1.4 of `pg_cron` or
 later, which step 1 above already asks for). `NAME` is 1 to 63 bytes with no
-control character or line break. Like `--job-name`, it takes one result
+control character, line break or invisible format character (such as a
+zero-width space or a right-to-left override). Like `--job-name`, it takes one result
 backend: with several, the command exits with 2, so run it once for each
 database. Both jobs are created in the `pg_cron`
 database and the default name has no database in it, so give each its own name
