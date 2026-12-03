@@ -48,7 +48,11 @@ Modules = Callable[..., str]
 
 
 def app_source(
-    *, table: str = TABLE, messages: str = "jobs_messages", **options: str
+    *,
+    table: str = TABLE,
+    messages: str = "jobs_messages",
+    dsn: str = 'os.environ["POSTGRESQL_URL"]',
+    **options: str,
 ) -> str:
     """
     Return the source of an application with one broker and its result backend.
@@ -56,6 +60,8 @@ def app_source(
     Args:
         table: The table of the result backend.
         messages: The table of the broker.
+        dsn: The source text of the connection string both components take; the
+            environment's by default.
         **options: Further options of the result backend, as source text, such
             as ``result_ttl="timedelta(days=7)"``.
 
@@ -68,7 +74,7 @@ def app_source(
         "import os\n"
         "from datetime import timedelta\n\n"
         "from taskiq_postgresql import PostgresqlBroker, PostgresqlResultBackend\n\n"
-        'dsn = os.environ["POSTGRESQL_URL"]\n'
+        f"dsn = {dsn}\n"
         'driver = os.environ.get("APP_DRIVER", "asyncpg")\n\n'
         "result_backend = PostgresqlResultBackend(\n"
         "    dsn=dsn,\n"
@@ -422,6 +428,115 @@ def test_cleanup_job_name_refuses_more_than_one_result_backend(
     assert UNKNOWN_COMMAND not in err
     assert "names one pg_cron job" in err
     assert (code, out) == (2, "")
+
+
+def test_cleanup_database_refuses_more_than_one_result_backend(
+    modules: Modules,
+    cleanup: Callable[..., tuple[int, str, str]],
+) -> None:
+    # One name for every job would put a table in a database that lacks it.
+    first = modules(table="first_results", cleanup_interval="None")
+    second = modules(table="second_results", cleanup_interval="None")
+
+    code, out, err = cleanup(
+        f"{first}:broker",
+        f"{second}:broker",
+        "--pg-cron",
+        SCHEDULE,
+        "--older-than",
+        "3600",
+        "--database",
+        "billing",
+    )
+
+    assert UNKNOWN_COMMAND not in err
+    assert "names one database" in err
+    assert (code, out) == (2, "")
+
+
+def shared_table(modules: Modules, *dsns: str) -> list[str]:
+    """Write one application per DSN source, all with the same result table."""
+    return [
+        modules(
+            table="shared_results",
+            dsn=dsn,
+            result_ttl="timedelta(days=7)",
+            cleanup_interval="None",
+        )
+        for dsn in dsns
+    ]
+
+
+def test_cleanup_says_which_result_backend_a_repeated_table_leaves_out(
+    modules: Modules,
+    cleanup: Callable[..., tuple[int, str, str]],
+) -> None:
+    first, second = shared_table(
+        modules,
+        repr("postgresql://u@one.invalid/orders"),
+        repr("postgresql://u@two.invalid/billing"),
+    )
+
+    code, out, err = cleanup(
+        f"{first}:broker",
+        f"{second}:broker",
+        "--pg-cron",
+        SCHEDULE,
+    )
+
+    # One call, as before: the first result backend keeps the table.
+    assert out == expected(table="shared_results", seconds=WEEK)
+    assert code == 0
+    (line,) = err.splitlines()
+    assert line.startswith(f"{PROG}: warning: {second}:broker")
+    assert "shared_results" in line
+    assert f"{first}:broker" in line
+    # Never a connection string, not even its host.
+    assert "invalid" not in err
+
+
+def test_cleanup_stays_silent_when_a_repeated_table_has_one_connection_string(
+    modules: Modules,
+    cleanup: Callable[..., tuple[int, str, str]],
+) -> None:
+    first, second = shared_table(
+        modules,
+        repr("postgresql://u@one.invalid/orders"),
+        repr("postgresql://u@one.invalid/orders"),
+    )
+
+    code, out, err = cleanup(
+        f"{first}:broker",
+        f"{second}:broker",
+        "--pg-cron",
+        SCHEDULE,
+    )
+
+    assert out == expected(table="shared_results", seconds=WEEK)
+    assert (code, err) == (0, "")
+
+
+def test_cleanup_never_resolves_a_dsn_callable_to_compare_a_repeated_table(
+    modules: Modules,
+    cleanup: Callable[..., tuple[int, str, str]],
+) -> None:
+    # The callable raises when it is called: a comparison that resolved it
+    # would end with 1, and --pg-cron connects to nothing.
+    first, second = shared_table(
+        modules,
+        repr("postgresql://u@one.invalid/orders"),
+        "(lambda: 1 / 0)",
+    )
+
+    code, out, err = cleanup(
+        f"{first}:broker",
+        f"{second}:broker",
+        "--pg-cron",
+        SCHEDULE,
+    )
+
+    assert out == expected(table="shared_results", seconds=WEEK)
+    assert (code, err) == (0, "")
 
 
 def test_cleanup_pg_cron_prints_one_schedule_per_result_backend_and_connects_nowhere(
