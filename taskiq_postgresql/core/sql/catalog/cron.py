@@ -40,8 +40,10 @@ _JOB_NAME: Final = re.compile(
 _SCHEDULE_TEXT: Final = re.compile(rf"[0-9*,/ -]{{1,{MAX_CRON_SCHEDULE_TEXT}}}")
 # Control characters and line breaks, which no database name should hold and
 # which would break the line of a file or of a log; the surrogates, which have
-# no UTF-8 spelling.
-_REFUSED_IN_DATABASE: Final = frozenset({"Cc", "Cs", "Zl", "Zp"})
+# no UTF-8 spelling; the format characters (zero-width and bidirectional
+# controls), which print as nothing or reorder what is around them, so the SQL
+# a person reads before running it could differ from what the server gets.
+_REFUSED_IN_DATABASE: Final = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 # One template for every call: the function and its arguments, each argument a
 # literal. ``cron.schedule`` and ``cron.schedule_in_database`` differ only in
@@ -130,8 +132,9 @@ def check_cron_database_name(name: str) -> str:
         TypeError: if ``name`` is not a ``str``.
         ValueError: if ``name`` is empty, is over 63 bytes in UTF-8, or holds a
             control character (Unicode ``Cc``, which includes NUL, tab, line
-            breaks and DEL), a surrogate (``Cs``) or a line or paragraph
-            separator (``Zl``, ``Zp``).
+            breaks and DEL), a format character (``Cf``, such as a
+            zero-width space or a right-to-left override), a surrogate
+            (``Cs``) or a line or paragraph separator (``Zl``, ``Zp``).
     """
     if not isinstance(name, str):
         msg = f"database name must be a str, not {type(name).__name__}"
@@ -145,7 +148,8 @@ def check_cron_database_name(name: str) -> str:
     ):
         msg = (
             f"database name must be 1 to {MAX_CRON_DATABASE_NAME_BYTES} bytes "
-            f"with no control character or line break, got {name!r:.50}"
+            "with no control character, line break or invisible format "
+            f"character, got {name!r:.50}"
         )
         raise ValueError(msg)
     return _plain(name)
