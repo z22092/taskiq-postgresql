@@ -184,3 +184,71 @@ async def test_another_dsn_on_a_shared_instance_is_refused(name: str) -> None:
     # The refusal does not quote the string that was refused.
     assert secret not in str(caught.value)
     assert "elsewhere" not in str(caught.value)
+
+
+class _Plugin:
+    """The entry-point attributes the registry reads of a third-party driver."""
+
+    name = "acme"
+    dist = None
+    extras: list[str] = []  # noqa: RUF012
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+
+    def load(self) -> Any:
+        return self._factory
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_plugin_whose_factory_returns_no_driver_is_named_at_construction(
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    password, in_dsn = word(), word()
+    monkeypatch.setattr(
+        "taskiq_postgresql.core.registry.entry_points",
+        lambda *, group: [_Plugin(lambda **options: object())],
+    )
+
+    with pytest.raises(TypeError) as caught:
+        _build(kind, "acme", f"postgresql://u:{in_dsn}@localhost/db", password=password)
+
+    error = caught.value
+    # Which plugin, which component, and what the factory had to return.
+    assert "'acme'" in str(error)
+    assert COMPONENTS[kind].__name__ in str(error)
+    assert "Driver" in str(error)
+    for secret in (password, in_dsn, "password"):
+        for text in (str(error), repr(error), repr(error.args)):
+            assert secret not in text
+    assert error.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("name", "key"),
+    [
+        ("asyncpg", "listen_options"),
+        ("psqlpy", "listen_options"),
+        ("psycopg", "listen_options"),
+        ("psqlpy", "listen_probe_timeout"),
+        ("psycopg", "listen_probe_timeout"),
+    ],
+)
+def test_the_broker_names_an_option_it_sets_itself(name: str, key: str) -> None:
+    value = word()
+
+    with pytest.raises(TypeError) as caught:
+        PostgresqlBroker(
+            DSN,
+            driver=name,  # type: ignore[arg-type]
+            connection_kwargs={key: value},
+        )
+
+    text = str(caught.value)
+    # The key at fault, the component, and no internal function; never the value.
+    assert repr(key) in text
+    assert "PostgresqlBroker" in text
+    assert "resolve_driver" not in text
+    for shown in (text, repr(caught.value), repr(caught.value.args)):
+        assert value not in shown
