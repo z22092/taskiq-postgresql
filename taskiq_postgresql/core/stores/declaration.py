@@ -1,4 +1,4 @@
-"""The declaration of a table: what a component hands its driver."""
+"""The declaration of a table: what a component hands its store."""
 
 from __future__ import annotations
 

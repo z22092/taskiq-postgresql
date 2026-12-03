@@ -421,8 +421,9 @@ class PostgresqlBroker(AsyncBroker):
 
     def _configure_store(self) -> None:
         """Hand the recovery settings to the store."""
-        # Attributes, not constructor arguments: the bundled drivers pass every
-        # keyword argument on to the connection.
+        # Attributes the store reads at each use, so a setting changed after
+        # the constructor reaches the claims and the health checks. The driver
+        # of a name got the deadline of its first LISTEN when it was built.
         self._store.configure(self.query_timeout, self.health_check_interval)
 
     @property

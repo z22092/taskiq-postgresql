@@ -87,7 +87,7 @@ class Case:
     name: str
     kind: str
     call: Callable[[Any], Awaitable[Any]]
-    # The data method of the driver that today's path calls.
+    # What the retired driver interface called this operation; not asserted.
     today: str
     # Whether the port is asked to ``fetch`` or to ``execute`` it.
     sent: str
@@ -406,8 +406,8 @@ async def test_a_schedule_row__keeps_the_stored_value_the_codec_would_decode() -
 
     (row,) = await store.rows()
 
-    # The port's codec turns JSONB text into a dict; today's drivers hand the
-    # column back as they got it, and so does the store.
+    # The port's codec turns JSONB text into a dict; the store hands the
+    # column back as it got it.
     assert port.decode(SCHEDULE, store._table.schedule.bind_type) != SCHEDULE
     assert row == {"id": TASK, "schedule": SCHEDULE}
     assert type(row["schedule"]) is str
@@ -500,7 +500,7 @@ async def test_a_driver_that_does_not_shape_before_the_lend__fails_inside_it(
     assert port.events == ["lend", "encode", "release"]
 
 
-# The claims and the cleanup batch are bounded like today's fetch_row.
+# The claims and the cleanup batch are bounded like any other fetch of the store.
 
 CLAIMS = {
     "claim_due": ("broker", lambda s: s.claim_due("chan"), {"message": b"m"}),
@@ -662,12 +662,10 @@ async def test_a_cleanup_binds_the_seconds_as_a_float_and_the_folded_table() -> 
     assert type(binds[2]) is float
 
 
-# The statements are built once per driver, for the table of that driver.
+# The statements are built once, with the store, for the table of its component.
 
 
-async def test_a_store_with_two_builders__keeps_what_each_built_for_its_driver() -> (
-    None
-):
+async def test_a_store_builds_its_statements_once_and_a_new_driver_runs_them() -> None:
     first, second = FakePort(), FakePort()
     held = [first]
     built_by: dict[str, list[str]] = {"insert": [], "claim": []}
@@ -685,7 +683,7 @@ async def test_a_store_with_two_builders__keeps_what_each_built_for_its_driver()
         patch.setattr(ClaimDueQuery, "statement", counting("claim"))
         store = port_store(held, "broker", "first_table")
         once = {name: list(tables) for name, tables in built_by.items()}
-        # The two builders alternate on every call; neither may build again.
+        # The insert and the claim alternate on every call; neither builds again.
         for _ in range(2):
             await store.insert(MESSAGE, "chan", 0.0)
             await store.claim_due("chan")

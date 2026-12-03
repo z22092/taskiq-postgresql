@@ -1,4 +1,4 @@
-"""Integration tests for the listen drivers against a real PostgreSQL."""
+"""Integration tests for the listen hold against a real PostgreSQL."""
 
 import asyncio
 import logging

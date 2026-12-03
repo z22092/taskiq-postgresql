@@ -254,7 +254,7 @@ class PostgresqlSchedulerSource(ScheduleSource):
             SchemaNotReadyError: with ``run_migrations=False``, if the table
                 or one of its columns is missing.
         """
-        # Binds again here, for a driver swapped in after the constructor.
+        # Bound here, with the string a DSN callable resolves to.
         self._store.bind(self.dsn)
         await self._store.start()
 
