@@ -508,6 +508,16 @@ still accepted. The options are the ones of the library the driver wraps:
 | `psycopg` | `psycopg_pool.AsyncConnectionPool` | `psycopg.AsyncConnection.connect` |
 | `psqlpy` | `psqlpy.ConnectionPool` | `psqlpy.ConnectionPool` |
 
+The `LISTEN` connection of a driver instance takes the connection options of
+its pool, so a TLS or credential option given once reaches both. The options
+that exist for the pool alone stay out: for `asyncpg` those that size it or
+hook its connections (`init_size`, `min_size`, `max_size`, `max_queries`,
+`max_inactive_connection_lifetime`, `connect`, `setup`, `init`, `reset` and
+`loop`); for `psqlpy` `max_db_pool_size` and `conn_recycling_method`; for
+`psycopg` everything but the pool's `kwargs`, which holds the options of its
+connections. Give `listen_options` to use another set: it replaces them, and is
+not merged with them.
+
 ```python
 import os
 
@@ -613,8 +623,8 @@ certificate and its host name, each driver takes its own options:
 - **psqlpy**: the `ssl_mode` and `ca_file` keyword arguments.
 
 The blocks below give each component its own driver instance, with the options
-in its constructor: `listen_options` for the connection of the broker's
-`LISTEN`, and the rest for the pool.
+in its constructor. The broker's `LISTEN` connection takes the same options as
+its pool, so it verifies the server too.
 
 ```python
 import os
@@ -627,7 +637,7 @@ from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 dsn = os.environ["POSTGRESQL_URL"]
 tls = {"ssl": ssl.create_default_context(cafile="/path/to/ca.pem")}
 
-broker = PostgresqlBroker(dsn=dsn, driver=AsyncpgDriver(listen_options=tls, **tls))
+broker = PostgresqlBroker(dsn=dsn, driver=AsyncpgDriver(**tls))
 result_backend = PostgresqlResultBackend(dsn=dsn, driver=AsyncpgDriver(**tls))
 scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver=AsyncpgDriver(**tls))
 ```
@@ -666,7 +676,7 @@ from taskiq_postgresql.scheduler_source import PostgresqlSchedulerSource
 dsn = os.environ["POSTGRESQL_URL"]
 tls = {"ssl_mode": SslMode.VerifyFull, "ca_file": "/path/to/ca.pem"}
 
-broker = PostgresqlBroker(dsn=dsn, driver=PsqlpyDriver(listen_options=tls, **tls))
+broker = PostgresqlBroker(dsn=dsn, driver=PsqlpyDriver(**tls))
 result_backend = PostgresqlResultBackend(dsn=dsn, driver=PsqlpyDriver(**tls))
 scheduler_source = PostgresqlSchedulerSource(dsn=dsn, driver=PsqlpyDriver(**tls))
 ```

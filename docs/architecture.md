@@ -56,8 +56,11 @@ the pool options and as `listen_options`, the options of the `LISTEN`
 connection, and, to the bundled psqlpy and psycopg only, its `query_timeout` as
 `listen_probe_timeout`, the deadline of the first `LISTEN`. An instance is
 used as it is, with no copy, so it carries its own options (and its own
-`listen_probe_timeout`, 30 seconds by default for psqlpy and psycopg), and two
-components given one instance and one connection string share its handle.
+`listen_probe_timeout`, 30 seconds by default for psqlpy and psycopg). Its
+`LISTEN` connection takes the connection options of its pool (every option but
+the ones that exist for the pool alone) unless it was given `listen_options`,
+which replace them whole. Two components given one instance and one connection
+string share its handle.
 The same function refuses an instance given together with connection
 options, a class where an instance belongs, any other type, and a plugin
 whose factory returns something that is not a driver, each with a `TypeError`
@@ -142,8 +145,9 @@ protocols, never builds SQL, and registers a factory under the
 The three bundled drivers are adapters of the port: `AsyncpgDriver`
 (`drivers/_asyncpg_port.py`), `PsycopgDriver` (`drivers/_psycopg_port.py`) and
 `PsqlpyDriver` (`drivers/_psqlpy_port.py`). Their constructors take the options
-of the pool, `listen_options` for the connection of a listener and, for
-psqlpy and psycopg, `listen_probe_timeout`. The stores send each statement
+of the pool, `listen_options` for the connection of a listener (the
+pool's connection options when it is not given) and, for psqlpy and psycopg,
+`listen_probe_timeout`. The stores send each statement
 through `core/stores/port_calls.py` (`fetch_first`, `fetch_rows`,
 `execute_statement`) and run startup through `start_store`. A failed startup
 closes what it opened before it raises.

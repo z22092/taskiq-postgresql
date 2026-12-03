@@ -17,10 +17,10 @@ import os
 import socket
 from asyncio import TimeoutError as AsyncTimeoutError
 from asyncio import wait_for
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from types import TracebackType
-from typing import Any, Optional, cast
+from typing import Any, Final, Optional, cast
 from weakref import WeakSet
 
 from psycopg import AsyncConnection, AsyncRawCursor
@@ -47,6 +47,37 @@ from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn, is_ambiguous_uri
 
 logger = logging.getLogger(__name__)
+
+# Where ``AsyncConnectionPool`` keeps the options of the connections it makes
+# (``AsyncConnection.connect`` takes them as keyword arguments). Every other
+# option of the pool (its size, its timeouts, its callbacks) is for the pool
+# alone, so a listener that inherits the pool's options takes this one only. The
+# host and the libpq parameters (TLS among them) are in the connection string,
+# which a listener has too.
+_CONNECTION_OPTIONS: Final = "kwargs"
+
+# The listener sets these two itself, so an inherited one would be a duplicate
+# keyword argument of ``connect``.
+_SET_BY_LISTENER: Final = frozenset({"autocommit", "cursor_factory"})
+
+
+def _inherited_options(pool_options: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Return the connection options of a pool, as a listener's connection takes them.
+
+    Args:
+        pool_options: the options the driver was given for its pool.
+
+    Returns:
+        A copy of the pool's connection options without the two the listener
+        sets itself. Empty when the pool has none, or has a callable that makes
+        them for each connection, since there is nothing to copy before one
+        is made.
+    """
+    given = pool_options.get(_CONNECTION_OPTIONS)
+    if not isinstance(given, Mapping):
+        return {}
+    return {key: value for key, value in given.items() if key not in _SET_BY_LISTENER}
 
 
 def sql(query: str) -> LiteralString:
@@ -114,9 +145,9 @@ class PsycopgDriver(DefaultCodec, DriverBase):
     The psycopg driver of the port.
 
     Every keyword argument is an option of ``AsyncConnectionPool``, read when
-    the pool is made. The listener's connection takes ``listen_options``
-    instead, since ``AsyncConnection.connect`` refuses the options that size a
-    pool.
+    the pool is made. The listener's connection takes the connection options of
+    the pool (its ``kwargs``) unless ``listen_options`` is given, since
+    ``AsyncConnection.connect`` refuses the options that size a pool.
     """
 
     name = "psycopg"
@@ -133,7 +164,9 @@ class PsycopgDriver(DefaultCodec, DriverBase):
 
         Args:
             listen_options: options of ``AsyncConnection.connect``, for the
-                connection of a listener.
+                connection of a listener. ``None`` gives it the ``kwargs`` of
+                the pool; a dict replaces them entirely, and is not merged
+                with them.
             listen_probe_timeout: seconds the first ``LISTEN`` of a listener
                 may take before its connection is given up; ``None`` waits
                 with no deadline. 30 seconds by default.
@@ -141,7 +174,11 @@ class PsycopgDriver(DefaultCodec, DriverBase):
         """
         super().__init__()
         self._pool_options = pool_options
-        self._listen_options = {} if listen_options is None else listen_options
+        self._listen_options = (
+            _inherited_options(pool_options)
+            if listen_options is None
+            else listen_options
+        )
         self._listen_probe_timeout = listen_probe_timeout
 
     def _new_handle(self, dsn_source: Dsn) -> "PsycopgHandle":
@@ -193,11 +230,19 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
     async def _create_pool(self) -> AsyncConnectionPool:
         # Made closed: its worker tasks start at the first borrow, which opens
         # it, and the handle's release closes it.
+        options = dict(self._pool_options)
+        given = options.get(_CONNECTION_OPTIONS)
+        connection_options: dict[str, Any] = {}
+        if isinstance(given, Mapping):
+            # Merged, so the pool's connections keep both the options given and
+            # the raw cursor the adapter needs, which wins.
+            connection_options = dict(given)
+            del options[_CONNECTION_OPTIONS]
         return AsyncConnectionPool(
             self._conninfo(),
-            kwargs={"cursor_factory": AsyncRawCursor},
+            kwargs={**connection_options, "cursor_factory": AsyncRawCursor},
             open=False,
-            **self._pool_options,
+            **options,
         )
 
     def _borrow(

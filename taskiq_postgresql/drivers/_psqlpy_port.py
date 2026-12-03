@@ -19,7 +19,7 @@ from asyncio import TimeoutError as AsyncTimeoutError
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from types import TracebackType
-from typing import Any, Optional, Union, cast
+from typing import Any, Final, Optional, Union, cast
 from uuid import UUID
 
 from psqlpy import Connection as PsqlpyConnection
@@ -47,6 +47,12 @@ from taskiq_postgresql.utils.dsn import Dsn
 logger = logging.getLogger(__name__)
 
 NO_NESTING = "psqlpy cannot nest a transaction inside another"
+
+# The options ``ConnectionPool`` has beyond the ones of psqlpy's ``connect``:
+# they size the pool and say how its connections are recycled. A listener keeps
+# one connection in a pool of its own, so it inherits the other options of the
+# pool (TLS, user, password, timeouts, keepalives) and not these.
+_POOL_ONLY_OPTIONS: Final = frozenset({"max_db_pool_size", "conn_recycling_method"})
 
 
 def is_dsn_parse_error(error: ConnectionPoolBuildError) -> bool:
@@ -94,7 +100,8 @@ class PsqlpyDriver(DriverBase):
 
     Every keyword argument is an option of psqlpy's ``ConnectionPool``, read
     when the pool is made. The listener has a pool of its own, built from
-    ``listen_options``.
+    ``listen_options``, or from the options of the pool that are not about its
+    size when ``listen_options`` is not given.
     """
 
     name = "psqlpy"
@@ -114,7 +121,9 @@ class PsqlpyDriver(DriverBase):
 
         Args:
             listen_options: options of ``ConnectionPool``, for the pool that
-                holds the connection of a listener.
+                holds the connection of a listener. ``None`` gives it the
+                pool's options except the ones that exist for the pool's size;
+                a dict replaces them entirely, and is not merged with them.
             listen_probe_timeout: seconds the first ``LISTEN`` of a listener
                 may take before its pool is given up; ``None`` waits with no
                 deadline. 30 seconds by default.
@@ -122,7 +131,15 @@ class PsqlpyDriver(DriverBase):
         """
         super().__init__()
         self._pool_options = pool_options
-        self._listen_options = {} if listen_options is None else listen_options
+        self._listen_options = (
+            {
+                key: value
+                for key, value in pool_options.items()
+                if key not in _POOL_ONLY_OPTIONS
+            }
+            if listen_options is None
+            else listen_options
+        )
         self._listen_probe_timeout = listen_probe_timeout
 
     def encode(self, value: object, type_: ParamType) -> object:

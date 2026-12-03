@@ -17,7 +17,7 @@ from asyncio import TimeoutError as AsyncTimeoutError
 from asyncio import wait_for
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any, Optional
+from typing import Any, Final, Optional
 
 from asyncpg import Connection as AsyncpgConnection
 from asyncpg import Pool
@@ -40,14 +40,35 @@ from taskiq_postgresql.utils.dsn import Dsn
 
 logger = logging.getLogger(__name__)
 
+# The options of ``create_pool`` that size the pool or hook the connections it
+# makes. ``connect`` refuses them, or they mean nothing for one connection, so a
+# listener that inherits the pool's options leaves them out. Every other option
+# of ``create_pool`` is one of ``connect`` (``connect_kwargs``): TLS, user,
+# password, timeouts, server settings, and it is inherited as it is.
+_POOL_ONLY_OPTIONS: Final = frozenset(
+    {
+        "init_size",
+        "min_size",
+        "max_size",
+        "max_queries",
+        "max_inactive_connection_lifetime",
+        "connect",
+        "setup",
+        "init",
+        "reset",
+        "loop",
+    },
+)
+
 
 class AsyncpgDriver(DefaultCodec, DriverBase):
     """
     The asyncpg driver of the port.
 
     Every keyword argument is an option of asyncpg's ``create_pool``, read when
-    the pool is made. The listener's connection takes ``listen_options``
-    instead, since ``connect`` refuses the options that size a pool.
+    the pool is made. The listener's connection takes the connection options of
+    the pool (TLS, user, password and the like) unless ``listen_options`` is
+    given, since ``connect`` refuses the options that size a pool.
     """
 
     name = "asyncpg"
@@ -66,12 +87,22 @@ class AsyncpgDriver(DefaultCodec, DriverBase):
 
         Args:
             listen_options: options of asyncpg's ``connect``, for the
-                connection of a listener.
+                connection of a listener. ``None`` gives it the pool's
+                options except the ones that exist for the pool alone; a
+                dict replaces them entirely, and is not merged with them.
             **pool_options: options of asyncpg's ``create_pool``.
         """
         super().__init__()
         self._pool_options = pool_options
-        self._listen_options = {} if listen_options is None else listen_options
+        self._listen_options = (
+            {
+                key: value
+                for key, value in pool_options.items()
+                if key not in _POOL_ONLY_OPTIONS
+            }
+            if listen_options is None
+            else listen_options
+        )
 
     def _new_handle(self, dsn_source: Dsn) -> "AsyncpgHandle":
         return AsyncpgHandle(
