@@ -31,13 +31,11 @@ from taskiq_postgresql.core.stores.schema import (
     resolve_driver,
     schema_store,
 )
-from taskiq_postgresql.exceptions import DatabaseConnectionError
+from taskiq_postgresql.exceptions import DatabaseConnectionError, SchemaNotReadyError
 from tests.helpers import build_component
 from tests.unit.fake_port import FakePort, catalog_text
 
 if TYPE_CHECKING:
-    from taskiq_postgresql.core.port.protocol import Row
-    from taskiq_postgresql.core.sql import Statement
     from taskiq_postgresql.migrations import ComponentKind
 
 DSN = "postgresql://postgres@localhost:5432/postgres"
@@ -81,29 +79,44 @@ def _catalog_statement(schema: migrations.TableSchema) -> str:
 
 
 @pytest.mark.anyio
-async def test_migrate_turns_the_flag_on_only_while_it_starts() -> None:
+async def test_migrate_runs_every_pending_step_whatever_the_component_says() -> None:
     store, port = _store("broker", run_migrations=False)
-    schema = store.schema
-    seen: list[bool] = []
-
-    def answer(statement: Statement, params: tuple[object, ...]) -> list[Row]:
-        # The catalog read of the start is the first call: the flag is read there.
-        seen.append(store.run_migrations)
-        return [{"catalog": catalog_text(schema, 0)}]
-
-    port.connection_.answer = answer
+    schema = _answer_catalog(port, store, 0)
+    declaration = store.declaration
+    table = declaration.table
+    lock = MigrationLockQuery(table)
+    assert declaration.index_columns is not None
 
     await store.migrate(OTHER_DSN)
 
-    assert seen == [True]
+    # The component was built without the flag, yet the one catalog read is
+    # followed by the lock, the table, the index and every step, in one
+    # transaction.
+    assert port.connection_.calls == [
+        (_catalog_statement(schema), ()),
+        (lock.make_query(), tuple(lock.params())),
+        (CreateTableQuery(table, declaration.table_columns).script().text, ()),
+        (CreateIndexQuery(table).script(declaration.index_columns).text, ()),
+        *(
+            (declared_step_typed_script(table, step).text, ())
+            for step in declaration.steps
+        ),
+    ]
+    assert port.connection_.kinds.count("fetch") == 1
+    assert port.connection_.transactions == 1
+    # The setting is as it was found, and the call left no other trace.
     assert store.run_migrations is False
     assert store.kind == "broker"
     assert store.link.dsn == OTHER_DSN
     assert port.acquired == [OTHER_DSN]
-    # The table was missing and the flag was on, so the DDL ran once.
-    assert port.connection_.kinds[0] == "fetch"
-    assert "script" in port.connection_.kinds
-    assert port.connection_.kinds.count("fetch") == 1
+
+    # Control: the same store and catalog, started instead of migrated, run no
+    # DDL, so the DDL above came from migrate and not from the fake.
+    started, started_port = _store("broker", run_migrations=False)
+    _answer_catalog(started_port, started, 0)
+    with pytest.raises(SchemaNotReadyError):
+        await started.start()
+    assert started_port.connection_.kinds == ["fetch"]
 
 
 @pytest.mark.anyio
