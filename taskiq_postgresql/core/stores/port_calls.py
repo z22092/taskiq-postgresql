@@ -60,6 +60,10 @@ class PortLink:
         self.dsn = dsn
         self._hold: Optional[HandleHold] = None
         self._made_for: Optional[tuple[Driver, str]] = None
+        # The holds a swapped driver left behind while they held a handle: the
+        # link no longer reads them, but their pools are still open until
+        # release() gives them back.
+        self._replaced: list[HandleHold] = []
 
     @property
     def driver(self) -> Driver:
@@ -78,6 +82,8 @@ class PortLink:
             or made[0] is not driver
             or (hold.handle is None and made[1] != dsn)
         ):
+            if self._hold is not None and self._hold.handle is not None:
+                self._replaced.append(self._hold)
             hold = self._hold = HandleHold(driver, dsn)
             self._made_for = (driver, dsn)
         return hold
@@ -132,11 +138,29 @@ class PortLink:
         """
         Give the handle back, which closes the pool unless a listener holds one.
 
-        By force once ``query_timeout`` runs out, where the driver can.
+        By force once ``query_timeout`` runs out, where the driver can. The
+        handle of a driver the component swapped out goes back too, oldest
+        first and each with the same wait, then the current one; one that fails
+        does not keep the others from going back, and the first error is
+        raised.
         """
-        hold = self._hold
-        if hold is not None:
-            await hold.release(self.query_timeout)
+        failure: Optional[Exception] = None
+        # Taken off the list one at a time, so that a call cancelled midway
+        # leaves the rest for the next one.
+        while self._replaced:
+            hold = self._replaced.pop(0)
+            try:
+                await hold.release(self.query_timeout)
+            except Exception as error:
+                failure = failure or error
+        current = self._hold
+        if current is not None:
+            try:
+                await current.release(self.query_timeout)
+            except Exception as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
 
 async def fetch_first(
