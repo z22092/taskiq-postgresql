@@ -120,7 +120,9 @@ async def test_migrate_runs_every_pending_step_whatever_the_component_says() -> 
 
 
 @pytest.mark.anyio
-async def test_migrate_restores_the_flag_when_the_startup_fails() -> None:
+async def test_a_failed_migrate_keeps_the_setting_and_stops_after_the_catalog_read() -> (  # noqa: E501
+    None
+):
     store, port = _store("broker", run_migrations=True)
     port.connection_.error = RuntimeError("boom")
 
