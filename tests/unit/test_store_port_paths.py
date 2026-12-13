@@ -582,6 +582,64 @@ async def test_a_message_claim_that_fails__rolls_its_transaction_back(
     assert port.connection_.endings == ["rollback"]
 
 
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_whose_commit_hangs__is_aborted_and_delivers_nothing(
+    operation: str,
+) -> None:
+    kind, call, row = CLAIMS[operation]
+    port, store = built(kind, query_timeout=QUERY_TIMEOUT)
+    port.connection_.rows = [dict(row)]
+    port.connection_.commit_hang = True
+
+    started = time.monotonic()
+    # The row was read, but a COMMIT with no answer may not have committed.
+    with pytest.raises(asyncio.TimeoutError):
+        await call(store)
+    elapsed = time.monotonic() - started
+
+    assert QUERY_TIMEOUT <= elapsed < QUERY_TIMEOUT + ABORT_WAIT + SLACK
+    assert port.connection_.aborts == 1
+    assert port.connection_.endings == ["commit failed"]
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_whose_commit_fails__raises_and_delivers_nothing(
+    operation: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    kind, call, row = CLAIMS[operation]
+    port, store = built(kind)
+    port.connection_.rows = [dict(row)]
+    port.connection_.commit_error = RuntimeError("commit refused")
+
+    with caplog.at_level(logging.WARNING), pytest.raises(
+        RuntimeError,
+        match="commit refused",
+    ):
+        await call(store)
+
+    assert port.connection_.endings == ["commit failed"]
+    # Not taken for a failed release after a committed claim.
+    assert not [r for r in caplog.records if RELEASE_WARNING in r.getMessage()]
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_whose_row_cannot_be_decoded__stays_committed(
+    operation: str,
+) -> None:
+    kind, call, row = CLAIMS[operation]
+    port, store = built(kind)
+    port.connection_.rows = [dict(row)]
+    port.decode_error = ValueError("unreadable")
+
+    with pytest.raises(ValueError, match="unreadable"):
+        await call(store)
+
+    # Decoded after the COMMIT: a row that cannot be read is not rolled back
+    # to be claimed, and fail, on every sweep.
+    assert port.connection_.endings == ["commit"]
+
+
 @pytest.mark.parametrize("operation", CLAIMS)
 async def test_when_the_driver_cannot_abort__then_a_slow_claim_completes(
     operation: str,
