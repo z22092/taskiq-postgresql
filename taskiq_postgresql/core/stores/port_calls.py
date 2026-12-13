@@ -175,8 +175,8 @@ async def fetch_first(
     the lend gives. The query is bounded by ``query_timeout`` when the driver
     can abort one connection, and runs with no deadline when it cannot. A row
     read before the connection is given back is delivered even if giving it
-    back fails: the query is done, and a claim's ``DELETE`` has already taken
-    the row it returned.
+    back fails: the query is done, and a write it made has already committed
+    (the cleanup's ``CleanupQuery`` has deleted the rows it counts).
 
     Args:
         link: The store's link to its driver, which lends the connection.
@@ -232,7 +232,14 @@ async def claim_first(
 
     A ``COMMIT`` whose answer never came is a doubt no client can settle: the
     server may have committed it. The row is not delivered then, so it is
-    delivered at most once.
+    delivered at most once. A ``COMMIT`` that fails raises its error and
+    delivers nothing too.
+
+    Once the transaction has committed, the row is delivered even if giving
+    the connection back to the pool fails, which is logged as a warning: the
+    ``DELETE`` has already taken the row, and dropping it there would lose
+    the message. The row is decoded after the ``COMMIT``, so a row the codec
+    cannot read raises without being rolled back to be claimed again.
 
     Args:
         link: The store's link to its driver, which lends the connection.
