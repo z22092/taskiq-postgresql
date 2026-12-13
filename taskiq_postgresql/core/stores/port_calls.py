@@ -214,6 +214,75 @@ async def fetch_first(
     return first
 
 
+async def claim_first(
+    link: PortLink,
+    statement: Statement,
+    values: Sequence[object],
+) -> Optional[Row]:
+    """
+    Run a claim in a transaction that commits only once its row is read.
+
+    The claim takes its row (a ``DELETE ... RETURNING``), and the transaction
+    commits only after the row has come back, so the row leaves the table
+    only once the caller has it. The whole transaction, from ``BEGIN`` to
+    ``COMMIT``, is bounded by ``query_timeout`` when the driver can abort one
+    connection: a claim given up before its ``COMMIT`` drops the connection,
+    and the server rolls the ``DELETE`` back, so the row stays for the next
+    claim. A driver that cannot abort runs the transaction with no deadline.
+
+    A ``COMMIT`` whose answer never came is a doubt no client can settle: the
+    server may have committed it. The row is not delivered then, so it is
+    delivered at most once.
+
+    Args:
+        link: The store's link to its driver, which lends the connection.
+        statement: The claim, from the catalog.
+        values: The values to bind, in the order of ``statement.params``.
+
+    Returns:
+        The first row, decoded, or ``None`` when the claim took none.
+
+    Raises:
+        asyncio.TimeoutError: if the transaction did not commit within
+            ``query_timeout``.
+        ValueError: if ``values`` do not match the binds of ``statement``.
+    """
+    handle, port = await link.port_handle()
+    found: Any = _NOT_READ
+    try:
+        async with handle.connection(timeout=link.port_lease_timeout) as connection:
+            claiming = _in_transaction(
+                connection,
+                statement,
+                binds(port, statement, values),
+            )
+            if port.capabilities.abort:
+                found = await bounded(claiming, link.query_timeout, connection.abort)
+            else:
+                found = await claiming
+    except Exception as error:
+        if found is _NOT_READ:
+            raise
+        logger.warning(
+            "Releasing a connection to the pool failed after its query (%s)",
+            excerpt(repr(error)),
+        )
+    # Decoded after the COMMIT, as before: a row the codec cannot read is not
+    # rolled back to be claimed, and fail, again and again.
+    decoded = rows(port, statement, found[:1])
+    return decoded[0] if decoded else None
+
+
+async def _in_transaction(
+    connection: Connection,
+    statement: Statement,
+    args: Sequence[object],
+) -> list[Row]:
+    """Run ``statement`` in a transaction of ``connection``; return once committed."""
+    async with connection.transaction() as inside:
+        return await inside.fetch(statement, args)
+
+
 async def fetch_rows(
     link: PortLink,
     statement: Statement,

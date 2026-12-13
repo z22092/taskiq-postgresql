@@ -151,6 +151,8 @@ class FakeConnection:
         self.calls: list[Call] = []
         self.kinds: list[str] = []
         self.transactions = 0
+        # How each transaction ended, in order: "commit" or "rollback".
+        self.endings: list[str] = []
         self.aborts = 0
         self.rows: list[Row] = []
         self.answer: Optional[Answer] = None
@@ -193,9 +195,14 @@ class FakeConnection:
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[FakeConnection, None]:
-        """Count the transaction and lend this connection inside it."""
+        """Count the transaction, lend this connection inside it, record its end."""
         self.transactions += 1
-        yield self
+        try:
+            yield self
+        except BaseException:
+            self.endings.append("rollback")
+            raise
+        self.endings.append("commit")
 
     async def abort(self) -> None:
         """Count the abort and wake a fetch that hangs."""

@@ -14,8 +14,8 @@ from taskiq_postgresql.core.sql.catalog import (
     notify_statement,
 )
 from taskiq_postgresql.core.stores.port_calls import (
+    claim_first,
     execute_statement,
-    fetch_first,
     fetch_rows,
 )
 from taskiq_postgresql.core.stores.schema import TableStore
@@ -202,13 +202,15 @@ class MessageStore(TableStore):
         """
         Delete and return the oldest due message of ``channel``.
 
+        The ``DELETE`` commits only once the row is read, see ``claim_first``.
+
         Args:
             channel: The channel name, as configured.
 
         Returns:
             The row, or ``None`` when no message is due.
         """
-        return await fetch_first(self.link, self.claim_due_statement, [channel])
+        return await claim_first(self.link, self.claim_due_statement, [channel])
 
     async def claim_by_id(
         self,
@@ -218,6 +220,8 @@ class MessageStore(TableStore):
         """
         Delete and return the message ``message_id`` if it is due.
 
+        The ``DELETE`` commits only once the row is read, see ``claim_first``.
+
         Args:
             channel: The channel name, as configured.
             message_id: The id a NOTIFY named.
@@ -225,7 +229,7 @@ class MessageStore(TableStore):
         Returns:
             The row, or ``None`` when that message is not due or is gone.
         """
-        return await fetch_first(
+        return await claim_first(
             self.link,
             self.claim_by_id_statement,
             [channel, message_id],
