@@ -612,9 +612,12 @@ async def test_a_message_claim_whose_commit_fails__raises_and_delivers_nothing(
     port.connection_.rows = [dict(row)]
     port.connection_.commit_error = RuntimeError("commit refused")
 
-    with caplog.at_level(logging.WARNING), pytest.raises(
-        RuntimeError,
-        match="commit refused",
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(
+            RuntimeError,
+            match="commit refused",
+        ),
     ):
         await call(store)
 
