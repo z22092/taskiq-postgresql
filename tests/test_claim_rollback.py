@@ -22,7 +22,6 @@ import pytest
 from taskiq import AckableMessage
 
 from taskiq_postgresql import PostgresqlBroker
-
 from tests.helpers import can_abort, fetch_on_server
 from tests.test_listen_recovery import (
     LOGGER,
@@ -36,10 +35,10 @@ from tests.test_listen_recovery import (
 pytestmark = pytest.mark.anyio
 
 QUERY_TIMEOUT = 2.0
-# How long a later claim may take to get the row back: the server rolls the
-# given-up transaction back once it finds its client gone.
-RECLAIM_WITHIN = 15.0
-RECLAIM_PAUSE = 0.2
+# How long the given-up session may take to end once the lock is gone: the
+# server runs its DELETE, then finds its client gone and ends it.
+SESSION_ENDS_WITHIN = 15.0
+SESSION_POLL = 0.1
 
 
 @pytest.mark.parametrize("by_id", [False, True], ids=["due", "by-id"])
@@ -67,7 +66,6 @@ async def test_when_a_claim_is_given_up_before_its_commit__then_the_row_stays_fo
     # prepared.
     with_one_pooled_connection(worker, driver)
     await worker.startup()
-    blocker = await asyncpg.connect(postgresql_dsn)
     try:
         # Prepared now, with nothing to claim: a statement parsed under the
         # lock would wait before its DELETE was even sent, and prove nothing.
@@ -79,26 +77,38 @@ async def test_when_a_claim_is_given_up_before_its_commit__then_the_row_stays_fo
         )
         message_id = row["id"]
 
-        # SHARE conflicts with the ROW EXCLUSIVE lock a DELETE takes first.
-        holding = blocker.transaction()
-        await holding.start()
-        await blocker.execute(f"LOCK TABLE {postgres_table} IN SHARE MODE")
+        blocker = await asyncpg.connect(postgresql_dsn)
         try:
-            claimed = await claim(worker, by_id=by_id, message_id=message_id)
+            # SHARE conflicts with the ROW EXCLUSIVE lock a DELETE takes.
+            holding = blocker.transaction()
+            await holding.start()
+            await blocker.execute(f"LOCK TABLE {postgres_table} IN SHARE MODE")
+            try:
+                claimed = await claim(worker, by_id=by_id, message_id=message_id)
+                # The DELETE reached the server and still waits there, for a
+                # client that gave it up: else the test would prove nothing.
+                given_up = await waiting_on(postgresql_dsn, postgres_table)
+            finally:
+                # The server now runs the given-up DELETE.
+                await holding.commit()
         finally:
-            # The server now runs the given-up DELETE for a client that is gone.
-            await holding.commit()
+            await blocker.close()
 
         assert claimed is None
         assert len(messages(caplog, logging.ERROR, "got no answer")) == 1
+        assert len(given_up) == 1, f"backends waiting on the table: {given_up}"
+        # Gone, so its DELETE was committed or rolled back for good.
+        assert await session_ended(postgresql_dsn, given_up[0]), (
+            f"the given-up session {given_up[0]} did not end within "
+            f"{SESSION_ENDS_WITHIN} s"
+        )
 
-        again = await reclaimed(worker, by_id=by_id, message_id=message_id)
+        again = await claim(worker, by_id=by_id, message_id=message_id)
         assert again is not None, (
             "the given-up claim committed its DELETE: the message is lost"
         )
         assert again.data == message.message
     finally:
-        await blocker.close()
         await close(worker, postgresql_dsn)
 
 
@@ -114,19 +124,26 @@ async def claim(
     return await worker._claim_due()
 
 
-async def reclaimed(
-    worker: PostgresqlBroker,
-    *,
-    by_id: bool,
-    message_id: int,
-) -> Optional[AckableMessage]:
-    """Claim until the row comes back, or ``RECLAIM_WITHIN`` seconds pass."""
+async def waiting_on(dsn: str, table: str) -> list[int]:
+    """The pids of the backends waiting for a lock on ``table``."""
+    rows = await fetch_on_server(
+        dsn,
+        "SELECT pid FROM pg_locks WHERE relation = to_regclass($1) AND NOT granted",
+        table,
+    )
+    return [row["pid"] for row in rows]
+
+
+async def session_ended(dsn: str, pid: int) -> bool:
+    """Wait until backend ``pid`` is gone; ``False`` if it outlasts the wait."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + RECLAIM_WITHIN
+    deadline = loop.time() + SESSION_ENDS_WITHIN
     while loop.time() < deadline:
-        # The due claim skips the row while the aborted session still locks it.
-        found = await claim(worker, by_id=by_id, message_id=message_id)
-        if found is not None:
-            return found
-        await asyncio.sleep(RECLAIM_PAUSE)
-    return None
+        if not await fetch_on_server(
+            dsn,
+            "SELECT 1 FROM pg_stat_activity WHERE pid = $1",
+            pid,
+        ):
+            return True
+        await asyncio.sleep(SESSION_POLL)
+    return False
