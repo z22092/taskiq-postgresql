@@ -227,6 +227,44 @@ class Table:
         nullable=True,
     )
     not_before = NotBeforeColumn()
+    # Added by step 3 for the at-least-once delivery of ADR 0009. The lease
+    # itself lives in not_before, so the claims of earlier releases skip a
+    # leased row; these hold the claim count, the lease and the dead letter.
+    attempts = Column(
+        name="attempts",
+        type_="INT",
+        default="0",
+    )
+    lease_token = Column(
+        name="lease_token",
+        type_="UUID",
+        nullable=True,
+    )
+    dead_at = Column(
+        name="dead_at",
+        type_="TIMESTAMPTZ",
+        nullable=True,
+    )
+
+
+def lease_step(columns: Table) -> DeclaredStep:
+    """
+    Return step 3 of the broker's table: the lease columns, with no index.
+
+    The claims of ADR 0009 read the ``(channel, not_before, id)`` index of step
+    2, and a dead row's ``not_before`` is ``infinity``, so it falls outside
+    their range. A new index would also give the table one more derived name,
+    which would lower the longest table name a user may configure.
+
+    Args:
+        columns: The broker's columns.
+
+    Returns:
+        The step.
+    """
+    return DeclaredStep(
+        added_columns=[columns.attempts, columns.lease_token, columns.dead_at],
+    )
 
 
 def claim_step(table: str, columns: Table) -> DeclaredStep:
@@ -376,7 +414,10 @@ class PostgresqlBroker(AsyncBroker):
             ],
             created_at=self.columns.created_at,
             index_columns=[self.columns.primary_key],
-            steps=[claim_step(self.table_name, self.columns)],
+            steps=[
+                claim_step(self.table_name, self.columns),
+                lease_step(self.columns),
+            ],
         )
         # An instance was built with its own options, the deadline of its first
         # LISTEN among them: only a driver found by name is given these.

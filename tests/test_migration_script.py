@@ -173,14 +173,16 @@ def test_the_steps_are_the_sql_run_migrations_executes(
         assert later_steps == []
         assert (runtime.added_columns, runtime.added_indexes) == ((), ())
     elif kind == "broker":
-        (upgrade,) = later_steps
-        assert upgrade.number == 2  # noqa: PLR2004
-        script = "\n".join(f"{statement};" for statement in upgrade.statements)
-        assert script == AddColumnsQuery(runtime.table).make_query(
-            runtime.added_columns,
-            runtime.added_indexes,
-        )
-        assert upgrade.objects.nullable_columns == ()
+        claim, lease = later_steps
+        assert (claim.number, lease.number) == (2, 3)
+        add = AddColumnsQuery(runtime.table)
+        for described, declared in zip(later_steps, runtime.steps, strict=True):
+            script = "\n".join(f"{statement};" for statement in described.statements)
+            assert script == add.make_query(
+                declared.added_columns,
+                declared.added_indexes,
+            )
+            assert described.objects.nullable_columns == ()
     else:
         relax, stamp = later_steps
         assert (relax.number, stamp.number) == (2, 3)
@@ -265,6 +267,10 @@ def test_columns_and_indexes_are_described_without_sql_text() -> None:
             "NOW()",
             False,
         ),
+        # Added by step 3, after them.
+        ColumnSchema("attempts", "INT", "integer", None, False, "0", False),
+        ColumnSchema("lease_token", "UUID", "uuid", None, True, None, False),
+        ColumnSchema("dead_at", "TIMESTAMPTZ", "timestamptz", None, True, None, False),
     )
     assert broker.primary_key == broker.columns[0]
     assert broker.indexes == (
@@ -275,7 +281,7 @@ def test_columns_and_indexes_are_described_without_sql_text() -> None:
             "btree",
         ),
     )
-    assert [step.number for step in broker.steps] == [1, 2]
+    assert [step.number for step in broker.steps] == [1, 2, 3]
 
     scheduler = table_schema("scheduler_source")
     task_name = next(c for c in scheduler.columns if c.name == "task_name")

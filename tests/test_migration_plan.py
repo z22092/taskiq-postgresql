@@ -64,6 +64,10 @@ ALTER_NOTE = (
     "step 2 of taskiq_messages: ALTER TABLE takes an ACCESS EXCLUSIVE lock "
     "on taskiq_messages for a moment; every query on the table waits for it"
 )
+LEASE_ALTER_NOTE = (
+    "step 3 of taskiq_messages: ALTER TABLE takes an ACCESS EXCLUSIVE lock "
+    "on taskiq_messages for a moment; every query on the table waits for it"
+)
 INDEX_NOTE = (
     "step 2 of taskiq_messages: CREATE INDEX takes a SHARE lock on "
     "taskiq_messages; writes wait until the index is built"
@@ -72,6 +76,7 @@ INDEX_NOTE = (
 # tests against PostgreSQL check these against real catalogs.
 CATALOG_TYPES = {
     "serial": "integer",
+    "integer": "integer",
     "uuid": "uuid",
     "varchar": "character varying",
     "text": "text",
@@ -143,13 +148,23 @@ def test_a_missing_table_needs_every_step() -> None:
 
     plan = plan_migration([broker], state_after(broker, 0))
 
-    assert pending_of(plan) == [("taskiq_messages", 1), ("taskiq_messages", 2)]
-    first, second = plan.pending
+    assert pending_of(plan) == [
+        ("taskiq_messages", 1),
+        ("taskiq_messages", 2),
+        ("taskiq_messages", 3),
+    ]
+    first, second, third = plan.pending
     assert first.table_missing
     assert first.missing_columns == broker.steps[0].objects.columns
     assert first.missing_indexes == ("taskiq_messages_id_idx",)
     assert second.missing_columns == ("channel", "not_before")
-    assert (first.severity, second.severity) == ("required", "required")
+    assert third.missing_columns == ("attempts", "lease_token", "dead_at")
+    assert third.missing_indexes == ()
+    assert (first.severity, second.severity, third.severity) == (
+        "required",
+        "required",
+        "required",
+    )
     assert plan.problems == ()
     # A new table locks nothing anyone waits for.
     assert plan.notes == ()
@@ -158,22 +173,43 @@ def test_a_missing_table_needs_every_step() -> None:
     assert plan.statements() == migration_statements([broker])
 
 
-def test_a_0_4_table_needs_only_step_2() -> None:
+def test_a_0_4_table_needs_steps_2_and_3() -> None:
     broker = table_schema("broker")
 
     plan = plan_migration([broker], state_after(broker, 1))
 
-    (pending,) = plan.pending
-    assert (pending.step.number, pending.table_missing) == (2, False)
-    assert pending.missing_columns == ("channel", "not_before")
-    assert pending.missing_indexes == ("taskiq_messages_not_before_idx",)
-    assert pending.severity == "required"
+    claim, lease = plan.pending
+    assert (claim.step.number, claim.table_missing) == (2, False)
+    assert claim.missing_columns == ("channel", "not_before")
+    assert claim.missing_indexes == ("taskiq_messages_not_before_idx",)
+    assert (lease.step.number, lease.table_missing) == (3, False)
+    assert lease.missing_columns == ("attempts", "lease_token", "dead_at")
+    assert (claim.severity, lease.severity) == ("required", "required")
     assert plan.statements() == [
         LOCK,
         *broker.steps[1].statements,
+        *broker.steps[2].statements,
     ]
-    assert plan.statements(lock=False) == list(broker.steps[1].statements)
-    assert plan.notes == (ALTER_NOTE, INDEX_NOTE)
+    assert plan.statements(lock=False) == [
+        *broker.steps[1].statements,
+        *broker.steps[2].statements,
+    ]
+    assert plan.notes == (ALTER_NOTE, INDEX_NOTE, LEASE_ALTER_NOTE)
+
+
+def test_a_table_with_step_2_needs_only_step_3() -> None:
+    broker = table_schema("broker")
+
+    plan = plan_migration([broker], state_after(broker, 2))
+
+    (pending,) = plan.pending
+    assert (pending.step.number, pending.table_missing) == (3, False)
+    assert pending.missing_columns == ("attempts", "lease_token", "dead_at")
+    assert pending.missing_indexes == ()
+    assert pending.severity == "required"
+    assert plan.statements() == [LOCK, *broker.steps[2].statements]
+    # One ALTER TABLE and no index: no SHARE lock while an index builds.
+    assert plan.notes == (LEASE_ALTER_NOTE,)
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -191,7 +227,7 @@ def test_a_table_with_every_object_is_current(kind: str) -> None:
 
 def test_a_missing_index_reruns_its_step_and_is_advisory() -> None:
     broker = table_schema("broker")
-    complete = state_after(broker, 2)
+    complete = state_after(broker, 3)
     indexes = dict(complete.tables["taskiq_messages"].indexes)
     del indexes["taskiq_messages_id_idx"]
 
@@ -210,7 +246,7 @@ def test_a_missing_index_reruns_its_step_and_is_advisory() -> None:
 
 def test_step_2_columns_without_their_index_still_need_step_2() -> None:
     broker = table_schema("broker")
-    complete = state_after(broker, 2)
+    complete = state_after(broker, 3)
     indexes = dict(complete.tables["taskiq_messages"].indexes)
     del indexes["taskiq_messages_not_before_idx"]
 
@@ -269,7 +305,7 @@ def test_an_index_no_step_can_fix_is_a_problem_not_a_pending_step(
 
     plan = plan_migration(
         [broker],
-        with_index(state_after(broker, 2), "taskiq_messages", index),
+        with_index(state_after(broker, 3), "taskiq_messages", index),
     )
 
     # IF NOT EXISTS would skip the name: running step 1 again changes nothing.
@@ -300,7 +336,7 @@ def test_a_name_taken_by_another_relation_is_a_required_problem() -> None:
 
 def test_a_column_the_creating_step_cannot_restore_is_a_required_problem() -> None:
     broker = table_schema("broker")
-    complete = state_after(broker, 2)
+    complete = state_after(broker, 3)
     columns = dict(complete.tables["taskiq_messages"].columns)
     del columns["labels"]
 
@@ -326,7 +362,7 @@ def test_a_column_the_creating_step_cannot_restore_is_a_required_problem() -> No
 
 def test_a_column_of_another_type_is_an_advisory_problem() -> None:
     broker = table_schema("broker")
-    complete = state_after(broker, 2)
+    complete = state_after(broker, 3)
     columns = {**complete.tables["taskiq_messages"].columns, "task_id": "text"}
 
     plan = plan_migration(
@@ -342,7 +378,7 @@ def test_a_column_of_another_type_is_an_advisory_problem() -> None:
 
 def test_a_catalog_type_with_a_line_break_is_written_escaped() -> None:
     broker = table_schema("broker")
-    complete = state_after(broker, 2)
+    complete = state_after(broker, 3)
     hostile = "text\nERROR forged log line"
     columns = {**complete.tables["taskiq_messages"].columns, "task_id": hostile}
 
@@ -372,6 +408,7 @@ def test_pending_steps_come_by_table_name_then_by_step() -> None:
         ("a", 3),
         ("b", 1),
         ("b", 2),
+        ("b", 3),
         ("c", 1),
     ]
     assert plan.statements() == migration_statements(
@@ -387,7 +424,7 @@ def test_the_plan_renders_the_script_of_its_pending_steps() -> None:
 
     lines = script.splitlines()
     assert lines[0].startswith("-- taskiq-postgresql ")
-    assert lines[1] == "-- pending: taskiq_messages step 2"
+    assert lines[1] == "-- pending: taskiq_messages step 2, taskiq_messages step 3"
     # As in render_sql, the lock timeout comes first, so that it also bounds
     # the wait for the advisory lock.
     assert script.split("\n", 2)[2] == "".join(
@@ -430,7 +467,7 @@ def test_an_empty_catalog_query_is_refused() -> None:
 def test_a_step_declares_the_objects_it_creates() -> None:
     broker = table_schema("broker", table_name="jobs")
 
-    first, second = broker.steps
+    first, second, third = broker.steps
 
     assert first.objects == StepObjects(
         creates_table=True,
@@ -445,6 +482,11 @@ def test_a_step_declares_the_objects_it_creates() -> None:
                 "jobs_not_before_idx", ("channel", "not_before", "id"), "btree"
             ),
         ),
+    )
+    assert third.objects == StepObjects(
+        creates_table=False,
+        columns=("attempts", "lease_token", "dead_at"),
+        indexes=(),
     )
     # Together the steps declare the whole table.
     assert [name for step in broker.steps for name in step.objects.columns] == [
@@ -464,12 +506,15 @@ def test_through_stops_after_that_step() -> None:
     assert migration_statements([broker], through=1) == migration_statements(
         [dataclasses.replace(broker, steps=broker.steps[:1])],
     )
-    assert migration_statements([broker], through=2) == migration_statements([broker])
+    assert migration_statements([broker], through=2) == migration_statements(
+        [dataclasses.replace(broker, steps=broker.steps[:2])],
+    )
+    assert migration_statements([broker], through=3) == migration_statements([broker])
 
 
-@pytest.mark.parametrize("through", [0, 3])
+@pytest.mark.parametrize("through", [0, 4])
 def test_through_must_name_a_step_every_table_has(through: int) -> None:
-    # The broker's table has two steps, the results table three.
+    # The broker's table and the results table have three steps each.
     schemas = [table_schema("broker"), table_schema("result_backend")]
 
     with pytest.raises(ValueError, match=f"not step {through}"):
@@ -483,11 +528,15 @@ def test_through_2_names_a_step_the_broker_and_the_results_tables_both_have() ->
     statements = migration_statements([broker, results], through=2)
 
     assert statements == migration_statements(
-        [broker, dataclasses.replace(results, steps=results.steps[:2])],
+        [
+            dataclasses.replace(broker, steps=broker.steps[:2]),
+            dataclasses.replace(results, steps=results.steps[:2]),
+        ],
     )
     assert statements != migration_statements([broker, results])
     assert any("ALTER COLUMN result DROP NOT NULL" in text for text in statements)
     assert not any("updated_at" in text for text in statements)
+    assert not any("lease_token" in text for text in statements)
 
 
 def test_through_3_takes_the_results_table_to_its_last_step() -> None:
@@ -730,7 +779,7 @@ async def test_a_step_that_relaxes_not_null_is_pending_until_it_has_run(
 
 
 @pytest.mark.anyio
-async def test_a_0_4_broker_table_needs_step_2_and_run_migrations_completes_it(
+async def test_a_0_4_broker_table_needs_steps_2_and_3_and_run_migrations_completes_it(
     driver: str,
     empty_dsn: str,
 ) -> None:
@@ -751,9 +800,11 @@ async def test_a_0_4_broker_table_needs_step_2_and_run_migrations_completes_it(
         await close_component(component)
     after = plan_migration([broker], await read_catalog(empty_dsn, driver, [broker]))
 
-    (pending,) = before.pending
-    assert (pending.step.number, pending.severity) == (2, "required")
-    assert pending.missing_columns == ("channel", "not_before")
+    claim, lease = before.pending
+    assert (claim.step.number, claim.severity) == (2, "required")
+    assert claim.missing_columns == ("channel", "not_before")
+    assert (lease.step.number, lease.severity) == (3, "required")
+    assert lease.missing_columns == ("attempts", "lease_token", "dead_at")
     assert before.problems == ()
     assert after.is_current
     assert after.problems == ()

@@ -58,12 +58,32 @@ def test_the_result_backend_kind_runs_step_2_of_the_results_tables_only() -> Non
     assert not any("channel" in statement for statement in statements)
 
 
-def test_the_result_backend_kind_runs_step_3_and_no_other_table_has_it() -> None:
-    statements = run([BROKER, RESULTS, SCHEDULER], step=3)
+def test_the_result_backend_kind_runs_step_3_of_the_results_tables_only() -> None:
+    statements = run([BROKER, RESULTS, SCHEDULER], step=3, kind="result_backend")
 
     assert statements == [lock_of(RESULTS), *RESULTS.steps[2].statements]
     assert any("updated_at" in statement for statement in statements)
-    assert run([BROKER, RESULTS], step=3, kind="broker") == []
+    assert not any("lease_token" in statement for statement in statements)
+
+
+def test_the_broker_kind_runs_step_3_of_the_broker_tables_only() -> None:
+    statements = run([BROKER, RESULTS, SCHEDULER], step=3, kind="broker")
+
+    assert statements == [lock_of(BROKER), *BROKER.steps[2].statements]
+    assert any("lease_token" in statement for statement in statements)
+    assert not any("updated_at" in statement for statement in statements)
+
+
+def test_without_a_kind_step_3_runs_for_the_broker_and_the_results_tables() -> None:
+    statements = run([BROKER, RESULTS, SCHEDULER], step=3)
+
+    assert statements == [
+        lock_of(BROKER),
+        lock_of(RESULTS),
+        *BROKER.steps[2].statements,
+        *RESULTS.steps[2].statements,
+    ]
+    assert run([SCHEDULER], step=3) == []
 
 
 def test_a_kind_with_no_table_among_the_schemas_runs_nothing() -> None:

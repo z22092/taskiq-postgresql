@@ -139,7 +139,7 @@ def lock_of(schema: TableSchema) -> str:
 
 @pytest.mark.parametrize(
     ("state", "expected"),
-    [("fresh", [1, 2]), ("0.4-ddl", [2]), ("step-1", [2]), ("current", [])],
+    [("fresh", [1, 2, 3]), ("0.4-ddl", [2, 3]), ("step-1", [2, 3]), ("current", [])],
 )
 def test_autogenerate_writes_exactly_the_missing_steps(
     state: str,
@@ -174,7 +174,11 @@ def test_the_revision_writes_the_step_sql_and_imports_nothing(
     upgrade = render_python_code(script.upgrade_ops)
     downgrade = render_python_code(script.downgrade_ops)
 
-    assert executed(upgrade) == bounded([lock_of(broker), *broker.steps[1].statements])
+    # Each step bounds its own lock waits and takes the advisory lock again.
+    assert executed(upgrade) == [
+        *bounded([lock_of(broker), *broker.steps[1].statements]),
+        *bounded([lock_of(broker), *broker.steps[2].statements]),
+    ]
     assert "# taskiq-postgresql step 2 of the broker table taskiq_messages" in upgrade
     assert "ACCESS EXCLUSIVE" in upgrade
     # The downgrade leaves the additive step in place.
@@ -235,7 +239,7 @@ def test_alembic_check_fails_behind_and_passes_once_migrated(
     migrated = alembic(project, url, "check", tables=BROKER)
     downgraded = alembic(project, url, "downgrade", "base", block=True)
 
-    expected = [2] if state == "0.4-ddl" else [1, 2]
+    expected = [2, 3] if state == "0.4-ddl" else [1, 2, 3]
     assert behind.returncode != 0
     assert str([(STEP, "taskiq_messages", number) for number in expected]) in (
         behind.stdout + behind.stderr
@@ -366,6 +370,7 @@ def test_a_competing_comparator_does_not_break_ours(
     assert [diff for diff in diffs if diff != ("competitor",)] == [
         (STEP, "taskiq_messages", 1),
         (STEP, "taskiq_messages", 2),
+        (STEP, "taskiq_messages", 3),
     ]
 
 
@@ -405,11 +410,13 @@ def test_generic_operations_of_the_steps_go_and_other_drift_stays(
     with caplog.at_level(logging.WARNING, logger="taskiq_postgresql.contrib.alembic"):
         diffs = flat(produce(dsn, metadata).upgrade_ops.as_diffs())
 
-    # No add_column or add_index for channel and not_before: step 2 has them.
+    # No add_column or add_index for the columns steps 2 and 3 add: the steps
+    # have them.
     assert sorted(diff[0] for diff in diffs) == [
         "add_table",
         "modify_type",
         "remove_column",
+        STEP,
         STEP,
     ]
     found = {diff[0]: diff for diff in diffs}
@@ -419,7 +426,10 @@ def test_generic_operations_of_the_steps_go_and_other_drift_stays(
         "jobs",
         "stray",
     )
-    assert found[STEP] == (STEP, "jobs", 2)
+    assert [diff for diff in diffs if diff[0] == STEP] == [
+        (STEP, "jobs", 2),
+        (STEP, "jobs", 3),
+    ]
     assert any("column_type" in message for message in caplog.messages)
 
 
@@ -438,6 +448,7 @@ def test_a_list_of_metadata_with_the_tables_in_one_works(
     assert [diff for diff in diffs if diff[0] == STEP] == [
         (STEP, "taskiq_messages", 1),
         (STEP, "taskiq_messages", 2),
+        (STEP, "taskiq_messages", 3),
     ]
 
 
@@ -508,7 +519,7 @@ def test_no_alembic_plugin_entry_point_is_published() -> None:
 @pytest.mark.parametrize(
     ("kind", "table_name", "state", "expected"),
     [
-        ("broker", "Jobs_Queue", "0.4-ddl", [2]),
+        ("broker", "Jobs_Queue", "0.4-ddl", [2, 3]),
         ("result_backend", LONG_NAME, "fresh", [1, 2, 3]),
     ],
     ids=["mixed-case-0.4", "long-mixed-case-fresh"],
@@ -707,6 +718,7 @@ def test_a_revision_through_step_1_leaves_step_2_pending(
     plan = plan_migration([broker], asyncio.run(read_catalog(dsn, driver, [broker])))
     assert [(item.step.number, item.missing_columns) for item in plan.pending] == [
         (2, ("channel", "not_before")),
+        (3, ("attempts", "lease_token", "dead_at")),
     ]
 
 

@@ -64,6 +64,7 @@ hooks find what they compare.
 _TYPES: Final[Mapping[TypeName, Callable[[ColumnSchema], TypeEngine[Any]]]] = {
     # SQLAlchemy writes SERIAL for an integer primary key that autoincrements.
     "serial": lambda _: Integer(),
+    "integer": lambda _: Integer(),
     "uuid": lambda _: Uuid(),
     "varchar": lambda column: String(column.length),
     "text": lambda _: Text(),

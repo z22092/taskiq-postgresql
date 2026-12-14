@@ -83,9 +83,9 @@ of the other two; the instance is where the driver's own options go ([Driver
 options](#driver-options)).
 
 `run_migrations=True` creates the tables and indexes on startup (`CREATE ... IF
-NOT EXISTS`) and adds the broker's `channel` and `not_before` columns to its
-table (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`), which also upgrades a table
-created by 0.4.x. Processes that start at the same time, such as the two that
+NOT EXISTS`) and adds the broker's `channel`, `not_before`, `attempts`,
+`lease_token` and `dead_at` columns to its table (`ALTER TABLE ... ADD COLUMN
+IF NOT EXISTS`), which also upgrades a table created by an earlier release. Processes that start at the same time, such as the two that
 `taskiq worker` starts by default, take a PostgreSQL advisory lock first, so
 they create the tables one after the other. Once the tables, indexes and
 columns exist, startup only checks for them, so the application's role needs no
@@ -185,7 +185,7 @@ once, at startup, for all three components and all drivers; if it returns
 | `max_retry_attempts` | `int` | `5` | Accepted for compatibility, currently unused. |
 | `connection_kwargs` | `dict` or `None` | `None` | Keyword arguments for the pool and for the `LISTEN` connection of a driver chosen by name, so each option must be valid for both. With a driver instance, leave it unset and give the options to the instance. |
 | `pool_kwargs` | `dict` or `None` | `None` | Accepted for compatibility, currently unused. Use `connection_kwargs`. |
-| `run_migrations` | `bool` | `False` | Create the table and index on startup, and add the `channel` and `not_before` columns with their index. Off, startup only checks them; see [Check at startup](#check-at-startup). |
+| `run_migrations` | `bool` | `False` | Create the table and index on startup, add the `channel` and `not_before` columns with their index (step 2), and add the `attempts`, `lease_token` and `dead_at` columns (step 3). Off, startup only checks them; see [Check at startup](#check-at-startup). |
 | `poll_interval` | `float` | `1.0` | Seconds between two sweeps of the table for due messages; see [Delivery](#delivery). A value that is not a finite number above zero raises `ValueError`. |
 | `health_check_interval` | `float` | `30.0` | Seconds the `LISTEN` connection may stay silent before the worker checks it; see [Lost connections](#lost-connections). A value that is not a finite number above zero raises `ValueError`. |
 | `query_timeout` | `float` | `30.0` | Seconds the worker waits for that check, for a claim (not with psqlpy) and for a close before it gives the connection up; see [Lost connections](#lost-connections). A value that is not a finite number above zero raises `ValueError`. |
@@ -925,12 +925,24 @@ ALTER TABLE taskiq_messages
   ADD COLUMN IF NOT EXISTS not_before TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();
 CREATE INDEX IF NOT EXISTS taskiq_messages_not_before_idx
   ON taskiq_messages (channel, not_before, id);
+ALTER TABLE taskiq_messages
+  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS lease_token UUID,
+  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;
 ```
 
 `channel` holds the broker's `channel_name` and `not_before` the time the
 message becomes due. They are added by `ALTER TABLE` rather than in
 `CREATE TABLE`, so a new table and one created by 0.4.x end up with the same
 columns.
+
+`attempts`, `lease_token` and `dead_at` (step 3) are for at-least-once
+delivery: how many times a message was claimed, the lease of the worker that
+holds it, and when it became a dead letter. This release adds the columns
+but does not use them yet. Step 3 changes the catalog only. PostgreSQL stores
+the constant default of `attempts` without rewriting the table, so the step
+takes its `ACCESS EXCLUSIVE` lock only for a moment, and the migration tools
+bound the wait for that lock with `lock_timeout`.
 
 The result backend (`taskiq_results`):
 
@@ -1109,7 +1121,8 @@ exists, startup only checks for them.
 `plan` reads the catalog of one database, in one read-only query, and prints
 the SQL of the migration steps that database still lacks, and only that: on a
 database that has every step it prints nothing. On a broker table that 0.4.x
-created, that is the step that adds `channel` and `not_before`:
+created, that is the step that adds `channel` and `not_before` and the step
+that adds `attempts`, `lease_token` and `dead_at`:
 
 ```bash
 taskiq postgresql plan app:scheduler > taskiq_pending.sql
@@ -1194,14 +1207,17 @@ else starts, naming what is missing and how to create it. On a broker table
 that 0.4.x created:
 
 ```text
-taskiq_messages is not ready and run_migrations is off: step 2 has not run (missing columns: channel, not_before; missing indexes: taskiq_messages_not_before_idx). Create what is missing with `taskiq postgresql migrate <module>:<object>`, with the SQL `taskiq postgresql plan <module>:<object>` prints, or with an Alembic revision (`alembic revision --autogenerate`); or start once with run_migrations=True.
+taskiq_messages is not ready and run_migrations is off: step 2 has not run (missing columns: channel, not_before; missing indexes: taskiq_messages_not_before_idx); step 3 has not run (missing columns: attempts, lease_token, dead_at). Create what is missing with `taskiq postgresql migrate <module>:<object>`, with the SQL `taskiq postgresql plan <module>:<object>` prints, or with an Alembic revision (`alembic revision --autogenerate`); or start once with run_migrations=True.
 ```
 
 The same holds for a results table created before progress: its step 2 adds
 `progress` and relaxes `result`, so with `run_migrations=False` the backend
 refuses to start on it, whatever `store_progress` says, until the step has run.
 Step 3 (`updated_at` and its index) is checked the same way, whether or not
-`result_ttl` is set.
+`result_ttl` is set. So is step 3 of the broker table (`attempts`,
+`lease_token` and `dead_at`): a broker with `run_migrations=False` refuses to
+start on a table that lacks it, although this release does not use those
+columns yet. Run the step before you upgrade the workers.
 
 A missing index, or an index no step can fix (an invalid one, or one whose
 name another table took), logs a warning instead: the component works, if more
@@ -1391,8 +1407,8 @@ Importing the module registers an autogenerate hook. `alembic revision
 each one into the revision as `op.execute(...)` calls that hold the step's
 SQL: the statements `run_migrations=True` and `generate` run, the advisory
 lock first. On an empty database that is every step; on a database 0.4.x set
-up, only the step that adds the broker's `channel` and `not_before`; on an
-up-to-date one, nothing. The SQL is written out, so the revision never imports
+up, only the broker steps that add `channel` and `not_before`, then
+`attempts`, `lease_token` and `dead_at`; on an up-to-date one, nothing. The SQL is written out, so the revision never imports
 this package and keeps doing the same thing after you upgrade it. Its
 `downgrade()` leaves the steps in place: they only add columns and indexes,
 which an earlier release ignores. The hook takes the place of the
@@ -1539,7 +1555,8 @@ only the steps that the database it reads still lacks
 ([Plan and check](#plan-and-check)), under a first comment line that names
 that database and its `search_path`. It checks them before it connects, and
 refuses `downgrade=drop`, with exit status 2, when a table it would drop
-already exists, such as a broker table 0.4.x created that only needs step 2:
+already exists, such as a broker table 0.4.x created that only needs steps 2
+and 3:
 the revision does not create that table, so its downgrade must not drop it.
 
 ### Django
@@ -1572,8 +1589,9 @@ The app, labelled `taskiq_postgresql`, has no models, only migrations: one per
 migration step. `0001` runs step 1 of every table (the table and its indexes)
 `0002` step 2 of the broker table (its `channel` and `not_before`, which also
 completes a broker table 0.4.x created), `0003` step 2 of the results table
-(`progress`, and `result` accepting `NULL`) and `0004` its step 3 (`updated_at`
-and its index); a release that adds a step adds a migration. Each migration runs its statements one at a time, in the migration's
+(`progress`, and `result` accepting `NULL`), `0004` its step 3 (`updated_at`
+and its index) and `0005` step 3 of the broker table (`attempts`,
+`lease_token` and `dead_at`); a release that adds a step adds a migration. Each migration runs its statements one at a time, in the migration's
 transaction. It first keeps the transaction's own `lock_timeout`, then sets
 `SET LOCAL lock_timeout = '10s'`, so that a statement that waits longer for a
 lock fails and rolls the migration back instead of stalling the broker. It then

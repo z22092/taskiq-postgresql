@@ -59,8 +59,8 @@ def test_a_typed_step_script_has_the_text_of_the_step_script() -> None:
             assert script.text
             checked += 1
 
-    # The broker has step 2 and the result backend steps 2 and 3.
-    assert checked == 3  # noqa: PLR2004
+    # The broker and the result backend each have steps 2 and 3.
+    assert checked == 4  # noqa: PLR2004
 
 
 def test_a_step_that_declares_nothing_is_an_empty_script() -> None:

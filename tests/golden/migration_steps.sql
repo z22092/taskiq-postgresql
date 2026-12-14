@@ -19,6 +19,15 @@ ALTER TABLE taskiq_messages
 CREATE INDEX IF NOT EXISTS taskiq_messages_not_before_idx
   ON taskiq_messages (channel, not_before, id);
 
+-- broker VarChar: step 3
+-- creates table: no
+-- columns: attempts, lease_token, dead_at
+-- indexes:
+ALTER TABLE taskiq_messages
+  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS lease_token UUID,
+  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;
+
 -- broker Text: step 1
 -- creates table: yes
 -- columns: id, task_id, task_name, message, labels, created_at
@@ -36,6 +45,15 @@ ALTER TABLE taskiq_messages
 CREATE INDEX IF NOT EXISTS taskiq_messages_not_before_idx
   ON taskiq_messages (channel, not_before, id);
 
+-- broker Text: step 3
+-- creates table: no
+-- columns: attempts, lease_token, dead_at
+-- indexes:
+ALTER TABLE taskiq_messages
+  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS lease_token UUID,
+  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;
+
 -- broker Uuid: step 1
 -- creates table: yes
 -- columns: id, task_id, task_name, message, labels, created_at
@@ -52,6 +70,15 @@ ALTER TABLE taskiq_messages
   ADD COLUMN IF NOT EXISTS not_before TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();
 CREATE INDEX IF NOT EXISTS taskiq_messages_not_before_idx
   ON taskiq_messages (channel, not_before, id);
+
+-- broker Uuid: step 3
+-- creates table: no
+-- columns: attempts, lease_token, dead_at
+-- indexes:
+ALTER TABLE taskiq_messages
+  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS lease_token UUID,
+  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;
 
 -- result_backend VarChar: step 1
 -- creates table: yes

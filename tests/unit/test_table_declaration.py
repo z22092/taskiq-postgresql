@@ -303,14 +303,81 @@ def test_the_results_steps_name_the_index_after_the_configured_table() -> None:
     assert [index.name for index in step_3.added_indexes] == ["Results_updated_at_idx"]
 
 
-def test_the_broker_and_the_scheduler_keep_the_steps_they_had() -> None:
-    broker = table_schema("broker")
+def test_the_scheduler_keeps_the_one_step_it_had() -> None:
     scheduler = table_schema("scheduler_source")
 
-    assert [step.number for step in broker.steps] == [1, 2]
-    assert broker.steps[1].objects.columns == ("channel", "not_before")
-    assert all(step.objects.nullable_columns == () for step in broker.steps)
     assert [step.number for step in scheduler.steps] == [1]
+
+
+BROKER_STEP_3 = (
+    (
+        "ALTER TABLE taskiq_messages\n"
+        "  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,\n"
+        "  ADD COLUMN IF NOT EXISTS lease_token UUID,\n"
+        "  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ"
+    ),
+)
+
+
+@pytest.mark.parametrize("field", ["VarChar", "Text", "Uuid"])
+def test_the_broker_table_has_a_third_step_that_adds_the_lease_columns(
+    field: str,
+) -> None:
+    broker = table_schema("broker", field_for_task_id=field)
+
+    assert [step.number for step in broker.steps] == [1, 2, 3]
+    # Step 2 is released and stays as it was.
+    assert broker.steps[1].objects.columns == ("channel", "not_before")
+    step_3 = broker.steps[2]
+    assert step_3.statements == BROKER_STEP_3
+    # No index: the claims read the (channel, not_before, id) index of step 2.
+    assert step_3.objects == migrations.StepObjects(
+        creates_table=False,
+        columns=("attempts", "lease_token", "dead_at"),
+        indexes=(),
+        nullable_columns=(),
+    )
+    by_name = {column.name: column for column in broker.columns}
+    assert (by_name["attempts"].type_name, by_name["attempts"].nullable) == (
+        "integer",
+        False,
+    )
+    assert by_name["attempts"].default == "0"
+    assert (by_name["lease_token"].type_name, by_name["lease_token"].nullable) == (
+        "uuid",
+        True,
+    )
+    assert (by_name["dead_at"].type_name, by_name["dead_at"].nullable) == (
+        "timestamptz",
+        True,
+    )
+
+
+def test_the_broker_steps_are_the_claim_step_then_the_lease_step() -> None:
+    from taskiq_postgresql.broker import (  # noqa: PLC0415
+        Table,
+        claim_step,
+        lease_step,
+    )
+    from taskiq_postgresql.core.sql.catalog import DeclaredStep  # noqa: PLC0415
+
+    columns = Table(task_id=Column("task_id", "Uuid"))
+
+    assert lease_step(columns) == DeclaredStep(
+        added_columns=[columns.attempts, columns.lease_token, columns.dead_at],
+    )
+    assert declaration_of_broker().steps == [
+        claim_step("taskiq_messages", columns),
+        lease_step(columns),
+    ]
+
+
+def declaration_of_broker() -> TableDeclaration:
+    """The declaration a default broker hands its store; it opens no connection."""
+    from taskiq_postgresql.broker import PostgresqlBroker  # noqa: PLC0415
+    from tests.helpers import UNUSED_DSN, declaration_of  # noqa: PLC0415
+
+    return declaration_of(PostgresqlBroker(dsn=UNUSED_DSN))
 
 
 def test_the_steps_of_a_declaration_flatten_into_what_they_add() -> None:
