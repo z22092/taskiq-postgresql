@@ -115,15 +115,24 @@ when it runs out, at most `ABORT_WAIT` (1 second, `core/port/deadlines.py`)
 after `query_timeout`. psqlpy can neither cancel a query on the server nor drop
 one pooled connection, so the core rebuilds its pool instead
 (`_rebuild_bound` in `core/stores/port_calls.py`). The lend, the query and the
-giving back run in a task of their own, and the deadline starts once the
-connection is lent. When it runs out, `HandleBase.drop_pool` closes the pool
-at once, before the task is cancelled: a lend that waits on that pool fails,
-and the stuck connection is dropped when it comes back, never lent again. The
-task is left to end on its own, `restore_pool` builds a new pool, and the call
-raises `asyncio.TimeoutError`. The pool's `generation` makes two calls that
-expire together rebuild once. A rebuild that fails is kept in
-`HandleBase.pool_failure`; the next lend builds the pool again, and the
-`LISTEN` health check fails while it stands (`notifications(failure=...)`).
+giving back run in a task of their own (`_lend_watched`). The deadline starts
+once the connection is lent and ends once the work does, before the
+connection is given back, so an answer read in time (a claim's `COMMIT`) is
+always delivered. When it runs out, `HandleBase.drop_pool` closes the pool
+that lent the connection (`pooled_connection` names it) at once, before the
+task is cancelled: a lend that waits on that pool fails, and the stuck
+connection is dropped when it comes back, never lent again. The task is left
+to end on its own, held in a set until it does, `restore_pool` builds a new
+pool, and the call raises `asyncio.TimeoutError`. Two calls that expire
+together on one pool rebuild once: the second finds its pool gone already. A
+caller cancelled while its query runs drops the pool as well, and the next
+lend builds a new one. psqlpy's pool connects only when it lends, so building
+it proves nothing about the server: a rebuilt pool stays unproven until it
+lends a connection. A failed rebuild, or a failed lend from an unproven pool,
+is kept redacted and with no traceback in `HandleBase.pool_failure`, and the
+`LISTEN` health check fails while it stands (`notifications(failure=...)`); a
+lend that works clears it. On psqlpy, opening a connection is part of the
+lend's wait, outside `query_timeout`; its `connect_timeout_sec` bounds it.
 Every expiry counts in `PortLink.deadline_expiries`. A third-party driver that
 cannot abort and whose handle is not a `HandleBase` keeps no deadline. Only
 `fetch_first` and `claim_first` have a deadline; `fetch_rows`, `select_rows`

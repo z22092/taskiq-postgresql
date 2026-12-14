@@ -829,13 +829,22 @@ worker closes the whole query pool and builds a new one. The connection of the
 given-up claim is never lent again; the server rolls its `DELETE` back once it
 runs, and the message stays for the next claim. The claim waits for a free
 connection first, with no deadline, and `query_timeout` starts once it has
-one. Closing the pool also fails a `kiq()` that waits for a free connection of
-that pool at that moment. The given-up connection stays open until the server
-answers it, or until the operating system gives up on the socket, which by
-default takes about 15 minutes on Linux; to shorten that, set psqlpy's
+one. `query_timeout` ends when the query does: a claim whose `COMMIT` has
+answered is delivered, however long its connection takes to go back. psqlpy
+opens connections only when it lends them, so opening a new one (the first
+claim after a rebuild needs one) is part of that wait, before `query_timeout`
+starts. Set psqlpy's `connect_timeout_sec` in `connection_kwargs` to bound it.
+Closing the pool also fails a `kiq()` that waits for a free connection of
+that pool at that moment, and a call cancelled while its query runs closes
+the pool too. The given-up connection stays open until the server answers
+it, or until the operating system gives up on the socket, which by default
+takes about 15 minutes on Linux; to shorten that, set psqlpy's
 `tcp_user_timeout_sec` and its `keepalives_*` settings in `connection_kwargs`.
-If the new pool cannot be built, the next health check of the `LISTEN`
-connection fails and logs why, and the next claim tries to build it again.
+The new pool connects nothing when it is built, so the first lend from it is
+its test: while the rebuild has failed, or the new pool has not lent a
+connection yet and its last lend failed, the next health check of the `LISTEN`
+connection fails and logs why. The next claim tries again, and a lend that
+works clears it.
 
 ## TLS
 
