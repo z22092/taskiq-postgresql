@@ -404,7 +404,6 @@ async def _lend(
     work: Callable[[Connection], Awaitable[T]],
     *,
     abort: bool,
-    lent: Optional[asyncio.Event] = None,
 ) -> T:
     """
     Lend a connection, run ``work`` on it and give it back.
@@ -419,14 +418,10 @@ async def _lend(
         work: What to run on the connection.
         abort: Bound ``work`` by ``query_timeout`` with the connection's
             ``abort``.
-        lent: Set once the connection is lent, for a caller whose deadline
-            starts then.
     """
     found: Any = _NOT_READ
     try:
         async with handle.connection(timeout=link.port_lease_timeout) as connection:
-            if lent is not None:
-                lent.set()
             answer = work(connection)
             if not abort:
                 found = await answer
@@ -439,10 +434,56 @@ async def _lend(
     except Exception as error:
         if found is _NOT_READ:
             raise
-        logger.warning(
-            "Releasing a connection to the pool failed after its query (%s)",
-            excerpt(repr(error)),
-        )
+        _given_back_badly(error)
+    return found
+
+
+def _given_back_badly(error: Exception) -> None:
+    logger.warning(
+        "Releasing a connection to the pool failed after its query (%s)",
+        excerpt(repr(error)),
+    )
+
+
+class _Watch:
+    """What a lend run in a task of its own tells the call that bounds it."""
+
+    def __init__(self) -> None:
+        self.lent = asyncio.Event()
+        self.worked = asyncio.Event()
+        self.pool: object = None
+
+    def in_flight(self) -> bool:
+        """Tell whether a query may be running on the lent connection."""
+        return self.lent.is_set() and not self.worked.is_set()
+
+
+async def _lend_watched(
+    link: PortLink,
+    handle: HandleBase[Any, Any],
+    work: Callable[[Connection], Awaitable[T]],
+    watch: _Watch,
+) -> T:
+    """
+    Lend a connection, run ``work`` on it and give it back, telling ``watch``.
+
+    ``watch.worked`` is set as soon as ``work`` ends, before the connection is
+    given back, so the deadline bounds the work and not the giving back.
+    """
+    found: Any = _NOT_READ
+    lease = handle.pooled_connection(timeout=link.port_lease_timeout)
+    try:
+        async with lease as (connection, pool):
+            watch.pool = pool
+            watch.lent.set()
+            try:
+                found = await work(connection)
+            finally:
+                watch.worked.set()
+    except Exception as error:
+        if found is _NOT_READ:
+            raise
+        _given_back_badly(error)
     return found
 
 
@@ -458,55 +499,80 @@ async def _rebuild_bound(
     The lend, the work and the giving back run in a task of their own, so
     the task holds the connection until the server answers: psqlpy cannot
     drop one connection, and a transaction told to stop still waits for the
-    server to roll it back. The deadline starts once the connection is lent,
-    as the abort of the other drivers bounds only the work. When it runs out,
-    the pool that lent the connection is closed at once (``drop_pool``), so
-    the connection is dropped when it comes back, never lent again. Then the
-    task is told to stop and left to end on its own, and a new pool is built
-    (``restore_pool``).
+    server to roll it back. The deadline starts once the connection is lent
+    and ends once ``work`` does, as the abort of the other drivers bounds
+    only the work: an answer read in time is delivered, however long the
+    connection takes to go back. When the deadline runs out, the pool that
+    lent the connection is closed at once (``drop_pool``), so the connection
+    is dropped when it comes back, never lent again. Then the task is told to
+    stop and left to end on its own, and a new pool is built
+    (``restore_pool``). A caller cancelled while the query runs drops the
+    pool too, and the next lend builds a new one.
 
     Raises:
         asyncio.TimeoutError: if ``work`` did not end within ``timeout``.
     """
-    generation = handle.generation
-    lent = asyncio.Event()
-    task = ensure_future(_lend(link, handle, work, abort=False, lent=lent))
+    watch = _Watch()
+    task = ensure_future(_lend_watched(link, handle, work, watch))
     try:
-        await _until_lent(task, lent)
-        await wait({task}, timeout=timeout)
+        await _until(task, watch.lent, None)
+        await _until(task, watch.worked, timeout)
+        # One more turn of the loop: an answer that reached the loop in the
+        # same turn as the deadline is read, not thrown away.
+        await asyncio.sleep(0)
+        if task.done() or watch.worked.is_set():
+            return await asyncio.shield(task)
     except BaseException:
-        # The caller was cancelled: the query is not known to be stuck, so the
-        # pool stays; the task is stopped and left to end on its own.
-        _leave(task)
+        if watch.in_flight() and not task.done():
+            handle.drop_pool(watch.pool)
+            _leave(task, stop=True)
+        else:
+            _leave(task, stop=not watch.worked.is_set())
         raise
-    # No await from here to the cancel: a task that ended in between would
-    # see its rows dropped, and a claim's row taken for nobody.
-    if task.done():
-        return task.result()
-    handle.drop_pool(generation)
-    _leave(task)
+    # No await from here to the cancel: a claim whose work ended in between
+    # would see its row taken for nobody.
+    handle.drop_pool(watch.pool)
+    _leave(task, stop=True)
     link.deadline_expiries += 1
     await handle.restore_pool()
     raise AsyncTimeoutError
 
 
-async def _until_lent(task: "asyncio.Future[Any]", lent: asyncio.Event) -> None:
-    """Wait, with no deadline, until ``task`` has a connection or has ended."""
-    waiting = ensure_future(lent.wait())
+async def _until(
+    task: "asyncio.Future[Any]",
+    event: asyncio.Event,
+    timeout: Optional[float],
+) -> None:
+    """Wait until ``event`` is set or ``task`` has ended, at most ``timeout``."""
+    if event.is_set():
+        return
+    waiting = ensure_future(event.wait())
     try:
-        await wait({task, waiting}, return_when=FIRST_COMPLETED)
+        await wait({task, waiting}, timeout=timeout, return_when=FIRST_COMPLETED)
     finally:
         waiting.cancel()
 
 
-def _leave(task: "asyncio.Future[Any]") -> None:
-    """Cancel ``task`` and let it end on its own; its error is read, not raised."""
-    task.cancel()
+# Tasks left to end on their own. The loop keeps only a weak reference to a
+# task, so without this one could be collected before it gives its
+# connection back.
+_abandoned: "set[asyncio.Future[Any]]" = set()
+
+
+def _leave(task: "asyncio.Future[Any]", *, stop: bool) -> None:
+    """Let ``task`` end on its own, cancelled if ``stop``; its error is read."""
+    if task.done():
+        _read_error(task)
+        return
+    if stop:
+        task.cancel()
+    _abandoned.add(task)
     task.add_done_callback(_read_error)
 
 
 def _read_error(task: "asyncio.Future[Any]") -> None:
     """Read the error of a task left to end, so asyncio does not report it."""
+    _abandoned.discard(task)
     if task.cancelled():
         return
     error = task.exception()

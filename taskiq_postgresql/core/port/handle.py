@@ -74,8 +74,9 @@ class HandleBase(ABC, Generic[P, N]):
     close a pool at once in ``_terminate_pool``.
 
     Attributes:
-        pool_failure: The error of the last rebuild, while no pool was built
-            after it; ``None`` otherwise.
+        pool_failure: The redacted error of the last rebuild while no pool
+            was built after it, or of the last lend from a rebuilt pool that
+            has not lent yet; ``None`` otherwise.
     """
 
     def __init__(self, driver: "DriverBase", dsn_source: Dsn) -> None:
@@ -95,6 +96,7 @@ class HandleBase(ABC, Generic[P, N]):
         self._kept: Optional[float] = None
         self._creation = LoopLock()
         self._generation = 0
+        self._unproven = False
         self.pool_failure: Optional[Exception] = None
 
     def __repr__(self) -> str:
@@ -187,36 +189,38 @@ class HandleBase(ABC, Generic[P, N]):
         """How many times the pool was dropped to be rebuilt."""
         return self._generation
 
-    def drop_pool(self, generation: int) -> bool:
+    def drop_pool(self, pool: Optional[P]) -> bool:
         """
-        Take the pool out and close it at once, if it is still of ``generation``.
+        Take ``pool`` out and close it at once, if it is still the handle's.
 
         Synchronous, so that nothing runs between the decision and the close:
         a connection given back after it goes to a closed pool, which drops
         it, and no lend that waited on that pool can get it. Connections lent
-        from it keep working until they are given back.
+        from it keep working until they are given back. The next pool counts
+        as unproven until it lends a connection (``pool_failure``).
 
         Args:
-            generation: The ``generation`` the caller read before its lend. A
-                later one means another call rebuilt the pool already.
+            pool: The pool that lent the caller its connection
+                (``pooled_connection``). Any other pool means another call
+                dropped that one already.
 
         Returns:
             ``True`` if the pool was dropped, ``False`` if it was not the
             caller's to drop.
         """
-        if generation != self._generation:
+        if pool is None or pool is not self._pool:
             return False
-        pool, self._pool = self._pool, None
+        self._pool = None
         self._generation += 1
-        if pool is not None:
-            try:
-                self._terminate_pool(pool)
-            except Exception as error:
-                # The pool is out already: nothing lends from it any more.
-                logger.warning(
-                    "Closing a pool given up after a query deadline failed: %s",
-                    type(error).__name__,
-                )
+        self._unproven = True
+        try:
+            self._terminate_pool(pool)
+        except Exception as error:
+            # The pool is out already: nothing lends from it any more.
+            logger.warning(
+                "Closing a pool given up after a query deadline failed: %s",
+                type(error).__name__,
+            )
         return True
 
     async def restore_pool(self) -> None:
@@ -224,20 +228,61 @@ class HandleBase(ABC, Generic[P, N]):
         Build the pool again after ``drop_pool``; keep a failure, never raise it.
 
         A failure is kept in ``pool_failure`` and logged; the next lend tries
-        to build the pool again, and clears it when that works.
+        to build the pool again. A pool that connects only when it lends
+        (psqlpy's) builds without error even with the server gone, so its
+        first lend is the proof: a failed lend from it is kept too, until a
+        lend works.
         """
         if not self._opened:
             return
         try:
             await self.native_pool()
         except Exception as error:
-            self.pool_failure = error
-            # The error is redacted already, and a traceback would only show
-            # the build.
+            self._keep_failure(error)
             logger.error(
                 "Rebuilding the pool after a query deadline failed: %s",
-                error,
+                self.pool_failure,
             )
+
+    def _keep_failure(self, error: Exception) -> None:
+        # Kept as a new, never-raised error: redacted, with no traceback whose
+        # frames could hold the string, and no cause.
+        self.pool_failure = self.redacted(error)
+
+    @asynccontextmanager
+    async def pooled_connection(
+        self, *, timeout: Optional[float]
+    ) -> AsyncGenerator[tuple[Connection, P], None]:
+        """
+        Lend one connection, with the pool that lent it.
+
+        The pool is the one ``drop_pool`` takes. While the pool is unproven,
+        a failed lend is kept in ``pool_failure``; a lend that works clears it.
+
+        Args:
+            timeout: seconds to wait for one, or ``None`` for no deadline.
+
+        Yields:
+            The adapter's ``Connection`` and the native pool.
+
+        Raises:
+            DatabaseConnectionError: if the handle is not open.
+        """
+        if not self._opened:
+            raise DatabaseConnectionError(NOT_OPEN)
+        pool = await self.native_pool()
+        lent = False
+        try:
+            async with self._borrow(pool, timeout) as native:
+                lent = True
+                if pool is self._pool:
+                    self._unproven = False
+                    self.pool_failure = None
+                yield self._wrap(native), pool
+        except Exception as error:
+            if not lent and self._unproven and pool is self._pool:
+                self._keep_failure(error)
+            raise
 
     async def native_pool(self) -> P:
         """
@@ -380,6 +425,7 @@ class HandleBase(ABC, Generic[P, N]):
         self._opened = False
         self._dsn = None
         self._kept = None
+        self._unproven = False
         self.pool_failure = None
         self._driver._drop(self)  # noqa: SLF001  # the driver and its handle are one unit
 

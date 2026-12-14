@@ -26,6 +26,7 @@ from taskiq_postgresql.core.port.protocol import (
 )
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
 from taskiq_postgresql.core.sql.catalog import RelationsExistQuery
+from taskiq_postgresql.core.stores import port_calls
 from taskiq_postgresql.core.stores.port_calls import PortLink, claim_first, fetch_first
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 
@@ -43,13 +44,25 @@ TWO = 2
 BUILDS_AFTER_A_FAILED_REBUILD = 3
 
 
+class PassingError(Exception):
+    """An error of the pool's build that the adapter passes through unredacted."""
+
+
 class StandPool:
     """A pool whose queries wait for ``answer``; it records how it ended."""
 
-    def __init__(self, events: list[str], number: int) -> None:
+    def __init__(
+        self,
+        events: list[str],
+        number: int,
+        sent: Optional[asyncio.Event] = None,
+    ) -> None:
         self.events = events
         self.number = number
         self.answer = asyncio.Event()
+        # Set once a query of this pool, or of any pool of the driver, was sent.
+        self.fetching = asyncio.Event()
+        self.sent = asyncio.Event() if sent is None else sent
         self.terminated = 0
         self.closed = 0
         self.given_back = 0
@@ -65,6 +78,8 @@ class StandConnection:
 
     async def fetch(self, statement: Statement, params: Sequence[object]) -> list[Row]:
         """Wait until the pool answers, or the connection is aborted."""
+        self._pool.fetching.set()
+        self._pool.sent.set()
         await self._pool.answer.wait()
         if self.aborted:
             msg = "aborted"
@@ -106,19 +121,27 @@ class StandHandle(HandleBase[StandPool, StandConnection]):
         if self.stand.failing_builds:
             self.stand.failing_builds -= 1
             msg = "no pool"
-            raise OSError(msg)
-        pool = StandPool(self.stand.events, len(self.stand.pools))
+            raise self.stand.build_error(msg)
+        pool = StandPool(self.stand.events, len(self.stand.pools), self.stand.sent)
         self.stand.pools.append(pool)
         return pool
 
     @asynccontextmanager
     async def _lend(self, pool: StandPool) -> AsyncIterator[StandConnection]:
         await self.stand.lend_gate.wait()
+        if self.stand.failing_lends:
+            self.stand.failing_lends -= 1
+            msg = "no connection"
+            raise OSError(msg)
         try:
             yield StandConnection(pool, abort=self.stand.capabilities.abort)
         finally:
+            await self.stand.give_back_gate.wait()
             pool.given_back += 1
             self.stand.events.append(f"given back to pool {pool.number}")
+
+    def _passes_through(self, error: Exception) -> bool:
+        return isinstance(error, PassingError)
 
     def _borrow(
         self,
@@ -154,8 +177,14 @@ class StandDriver(DriverBase):
         self.pools: list[StandPool] = []
         self.builds = 0
         self.failing_builds = 0
+        self.build_error: type[Exception] = OSError
+        self.failing_lends = 0
         self.lend_gate = asyncio.Event()
         self.lend_gate.set()
+        self.give_back_gate = asyncio.Event()
+        self.give_back_gate.set()
+        # Set when a query of any pool is sent; a test clears it to wait for one.
+        self.sent = asyncio.Event()
 
     def encode(self, value: object, type_: ParamType) -> object:
         """Bind a value as it is."""
@@ -281,8 +310,9 @@ async def test_a_rebuild_that_fails_is_kept_and_the_next_lend_builds_again() -> 
         assert isinstance(handle.pool_failure, DatabaseConnectionError)
         assert handle.current_pool() is None
 
+        driver.sent.clear()
         pending = asyncio.ensure_future(fetch_first(link, STATEMENT, VALUES))
-        await asyncio.sleep(0.05)
+        await driver.sent.wait()
         driver.pools[-1].answer.set()
         assert await pending == ANSWER[0]
         assert handle.pool_failure is None
@@ -301,7 +331,7 @@ async def test_the_wait_for_a_connection_is_not_part_of_the_deadline() -> None:
         await asyncio.sleep(3 * DEADLINE)
         assert not pending.done()
         driver.lend_gate.set()
-        await asyncio.sleep(0.05)
+        await driver.pools[0].fetching.wait()
         driver.pools[0].answer.set()
 
         assert await pending == ANSWER[0]
@@ -414,3 +444,184 @@ async def test_a_health_check_with_no_failure_goes_on() -> None:
     reading.cancel()
     await asyncio.gather(reading, return_exceptions=True)
     assert checks > 1
+
+
+@pytest.mark.parametrize("call", [fetch_first, claim_first], ids=["fetch", "claim"])
+async def test_a_result_read_before_a_slow_give_back_is_delivered(call: Any) -> None:
+    """The deadline bounds the query, not the giving back of its connection."""
+    driver = StandDriver()
+    link = link_of(driver)
+    driver.give_back_gate.clear()
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.pools[0].answer.set()
+        pending = asyncio.ensure_future(call(link, STATEMENT, VALUES))
+        await driver.pools[0].fetching.wait()
+        # The give-back is held past the deadline, then let go.
+        await asyncio.sleep(2 * DEADLINE)
+        driver.give_back_gate.set()
+
+        assert await pending == ANSWER[0]
+        assert link.deadline_expiries == 0
+        assert driver.pools[0].terminated == 0
+    finally:
+        driver.give_back_gate.set()
+        await link.release()
+
+
+async def test_a_rebuild_before_the_lend_does_not_spare_the_pool_that_lent() -> None:
+    """The pool dropped at the deadline is the one that lent, not the one before."""
+    driver = StandDriver()
+    link = link_of(driver)
+    handle = await handle_of(link)
+    first = await handle.native_pool()
+    builds = handle.native_pool
+    rebuilt = False
+
+    async def rebuilt_first() -> StandPool:
+        # Another call's rebuild, which lands after this call read its state
+        # and before its lend takes a pool.
+        nonlocal rebuilt
+        if not rebuilt:
+            rebuilt = True
+            handle.drop_pool(handle.current_pool())
+            await handle.restore_pool()
+        return await builds()
+
+    handle.native_pool = rebuilt_first  # ty: ignore[invalid-assignment]
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+
+        lent_from = driver.pools[1]
+        assert first.terminated == 1
+        assert lent_from.fetching.is_set()
+        assert lent_from.terminated == 1, "the pool that lent the stuck connection"
+    finally:
+        for pool in driver.pools:
+            pool.answer.set()
+        await link.release()
+
+
+async def test_a_caller_cancelled_while_its_query_runs_drops_the_pool() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    link.query_timeout = 60.0
+    try:
+        await (await handle_of(link)).native_pool()
+        pending = asyncio.ensure_future(fetch_first(link, STATEMENT, VALUES))
+        await driver.pools[0].fetching.wait()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+        assert pending.cancelled()
+        assert driver.pools[0].terminated == 1
+        assert (await handle_of(link)).generation == 1
+        assert link.deadline_expiries == 0
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_a_caller_cancelled_before_its_lend_keeps_the_pool() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.lend_gate.clear()
+        pending = asyncio.ensure_future(fetch_first(link, STATEMENT, VALUES))
+        await asyncio.sleep(0)
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+        assert driver.pools[0].terminated == 0
+        assert (await handle_of(link)).generation == 0
+    finally:
+        driver.lend_gate.set()
+        await link.release()
+
+
+async def test_a_task_left_to_end_is_held_until_it_ends() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    # The task given up is still giving its connection back.
+    driver.give_back_gate.clear()
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+        assert len(port_calls._abandoned) == 1
+
+        driver.give_back_gate.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len(port_calls._abandoned) == 0
+    finally:
+        driver.give_back_gate.set()
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_a_build_error_passed_through_is_kept_redacted_with_no_traceback() -> (
+    None
+):
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.failing_builds = 1
+        driver.build_error = PassingError
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+
+        failure = (await handle_of(link)).pool_failure
+        assert isinstance(failure, DatabaseConnectionError)
+        assert failure.__traceback__ is None
+        assert failure.__cause__ is None
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_a_rebuilt_pool_that_cannot_lend_fails_the_health_until_it_lends() -> (
+    None
+):
+    """Psqlpy builds a pool without connecting, so its first lend is the proof."""
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        await (await handle_of(link)).native_pool()
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+        handle = await handle_of(link)
+        assert handle.pool_failure is None
+
+        driver.failing_lends = 1
+        with pytest.raises(OSError, match="no connection"):
+            await fetch_first(link, STATEMENT, VALUES)
+        assert isinstance(handle.pool_failure, DatabaseConnectionError)
+        assert handle.pool_failure.__traceback__ is None
+
+        driver.pools[1].answer.set()
+        assert await fetch_first(link, STATEMENT, VALUES) == ANSWER[0]
+        assert handle.pool_failure is None
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_a_pool_that_lent_once_does_not_fail_the_health_on_a_failed_lend() -> (
+    None
+):
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.pools[0].answer.set()
+        assert await fetch_first(link, STATEMENT, VALUES) == ANSWER[0]
+
+        driver.failing_lends = 1
+        with pytest.raises(OSError, match="no connection"):
+            await fetch_first(link, STATEMENT, VALUES)
+        assert (await handle_of(link)).pool_failure is None
+    finally:
+        await link.release()
