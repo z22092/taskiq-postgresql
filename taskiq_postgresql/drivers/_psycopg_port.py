@@ -17,8 +17,8 @@ import os
 import socket
 from asyncio import TimeoutError as AsyncTimeoutError
 from asyncio import wait_for
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, suppress
 from types import TracebackType
 from typing import Any, Final, Optional, cast
 from weakref import WeakSet
@@ -255,34 +255,19 @@ class PsycopgHandle(HandleBase[AsyncConnectionPool, "AsyncConnection[Any]"]):
     def _wrap(self, native: "AsyncConnection[Any]") -> Connection:
         return PsycopgPortConnection(native, self)
 
-    @asynccontextmanager
-    async def connection(
-        self, *, timeout: Optional[float]
-    ) -> AsyncGenerator[Connection, None]:
+    def _guard(self) -> AbstractAsyncContextManager[None]:
         """
-        Lend one connection; every error of the block is a connection error.
+        Make every error of a lend's block a connection error.
 
-        So that a store on the port raises one error type whatever the driver:
-        what the block holds besides the adapter's calls (shaping a bind,
-        reading a row) is converted too. A query that got no answer in time and
-        an error that is already a connection error pass through as they are.
-
-        Args:
-            timeout: seconds to wait for one, or ``None`` for no deadline.
-
-        Yields:
-            The adapter's ``Connection``.
-
-        Raises:
-            DatabaseConnectionError: for an error of the block, with the
-                connection string and its password left out of the text.
-            asyncio.TimeoutError: if a bounded query got no answer in time.
+        So that a store on the port raises one error type whatever the driver,
+        and whichever way the connection was lent: what the block holds
+        besides the adapter's calls (shaping a bind, reading a row) is
+        converted too, with the connection string and its password left out
+        of the text. A query that got no answer in time
+        (``asyncio.TimeoutError``) and an error that is already a connection
+        error pass through as they are.
         """
-        async with (
-            redacting(self.redacted, (AsyncTimeoutError,)),
-            super().connection(timeout=timeout) as connection,
-        ):
-            yield connection
+        return redacting(self.redacted, (AsyncTimeoutError,))
 
     async def _close_pool(
         self,

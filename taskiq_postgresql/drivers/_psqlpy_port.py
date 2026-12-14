@@ -7,8 +7,9 @@ listener it builds speak to the server only through the core's ``Statement``
 and ``Script`` objects, with values the core encoded by type.
 
 psqlpy cannot drop one connection of its pool, so the adapter declares no
-``abort``: a deadline on a query is the caller's to enforce some other way, and
-a listener that stops answering is given up by closing the pool it owns.
+``abort``: when a query outlives its deadline, the core closes the whole pool
+(``_terminate_pool``) and builds a new one, and a listener that stops
+answering is given up by closing the pool it owns.
 """
 
 import json
@@ -16,8 +17,8 @@ import logging
 from asyncio import Queue as AsyncQueue
 from asyncio import Task, create_task, gather, wait_for
 from asyncio import TimeoutError as AsyncTimeoutError
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager, suppress
 from types import TracebackType
 from typing import Any, Final, Optional, Union, cast
 from uuid import UUID
@@ -224,40 +225,31 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
     def _wrap(self, native: PsqlpyConnection) -> Connection:
         return PsqlpyPortConnection(native, self)
 
-    @asynccontextmanager
-    async def connection(
-        self, *, timeout: Optional[float]
-    ) -> AsyncGenerator[Connection, None]:
+    def _guard(self) -> AbstractAsyncContextManager[None]:
         """
-        Lend one connection; every error of the block is a connection error.
+        Make every error of a lend's block a connection error.
 
-        So that a store on the port raises one error type whatever the driver:
-        what the block holds besides the adapter's calls (shaping a bind,
-        reading a row) is converted too. An error that is already a connection
-        error passes through as it is.
-
-        Args:
-            timeout: seconds to wait for one, or ``None`` for no deadline.
-
-        Yields:
-            The adapter's ``Connection``.
-
-        Raises:
-            DatabaseConnectionError: for an error of the block, with the
-                connection string and its password left out of the text.
+        So that a store on the port raises one error type whatever the driver,
+        and whichever way the connection was lent: what the block holds
+        besides the adapter's calls (shaping a bind, reading a row, a
+        ROLLBACK, the giving back) is converted too, with the connection
+        string and its password left out of the text. An error that is
+        already a connection error passes through as it is.
         """
-        async with (
-            redacting(self.redacted),
-            super().connection(timeout=timeout) as connection,
-        ):
-            yield connection
+        return redacting(self.redacted)
 
     async def _close_pool(
         self,
         pool: ConnectionPool,
         timeout: Optional[float],
     ) -> None:
-        # No ``_terminate_pool``: psqlpy closes at once, with no round trip.
+        pool.close()
+
+    def _terminate_pool(self, pool: ConnectionPool) -> None:
+        # psqlpy closes at once, with no round trip: its idle connections go,
+        # a lend waiting on the pool fails, and a connection lent from it is
+        # dropped when it comes back. The core closes a pool this way to
+        # rebuild it after a query deadline, see ``HandleBase.drop_pool``.
         pool.close()
 
     def listener(self, channel: Identifier) -> Listener:

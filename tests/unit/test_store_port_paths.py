@@ -531,6 +531,118 @@ async def test_a_claim_that_gets_no_answer__is_aborted_and_raises_in_time(
     assert port.handle.timeouts == [QUERY_TIMEOUT]
 
 
+# The broker's two claims run in a transaction that commits only with the row.
+
+MESSAGE_CLAIMS = ("claim_due", "claim_by_id")
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim__commits_its_transaction_once_the_row_is_read(
+    operation: str,
+) -> None:
+    kind, call, row = CLAIMS[operation]
+    port, store = built(kind)
+    port.connection_.rows = [dict(row)]
+
+    returned = await call(store)
+
+    assert returned == row
+    assert port.connection_.transactions == 1
+    assert port.connection_.endings == ["commit"]
+    assert port.connection_.kinds == ["fetch"]
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_given_up__rolls_its_transaction_back(
+    operation: str,
+) -> None:
+    kind, call, _ = CLAIMS[operation]
+    port, store = built(kind, query_timeout=QUERY_TIMEOUT)
+    port.connection_.hang = True
+
+    with pytest.raises(asyncio.TimeoutError):
+        await call(store)
+
+    # Never committed: the aborted connection lets the server roll it back.
+    assert port.connection_.aborts == 1
+    assert port.connection_.endings == ["rollback"]
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_that_fails__rolls_its_transaction_back(
+    operation: str,
+) -> None:
+    kind, call, _ = CLAIMS[operation]
+    port, store = built(kind)
+    port.connection_.error = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await call(store)
+
+    assert port.connection_.endings == ["rollback"]
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_whose_commit_hangs__is_aborted_and_delivers_nothing(
+    operation: str,
+) -> None:
+    kind, call, row = CLAIMS[operation]
+    port, store = built(kind, query_timeout=QUERY_TIMEOUT)
+    port.connection_.rows = [dict(row)]
+    port.connection_.commit_hang = True
+
+    started = time.monotonic()
+    # The row was read, but a COMMIT with no answer may not have committed.
+    with pytest.raises(asyncio.TimeoutError):
+        await call(store)
+    elapsed = time.monotonic() - started
+
+    assert QUERY_TIMEOUT <= elapsed < QUERY_TIMEOUT + ABORT_WAIT + SLACK
+    assert port.connection_.aborts == 1
+    assert port.connection_.endings == ["commit failed"]
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_whose_commit_fails__raises_and_delivers_nothing(
+    operation: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    kind, call, row = CLAIMS[operation]
+    port, store = built(kind)
+    port.connection_.rows = [dict(row)]
+    port.connection_.commit_error = RuntimeError("commit refused")
+
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(
+            RuntimeError,
+            match="commit refused",
+        ),
+    ):
+        await call(store)
+
+    assert port.connection_.endings == ["commit failed"]
+    # Not taken for a failed release after a committed claim.
+    assert not [r for r in caplog.records if RELEASE_WARNING in r.getMessage()]
+
+
+@pytest.mark.parametrize("operation", MESSAGE_CLAIMS)
+async def test_a_message_claim_whose_row_cannot_be_decoded__stays_committed(
+    operation: str,
+) -> None:
+    kind, call, row = CLAIMS[operation]
+    port, store = built(kind)
+    port.connection_.rows = [dict(row)]
+    port.decode_error = ValueError("unreadable")
+
+    with pytest.raises(ValueError, match="unreadable"):
+        await call(store)
+
+    # Decoded after the COMMIT: a row that cannot be read is not rolled back
+    # to be claimed, and fail, on every sweep.
+    assert port.connection_.endings == ["commit"]
+
+
 @pytest.mark.parametrize("operation", CLAIMS)
 async def test_when_the_driver_cannot_abort__then_a_slow_claim_completes(
     operation: str,
@@ -716,11 +828,13 @@ async def _lend(name: str, dsn: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     handle = _opened(name).acquire(lambda: dsn)
     await handle.open()
 
+    # Every lend goes through ``_lease``, which yields the connection and the
+    # pool that lent it.
     @contextlib.asynccontextmanager
-    async def borrow(*, timeout: Optional[float]) -> Any:
-        yield object()
+    async def lease(*, timeout: Optional[float]) -> Any:
+        yield object(), object()
 
-    monkeypatch.setattr(handle, "borrow", borrow)
+    monkeypatch.setattr(handle, "_lease", lease)
     monkeypatch.setattr(handle, "_wrap", lambda native: native)
     return handle
 

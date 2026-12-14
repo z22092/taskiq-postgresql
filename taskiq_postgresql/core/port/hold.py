@@ -365,7 +365,8 @@ class ListenHold:
 
         Raises:
             DatabaseConnectionError: if the listener is not open, was closed
-                or lost, or does not answer the health check.
+                or lost, or does not answer the health check, or the pool of
+                the driver was not rebuilt after a query deadline.
         """
         listener = self._listener
         if listener is None:
@@ -375,5 +376,16 @@ class ListenHold:
             listener,
             interval=inf if interval is None else interval,
             timeout=timeout,
+            failure=self._pool_failure,
         ):
             yield payload
+
+    def _pool_failure(self) -> Optional[Exception]:
+        """
+        Return the failure of the last rebuild of the driver's pool, if any.
+
+        The store and the listener hold the same handle, so this is the pool
+        the store lends from. Only a ``HandleBase`` rebuilds its pool.
+        """
+        handle = self._handle
+        return handle.pool_failure if isinstance(handle, HandleBase) else None

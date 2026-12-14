@@ -74,6 +74,9 @@ SILENT_DEADLINE = 1.0
 SLACK = 3.0
 # How often a quiet listener reports that it is idle.
 IDLE = 0.2
+# How long a given-up session may take to end once nothing blocks it: the
+# server runs its statement, then finds its client gone and ends it.
+SESSION_ENDS_WITHIN = 15.0
 
 ID = PrimaryKeyColumn("id", "UUID")
 LABEL = Column("label", "TEXT", nullable=True)
@@ -613,6 +616,84 @@ async def test_a_silent_connection_is_aborted_and_not_lent_again(
                 assert await fresh.fetch(statement, []) == []
         finally:
             await handle.release(timeout=ACQUIRE_WAIT)
+
+
+async def insert_both(
+    port: Any,
+    connection: Any,
+    table: str,
+    first: uuid.UUID,
+    second: uuid.UUID,
+) -> None:
+    """Insert ``first``, then ``second``, in one transaction of ``connection``."""
+    insert = insert_label(table)
+    async with connection.transaction() as inner:
+        await inner.execute(insert, binds(port, insert, [first, "given up"]))
+        await inner.execute(insert, binds(port, insert, [second, "waits"]))
+
+
+async def test_an_abort_inside_a_transaction_ends_the_call_and_rolls_it_back(
+    postgresql_dsn: str,
+    make_port: Callable[[], Any],
+    made_table: str,
+) -> None:
+    """
+    An abort ends a transaction whose statement waits, and the server undoes it.
+
+    The transaction inserts one row, then a second one whose key another
+    session inserted and has not committed, so the second insert waits on the
+    server. Once the other session rolls back, the server runs the given-up
+    insert for a client that is gone, so nothing commits the transaction.
+    """
+    port = make_port()
+    if not port.capabilities.abort:
+        pytest.skip("this driver cannot abort one connection (capabilities.abort)")
+    other = make_port()
+    given_up, contested = uuid.uuid4(), uuid.uuid4()
+    insert = insert_label(made_table)
+
+    handle = await open_handle(port, postgresql_dsn)
+    watcher = await open_handle(other, postgresql_dsn)
+    try:
+        async with watcher.connection(timeout=ACQUIRE_WAIT) as holder:
+            with pytest.raises(BoomError):
+                async with holder.transaction() as held:
+                    await held.execute(
+                        insert,
+                        binds(other, insert, [contested, "held"]),
+                    )
+                    async with handle.connection(timeout=ACQUIRE_WAIT) as connection:
+                        started = time.monotonic()
+                        with pytest.raises(asyncio.TimeoutError):
+                            await bounded(
+                                insert_both(
+                                    port,
+                                    connection,
+                                    made_table,
+                                    given_up,
+                                    contested,
+                                ),
+                                SILENT_DEADLINE,
+                                connection.abort,
+                            )
+                        elapsed = time.monotonic() - started
+                    # The other session lets the contested key go.
+                    raise BoomError
+
+        assert elapsed < SILENT_DEADLINE + ABORT_WAIT + SLACK
+        # While the given-up transaction is open, this insert waits on its
+        # row; had it committed, the key would be taken. Neither: rolled back.
+        async with watcher.connection(timeout=ACQUIRE_WAIT) as connection:
+            await asyncio.wait_for(
+                connection.execute(insert, binds(other, insert, [given_up, "free"])),
+                SESSION_ENDS_WITHIN,
+            )
+        found = await rows_of(other, watcher, made_table, given_up)
+    finally:
+        await handle.release(timeout=ACQUIRE_WAIT)
+        await watcher.release(timeout=ACQUIRE_WAIT)
+
+    assert [row["label"] for row in found] == ["free"]
 
 
 # 6. No skip is keyed on a driver's name.

@@ -94,10 +94,15 @@ def recovering_broker(
 
 
 def with_one_pooled_connection(broker: PostgresqlBroker, driver: str) -> None:
-    """Keep the query pool small, so silencing its connections silences all of it."""
+    """
+    Keep the query pool small, so silencing its connections silences all of it.
+
+    One connection, except for psqlpy, whose pool refuses fewer than two.
+    """
     sizes = {
         "asyncpg": {"min_size": 1, "max_size": 1},
         "psycopg": {"min_size": 1, "max_size": 1},
+        "psqlpy": {"max_db_pool_size": 2},
     }
     swap_pool_options(broker, {**pool_options(broker), **sizes[driver]})
 
@@ -296,11 +301,6 @@ async def test_when_the_pool_goes_silent__then_listen_keeps_its_pace(
     listening: list[asyncio.Task[None]],
 ) -> None:
     """A connection that stops answering, in a claim or its release, is given up."""
-    if not can_abort(driver):
-        pytest.skip(
-            "this driver cannot abort one connection (capabilities.abort), so its "
-            "claim has no deadline, see the README",
-        )
     loop = asyncio.get_running_loop()
     message = message_for(b"after-pool-silence")
     received: list[bytes] = []

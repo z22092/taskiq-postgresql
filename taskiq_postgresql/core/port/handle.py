@@ -9,9 +9,10 @@ its driver's own types; nothing here imports a driver.
 """
 
 import asyncio
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import Any, Generic, Optional, TypeVar, cast
 
 from taskiq_postgresql.core.port.errors import connection_error
@@ -30,6 +31,8 @@ P = TypeVar("P")
 
 N = TypeVar("N")
 """The adapter's native connection."""
+
+logger = logging.getLogger(__name__)
 
 NOT_OPEN = "The pool is not open: enter `async with driver` first."
 
@@ -64,6 +67,16 @@ class HandleBase(ABC, Generic[P, N]):
     Free until ``open()``, then open until the last holder releases it or
     ``_forget()`` is called. The connection string lives only in ``_dsn``,
     is never shown by ``repr`` and is dropped when the handle goes free.
+
+    The pool can be rebuilt while the handle is open: the core does it for a
+    driver that cannot abort one connection, when a query outlives its
+    deadline (``drop_pool``, then ``restore_pool``). Such an adapter must
+    close a pool at once in ``_terminate_pool``.
+
+    Attributes:
+        pool_failure: The redacted error of the last rebuild while no pool
+            was built after it, or of the last lend from a rebuilt pool that
+            has not lent yet; ``None`` otherwise.
     """
 
     def __init__(self, driver: "DriverBase", dsn_source: Dsn) -> None:
@@ -82,6 +95,9 @@ class HandleBase(ABC, Generic[P, N]):
         self._holders = 0
         self._kept: Optional[float] = None
         self._creation = LoopLock()
+        self._generation = 0
+        self._unproven = False
+        self.pool_failure: Optional[Exception] = None
 
     def __repr__(self) -> str:
         """Show the class and the state, never the string or its source."""
@@ -168,6 +184,130 @@ class HandleBase(ABC, Generic[P, N]):
         """Return the native pool, or ``None`` before it was created."""
         return self._pool
 
+    @property
+    def generation(self) -> int:
+        """How many times the pool was dropped to be rebuilt."""
+        return self._generation
+
+    def drop_pool(self, pool: Optional[P]) -> bool:
+        """
+        Take ``pool`` out and close it at once, if it is still the handle's.
+
+        Synchronous, so that nothing runs between the decision and the close:
+        a connection given back after it goes to a closed pool, which drops
+        it, and no lend that waited on that pool can get it. Connections lent
+        from it keep working until they are given back. The next pool counts
+        as unproven until it lends a connection (``pool_failure``).
+
+        Args:
+            pool: The pool that lent the caller its connection
+                (``pooled_connection``). Any other pool means another call
+                dropped that one already.
+
+        Returns:
+            ``True`` if the pool was dropped, ``False`` if it was not the
+            caller's to drop.
+        """
+        if pool is None or pool is not self._pool:
+            return False
+        self._pool = None
+        self._generation += 1
+        self._unproven = True
+        try:
+            self._terminate_pool(pool)
+        except Exception as error:
+            # The pool is out already: nothing lends from it any more.
+            logger.warning(
+                "Closing a pool given up after a query deadline failed: %s",
+                type(error).__name__,
+            )
+        return True
+
+    async def restore_pool(self) -> None:
+        """
+        Build the pool again after ``drop_pool``; keep a failure, never raise it.
+
+        A failure is kept in ``pool_failure`` and logged; the next lend tries
+        to build the pool again. A pool that connects only when it lends
+        (psqlpy's) builds without error even with the server gone, so its
+        first lend is the proof: a failed lend from it is kept too, until a
+        lend works.
+        """
+        if not self._opened:
+            return
+        try:
+            await self.native_pool()
+        except Exception as error:
+            self._keep_failure(error)
+            logger.error(
+                "Rebuilding the pool after a query deadline failed: %s",
+                self.pool_failure,
+            )
+
+    def _keep_failure(self, error: Exception) -> None:
+        # Kept as a new, never-raised error: redacted, with no traceback whose
+        # frames could hold the string, and no cause.
+        self.pool_failure = self.redacted(error)
+
+    @asynccontextmanager
+    async def pooled_connection(
+        self, *, timeout: Optional[float]
+    ) -> AsyncGenerator[tuple[Connection, P], None]:
+        """
+        Lend one connection, with the pool that lent it.
+
+        The pool is the one ``drop_pool`` takes. While the pool is unproven,
+        a failed lend is kept in ``pool_failure``; a lend that works clears it.
+
+        Args:
+            timeout: seconds to wait for one, or ``None`` for no deadline.
+
+        Yields:
+            The adapter's ``Connection`` and the native pool.
+
+        Raises:
+            DatabaseConnectionError: if the handle is not open, and for what
+                the adapter's ``_guard`` turns into one.
+        """
+        async with self._guard(), self._lease(timeout=timeout) as (native, pool):
+            yield self._wrap(native), pool
+
+    def _guard(self) -> AbstractAsyncContextManager[None]:
+        """
+        Return what every lend's block runs inside; nothing by default.
+
+        An adapter whose errors of the block must come out as connection
+        errors returns ``redacting(self.redacted, ...)`` here, so that
+        ``connection`` and ``pooled_connection`` raise the same types.
+        """
+        return nullcontext()
+
+    @asynccontextmanager
+    async def _lease(
+        self, *, timeout: Optional[float]
+    ) -> AsyncGenerator[tuple[N, P], None]:
+        """
+        Lend one native connection with its pool; every lend goes through here.
+
+        While the pool is unproven, a failed lend is kept in ``pool_failure``;
+        a lend from the current pool that works clears it.
+        """
+        if not self._opened:
+            raise DatabaseConnectionError(NOT_OPEN)
+        pool = await self.native_pool()
+        lent = False
+        try:
+            async with self._borrow(pool, timeout) as native:
+                lent = True
+                if pool is self._pool:
+                    self._unproven = False
+                    self.pool_failure = None
+                yield native, pool
+        except Exception as error:
+            if not lent and self._unproven and pool is self._pool:
+                self._keep_failure(error)
+            raise
+
     async def native_pool(self) -> P:
         """
         Return the native pool, creating it on the first call.
@@ -184,6 +324,7 @@ class HandleBase(ABC, Generic[P, N]):
         async with self._creation.get():
             if self._pool is None:
                 self._pool = await self._build()
+                self.pool_failure = None
             return self._pool
 
     async def _build(self) -> P:
@@ -231,10 +372,7 @@ class HandleBase(ABC, Generic[P, N]):
         Raises:
             DatabaseConnectionError: if the handle is not open.
         """
-        if not self._opened:
-            raise DatabaseConnectionError(NOT_OPEN)
-        pool = await self.native_pool()
-        async with self._borrow(pool, timeout) as native:
+        async with self._lease(timeout=timeout) as (native, _):
             yield native
 
     @asynccontextmanager
@@ -251,9 +389,10 @@ class HandleBase(ABC, Generic[P, N]):
             The adapter's ``Connection``.
 
         Raises:
-            DatabaseConnectionError: if the handle is not open.
+            DatabaseConnectionError: if the handle is not open, and for what
+                the adapter's ``_guard`` turns into one.
         """
-        async with self.borrow(timeout=timeout) as native:
+        async with self._guard(), self._lease(timeout=timeout) as (native, _):
             yield self._wrap(native)
 
     async def release(self, *, timeout: Optional[float]) -> None:
@@ -308,6 +447,8 @@ class HandleBase(ABC, Generic[P, N]):
         self._opened = False
         self._dsn = None
         self._kept = None
+        self._unproven = False
+        self.pool_failure = None
         self._driver._drop(self)  # noqa: SLF001  # the driver and its handle are one unit
 
 
