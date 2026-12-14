@@ -40,7 +40,7 @@ from taskiq_postgresql.core.port.protocol import Capabilities, Connection, Liste
 from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
 from taskiq_postgresql.core.sql.catalog import listen_script
 from taskiq_postgresql.core.sql.identifier import excerpt
-from taskiq_postgresql.drivers._params import decode_value
+from taskiq_postgresql.drivers._params import array_items, decode_value
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.utils.dsn import Dsn
 
@@ -71,7 +71,9 @@ def encode_psqlpy_value(value: object, type_: ParamType) -> object:
 
     A ``JSONB`` value is wrapped in psqlpy's ``JSONB`` (JSON text is parsed
     first) and a ``UUID`` value becomes a ``uuid.UUID``; psqlpy converts
-    neither on its own. Every other value passes through.
+    neither on its own. An array becomes a list (``array_items``), and each
+    element of a ``UUID_ARRAY`` but ``None`` a ``uuid.UUID``. Every other
+    value passes through.
 
     Args:
         value: the value to bind.
@@ -87,11 +89,15 @@ def encode_psqlpy_value(value: object, type_: ParamType) -> object:
     if type_ is ParamType.UUID:
         return UUID(value)  # ty: ignore[invalid-argument-type]  # a str, as before
 
-    if type_ is ParamType.UUID_ARRAY and isinstance(value, (list, tuple)):
+    items = array_items(value, type_)
+    if type_ is ParamType.UUID_ARRAY and isinstance(items, list):
         # psqlpy binds a str element as varchar, which a uuid[] refuses.
-        return [item if isinstance(item, UUID) else UUID(item) for item in value]
+        return [
+            item if item is None or isinstance(item, UUID) else UUID(item)
+            for item in items
+        ]
 
-    return value
+    return items
 
 
 async def _ignore_notify(*_: Any) -> None:

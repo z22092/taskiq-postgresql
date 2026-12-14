@@ -47,6 +47,36 @@ def test_uuid_becomes_hex_for_asyncpg_and_psycopg() -> None:
     assert encode_value(TASK_ID, ParamType.UUID) == TASK_ID.hex
 
 
+ARRAYS = [
+    # (type, given, asyncpg and psycopg bind, psqlpy binds)
+    (
+        ParamType.UUID_ARRAY,
+        (TASK_ID, str(TASK_ID), None),
+        [TASK_ID.hex, str(TASK_ID), None],
+        [TASK_ID, TASK_ID, None],
+    ),
+    (ParamType.UUID_ARRAY, [], [], []),
+    (ParamType.INT4_ARRAY, (1, 2), [1, 2], [1, 2]),
+    (ParamType.INT4_ARRAY, (), [], []),
+    (ParamType.TEXT_ARRAY, ("a", "b"), ["a", "b"], ["a", "b"]),
+]
+
+
+@pytest.mark.parametrize(("type_", "given", "default", "psqlpy"), ARRAYS)
+def test_every_codec_binds_a_list_or_tuple_array_as_a_list(
+    type_: ParamType,
+    given: object,
+    default: list[object],
+    psqlpy: list[object],
+) -> None:
+    # psycopg binds a tuple as a record and refuses a list mixing UUID and str.
+    encoded = encode_value(given, type_)
+    assert type(encoded) is list
+    assert encoded == default
+    assert {type(item) for item in encoded} <= {str, int, type(None)}
+    assert _psqlpy_encode()(given, type_) == psqlpy
+
+
 @pytest.mark.parametrize(
     ("type_", "value"),
     [

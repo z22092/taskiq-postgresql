@@ -310,3 +310,48 @@ async def test_the_sweep_adopts_legacy_rows_of_registered_tasks_only(
         False,
         broker.channel_name,
     )
+
+
+async def test_the_array_binds_take_lists_or_tuples_of_str_or_uuid(
+    broker: PostgresqlBroker,
+) -> None:
+    for _ in range(3):
+        await put(broker)
+    held = sorted(
+        await run(broker, claim(broker), broker.channel_name, 5.0),
+        key=lambda row: row["id"],
+    )
+    ids = tuple(row["id"] for row in held)
+    # Each driver decodes a uuid its own way; the binds take either form.
+    as_uuid = [uuid.UUID(str(row["lease_token"])) for row in held]
+    columns = lease_columns(broker)
+    heartbeat = LeaseHeartbeatQuery(broker.table_name).statement(columns)
+    release = LeaseReleaseQuery(broker.table_name).statement(columns)
+    adopt = AdoptLegacyQuery(broker.table_name).statement(columns, batch=10)
+
+    # A tuple, a str and a UUID side by side, and a NULL that matches nothing.
+    mixed = await run(
+        broker,
+        heartbeat,
+        ids,
+        (str(as_uuid[0]), as_uuid[1], None),
+        600.0,
+    )
+    as_list = await run(
+        broker,
+        heartbeat,
+        list(ids[:2]),
+        [as_uuid[0], str(as_uuid[1])],
+        600.0,
+    )
+    empty = await run(broker, release, [], [])
+    empty_tuples = await run(broker, release, (), ())
+    known = await insert_message(broker, task_name="known", payload=b"k")
+    adopted_none = await run(broker, adopt, broker.channel_name, [])
+    adopted = await run(broker, adopt, broker.channel_name, ("known",))
+
+    assert sorted(row["id"] for row in mixed) == list(ids[:2])
+    assert sorted(row["id"] for row in as_list) == list(ids[:2])
+    assert empty == empty_tuples == []
+    assert adopted_none == []
+    assert adopted == [{"id": known}]
