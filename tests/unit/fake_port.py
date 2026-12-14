@@ -151,6 +151,12 @@ class FakeConnection:
         self.calls: list[Call] = []
         self.kinds: list[str] = []
         self.transactions = 0
+        # How each transaction ended, in order: "commit", "rollback", or
+        # "commit failed" when the COMMIT hung until aborted or raised.
+        self.endings: list[str] = []
+        # The COMMIT of a transaction hangs until aborted, or raises this.
+        self.commit_hang = False
+        self.commit_error: Optional[BaseException] = None
         self.aborts = 0
         self.rows: list[Row] = []
         self.answer: Optional[Answer] = None
@@ -193,9 +199,27 @@ class FakeConnection:
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[FakeConnection, None]:
-        """Count the transaction and lend this connection inside it."""
+        """Count the transaction, lend this connection inside it, record its end."""
         self.transactions += 1
-        yield self
+        try:
+            yield self
+        except BaseException:
+            self.endings.append("rollback")
+            raise
+        await self._commit()
+
+    async def _commit(self) -> None:
+        """Commit, or hang until aborted, or fail, as told."""
+        if self.commit_hang:
+            self._woken = asyncio.Event()
+            await self._woken.wait()
+            self.endings.append("commit failed")
+            msg = "aborted"
+            raise ConnectionError(msg)
+        if self.commit_error is not None:
+            self.endings.append("commit failed")
+            raise self.commit_error
+        self.endings.append("commit")
 
     async def abort(self) -> None:
         """Count the abort and wake a fetch that hangs."""
@@ -325,6 +349,7 @@ class FakePort:
         self.options = options
         self.events: list[str] = [] if events is None else events
         self.encode_error: Optional[BaseException] = None
+        self.decode_error: Optional[BaseException] = None
         self.connection_: FakeConnection = FakeConnection()
         self.handle = FakeHandle(self.connection_, self.events)
         self.acquired: list[Any] = []
@@ -339,7 +364,9 @@ class FakePort:
         return encode_value(value, type_)
 
     def decode(self, value: object, type_: ParamType) -> object:
-        """Decode as the asyncpg and psycopg adapters do."""
+        """Decode as the asyncpg and psycopg adapters do, or fail when told."""
+        if self.decode_error is not None:
+            raise self.decode_error
         return decode_value(value, type_)
 
     def acquire(self, dsn_source: Union[str, Callable[[], str]]) -> FakeHandle:

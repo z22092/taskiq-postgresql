@@ -732,10 +732,12 @@ class PostgresqlBroker(AsyncBroker):
             The message, or None if no row matched or the claim failed.
         """
         try:
-            # Not cancelled from here: asyncpg and psycopg bound the claim by
-            # query_timeout themselves, and cancelling it would leave psycopg
-            # waiting on a silent socket, see core/port/deadlines.py. psqlpy's
-            # claims are not bounded at all, see the README.
+            # Not cancelled from here: asyncpg and psycopg bound the claim's
+            # transaction by query_timeout themselves, aborting the connection
+            # so the server rolls a DELETE that did not commit back, and
+            # cancelling it would leave psycopg waiting on a silent socket, see
+            # core/port/deadlines.py. psqlpy's claims are not bounded at all,
+            # see the README.
             row = await claiming
         except AsyncTimeoutError:
             # A connection that went silent: a traceback would only show the

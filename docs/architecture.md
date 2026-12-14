@@ -152,7 +152,7 @@ of the pool, `listen_options` for the connection of a listener (the
 pool's connection options when it is not given) and, for psqlpy and psycopg,
 `listen_probe_timeout`. The stores send each statement
 through `core/stores/port_calls.py` (`fetch_first`, `fetch_rows`,
-`execute_statement`) and run startup through `start_store`. A failed startup
+`execute_statement`, and `claim_first` for the broker's two claims) and run startup through `start_store`. A failed startup
 closes what it opened before it raises.
 
 ### The three drivers
@@ -414,8 +414,8 @@ row, progress included, when a result is read.
 | Operation | Builder | SQL shape |
 |---|---|---|
 | `PostgresqlBroker.kick` | `InsertQuery` | `INSERT ... (..., channel, not_before) VALUES ($1, ..., $5, NOW() + make_interval(secs => $6::double precision)) RETURNING id`, then `NOTIFY` when the message is due at once |
-| `PostgresqlBroker.listen`, sweep | `ClaimDueQuery`, run by `fetch_first` | `DELETE FROM ... WHERE id = (SELECT id ... WHERE channel = $1 AND not_before <= NOW() ORDER BY not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING message` |
-| `PostgresqlBroker.listen`, notified id | `ClaimByIdQuery`, run by `fetch_first` | `DELETE FROM ... WHERE id = $2 AND not_before <= NOW() AND (channel = $1 OR channel IS NULL) RETURNING message` |
+| `PostgresqlBroker.listen`, sweep | `ClaimDueQuery`, run by `claim_first` | `DELETE FROM ... WHERE id = (SELECT id ... WHERE channel = $1 AND not_before <= NOW() ORDER BY not_before, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING message` |
+| `PostgresqlBroker.listen`, notified id | `ClaimByIdQuery`, run by `claim_first` | `DELETE FROM ... WHERE id = $2 AND not_before <= NOW() AND (channel = $1 OR channel IS NULL) RETURNING message` |
 | `PostgresqlResultBackend.set_result` | `InsertOrUpdateQuery` | `INSERT ... ON CONFLICT (task_id) DO UPDATE SET result = EXCLUDED.result, updated_at = EXCLUDED.updated_at` |
 | `is_result_ready` | `ExistsQuery` | `SELECT 1 FROM ... WHERE task_id = $1 AND result IS NOT NULL` |
 | `get_result` | `SelectQuery`, then `DeleteQuery` unless `keep_results` | `SELECT result ... WHERE task_id = $1 AND result IS NOT NULL`; a row without a result raises `ResultIsMissingError` before any `DELETE` |
@@ -463,8 +463,13 @@ sequenceDiagram
    messages (`ClaimDueQuery`) when it starts and then every `poll_interval`
    seconds, however many notifications arrive in between.
 3. Each claim is one `DELETE ... RETURNING`; PostgreSQL gives the row to one
-   worker, and the others get no row and move on. The message is yielded as an
-   `AckableMessage` whose `ack` is a no-op, because the row is already gone.
+   worker, and the others get no row and move on. The `DELETE` runs in a
+   transaction that commits once the row is read (`claim_first`); on asyncpg
+   and psycopg the whole transaction is bounded by `query_timeout`, so a claim
+   given up before its `COMMIT` aborts the connection, the server rolls the
+   `DELETE` back, and the row stays for the next claim. The message is yielded
+   as an `AckableMessage` whose `ack` is a no-op, because the row is already
+   gone.
 4. When reading `LISTEN` ends or fails (the connection was lost, or failed
    its health check), `listen()` logs a warning, keeps delivering by the sweep
    and reopens the connection through the store's `listen_stop()` and

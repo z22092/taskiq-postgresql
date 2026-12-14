@@ -812,8 +812,11 @@ is dropped from the pool, and the sweep tries again. The connection is then
 aborted, which gets one more second at most to end the wait, so a claim is
 given up within `query_timeout` plus that second. A pool gets over silent
 connections one claim at a time, so with several of them the sweep delivers
-again after each has timed out once. A claim given up after its `DELETE` was done loses
-that message, as any lost answer to a claim does under at-most-once delivery.
+again after each has timed out once. A claim runs in a transaction that
+commits only once the worker has read the row, so a claim given up before its
+`COMMIT` is rolled back by the server and the message stays for the next claim.
+Only a claim whose `COMMIT` got no answer may lose its message: the server may
+have committed it, and under at-most-once delivery the worker does not run it.
 
 `shutdown()` gives a connection that does not answer `query_timeout` seconds
 to close and then closes it by force, so with silent connections it may take up
