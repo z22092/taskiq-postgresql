@@ -316,9 +316,9 @@ class PostgresqlBroker(AsyncBroker):
                 worker checks it by sending the same LISTEN again. A check \
                 that fails reopens the connection. Defaults to 30.0.
             query_timeout (float, optional): \
-                Seconds the worker waits for that check, for a claim (not \
-                with psqlpy) and for a close before it gives the connection \
-                up. Defaults to 30.0.
+                Seconds the worker waits for that check, for a claim and \
+                for a close before it gives the connection up. Defaults to \
+                30.0.
 
         Raises:
             TypeError: if ``dsn`` is ``None``, empty or blank, ``driver`` is \
