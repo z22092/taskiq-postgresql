@@ -112,9 +112,23 @@ The broker sets `query_timeout` on its store (seconds; the other components
 use none and wait for as long as it takes). A claim is bounded by it on asyncpg
 and psycopg, which can abort one connection: it raises `asyncio.TimeoutError`
 when it runs out, at most `ABORT_WAIT` (1 second, `core/port/deadlines.py`)
-after `query_timeout`. psqlpy does not bound its claims, since it can neither
-cancel a query on the server nor drop one pooled connection; its close returns
-at once.
+after `query_timeout`. psqlpy can neither cancel a query on the server nor drop
+one pooled connection, so the core rebuilds its pool instead
+(`_rebuild_bound` in `core/stores/port_calls.py`). The lend, the query and the
+giving back run in a task of their own, and the deadline starts once the
+connection is lent. When it runs out, `HandleBase.drop_pool` closes the pool
+at once, before the task is cancelled: a lend that waits on that pool fails,
+and the stuck connection is dropped when it comes back, never lent again. The
+task is left to end on its own, `restore_pool` builds a new pool, and the call
+raises `asyncio.TimeoutError`. The pool's `generation` makes two calls that
+expire together rebuild once. A rebuild that fails is kept in
+`HandleBase.pool_failure`; the next lend builds the pool again, and the
+`LISTEN` health check fails while it stands (`notifications(failure=...)`).
+Every expiry counts in `PortLink.deadline_expiries`. A third-party driver that
+cannot abort and whose handle is not a `HandleBase` keeps no deadline. Only
+`fetch_first` and `claim_first` have a deadline; `fetch_rows`, `select_rows`
+and `execute_statement` have none on any driver. psqlpy's close returns at
+once.
 
 ### The driver port
 
@@ -125,8 +139,10 @@ connection source, a `Handle` lends `Connection` objects and builds
 `Listener` objects, and `Capabilities` declares what a driver can do (`abort`:
 drop one connection without waiting for the server). `handle.py` is the base
 every adapter builds on: it counts its holders, resolves the connection source
-once, builds the native pool on first use and closes it when the last holder
-lets go. `deadlines.py` bounds one answer (`bounded` wakes a stuck wait up
+once, builds the native pool on first use, closes it when the last holder
+lets go, and drops and rebuilds it after a query deadline on a driver that
+cannot abort (`drop_pool`, `restore_pool`; such an adapter closes a pool at
+once in `_terminate_pool`). `deadlines.py` bounds one answer (`bounded` wakes a stuck wait up
 with the adapter's `abort`, then gives it `ABORT_WAIT` to end), `health.py`
 holds the `LISTEN` health check (`notifications` probes a listener that fell
 idle), `errors.py` builds a connection error with neither the connection
@@ -163,7 +179,7 @@ closes what it opened before it raises.
 | JSONB values | dict -> JSON text (`pydantic_core.to_json`) | wrapped in `psqlpy.extra_types.JSONB` (JSON text is parsed first) | dict -> JSON text (`pydantic_core.to_json`) |
 | UUID values | `UUID` -> hex text | text -> `uuid.UUID` | `UUID` -> hex text |
 | Listen | `asyncpg.connect` + `add_listener` callback into a queue; a termination listener ends the iteration when the connection closes | pool `listener()`; `add_callback` with a no-op registers the channel, `LISTEN <channel>` on the listener's connection subscribes before the listener's `start()` returns (psqlpy sends its own only on the first read), and a task iterates the listener into a queue, then queues the error that ended it | autocommit connection, `LISTEN <channel>`, then `notifies(timeout=health_check_interval)` in rounds, with no notify handler |
-| Bounded waits (`query_timeout`) | `pool.acquire(timeout=...)`; `bounded` terminates the connection when a query runs out; a close that runs out aborts the connections (`terminate()`) | the startup `LISTEN`, the LISTEN health check and its close only | `bounded` shuts the connection's socket down, through a duplicate of its descriptor, when a query runs out, and the connection is closed afterwards; `pool.close(timeout=...)` |
+| Bounded waits (`query_timeout`) | `pool.acquire(timeout=...)`; `bounded` terminates the connection when a query runs out; a close that runs out aborts the connections (`terminate()`) | the startup `LISTEN`, the LISTEN health check and its close; a query that runs out closes the pool (`_terminate_pool`) and the core builds a new one | `bounded` shuts the connection's socket down, through a duplicate of its descriptor, when a query runs out, and the connection is closed afterwards; `pool.close(timeout=...)` |
 
 The broker is the only place a payload is parsed: `_read_notified_ids` in
 `broker.py` reads the message id with `_parse_message_id`. A payload that is
@@ -464,10 +480,11 @@ sequenceDiagram
    seconds, however many notifications arrive in between.
 3. Each claim is one `DELETE ... RETURNING`; PostgreSQL gives the row to one
    worker, and the others get no row and move on. The `DELETE` runs in a
-   transaction that commits once the row is read (`claim_first`); on asyncpg
-   and psycopg the whole transaction is bounded by `query_timeout`, so a claim
-   given up before its `COMMIT` aborts the connection, the server rolls the
-   `DELETE` back, and the row stays for the next claim. The message is yielded
+   transaction that commits once the row is read (`claim_first`); the whole
+   transaction is bounded by `query_timeout`, so a claim given up before its
+   `COMMIT` aborts the connection (asyncpg, psycopg) or closes the pool that
+   lent it (psqlpy), the server rolls the `DELETE` back, and the row stays for
+   the next claim. The message is yielded
    as an `AckableMessage` whose `ack` is a no-op, because the row is already
    gone.
 4. When reading `LISTEN` ends or fails (the connection was lost, or failed
@@ -510,8 +527,8 @@ two `LookupError` of the registry.
     `startup()`, since its store has no connection string yet.
 - `ResultIsMissingError`: `get_result` finds no result for the task id: no
   row, or a row that holds only progress.
-- `asyncio.TimeoutError`: asyncpg's and psycopg's claim got no answer
-  within `query_timeout`; asyncpg's `connection()` found no free pooled
+- `asyncio.TimeoutError`: a claim got no answer within `query_timeout`, on
+  any bundled driver; asyncpg's `connection()` found no free pooled
   connection within it, so `kick()` raises it when the pool stays exhausted.
 - `TypeError`: a component is built without a usable DSN, or its DSN
   callable returns no usable DSN at `startup()`, or `driver=` is a driver

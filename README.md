@@ -188,7 +188,7 @@ once, at startup, for all three components and all drivers; if it returns
 | `run_migrations` | `bool` | `False` | Create the table and index on startup, and add the `channel` and `not_before` columns with their index. Off, startup only checks them; see [Check at startup](#check-at-startup). |
 | `poll_interval` | `float` | `1.0` | Seconds between two sweeps of the table for due messages; see [Delivery](#delivery). A value that is not a finite number above zero raises `ValueError`. |
 | `health_check_interval` | `float` | `30.0` | Seconds the `LISTEN` connection may stay silent before the worker checks it; see [Lost connections](#lost-connections). A value that is not a finite number above zero raises `ValueError`. |
-| `query_timeout` | `float` | `30.0` | Seconds the worker waits for that check, for a claim (not with psqlpy) and for a close before it gives the connection up; see [Lost connections](#lost-connections). A value that is not a finite number above zero raises `ValueError`. |
+| `query_timeout` | `float` | `30.0` | Seconds the worker waits for that check, for a claim and for a close before it gives the connection up; see [Lost connections](#lost-connections). A value that is not a finite number above zero raises `ValueError`. |
 
 ### PostgresqlResultBackend
 
@@ -822,13 +822,20 @@ have committed it, and under at-most-once delivery the worker does not run it.
 to close and then closes it by force, so with silent connections it may take up
 to about twice `query_timeout`.
 
-`query_timeout` does not bound psqlpy's claims. psqlpy can neither cancel a
-query on the server nor drop one pooled connection, so a claim it gave up would
-leave its `DELETE` queued, to run later and take a row nobody receives. A claim
-on a silent psqlpy connection, and `listen()` with it, waits until the
-operating system gives up on the socket, which by default takes about 15
-minutes on Linux. To shorten that, set psqlpy's `tcp_user_timeout_sec` and its
-`keepalives_*` settings in `connection_kwargs`.
+With psqlpy, a claim that gets no answer within `query_timeout` seconds is
+given up and logged as an error too, and the sweep tries again. psqlpy can
+neither cancel a query on the server nor drop one pooled connection, so the
+worker closes the whole query pool and builds a new one. The connection of the
+given-up claim is never lent again; the server rolls its `DELETE` back once it
+runs, and the message stays for the next claim. The claim waits for a free
+connection first, with no deadline, and `query_timeout` starts once it has
+one. Closing the pool also fails a `kiq()` that waits for a free connection of
+that pool at that moment. The given-up connection stays open until the server
+answers it, or until the operating system gives up on the socket, which by
+default takes about 15 minutes on Linux; to shorten that, set psqlpy's
+`tcp_user_timeout_sec` and its `keepalives_*` settings in `connection_kwargs`.
+If the new pool cannot be built, the next health check of the `LISTEN`
+connection fails and logs why, and the next claim tries to build it again.
 
 ## TLS
 
