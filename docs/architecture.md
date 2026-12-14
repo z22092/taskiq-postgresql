@@ -187,7 +187,15 @@ builders for code that imports them from there. No other module formats SQL,
 and a test that reads the source keeps it so. A driver never builds SQL either:
 the core hands it a `Statement` or a `Script` and the values to bind.
 
-Values are always bind parameters (`$1`, `$2`, ...). A table or channel name
+Values are bind parameters (`$1`, `$2`, ...), with one narrow exception. The
+at-least-once builders in `core/sql/catalog/lease.py` (ADR 0009) write two
+integers into the text: the attempt ceiling (`attempts < <max>`) and the batch
+(`LIMIT <batch>`). A generic plan does not see a bound `LIMIT`, and PostgreSQL
+may switch a prepared statement to a generic plan after five runs.
+`check_max_attempts` and `check_claim_batch` accept only an `int`, not a
+`bool`, from 1 to 2147483647, and the text gets `str(int(value))`. No other
+value is written into runtime SQL. Nothing calls these builders yet. A table
+or channel name
 is checked by `Identifier` (`core/sql/identifier.py`, ADR 0008) when a
 component is built, so only a plain, unreserved ASCII name of at most 63 bytes
 reaches the SQL, unquoted; PostgreSQL folds it to lower case, and a name with
@@ -206,7 +214,11 @@ gets its `channel` and `not_before` columns and a btree index on them from
 INDEX IF NOT EXISTS`), and the result backend's table its `progress` column
 and a `result` that accepts `NULL` (`ADD COLUMN IF NOT EXISTS`, then
 `DropNotNullQuery`), so a table created by 0.4.x ends up with the same columns
-as a new one. The DDL is additive, or relaxes `NOT NULL`
+as a new one. The broker's step 3 adds `attempts INT NOT NULL DEFAULT 0`,
+`lease_token UUID` and `dead_at TIMESTAMPTZ` for at-least-once delivery
+(ADR 0009). PostgreSQL keeps the constant default in the catalog, so the step
+rewrites no rows. It adds no index: the lease statements find their rows
+through `(channel, not_before, id)` or by `id`. The DDL is additive, or relaxes `NOT NULL`
 ([ADR 0011](adr/0011-steps-may-relax-not-null.md)): nothing is removed or
 renamed. The result backend's step 2 is the first step that relaxes a column of
 a real table, which is why a reader that does not know about progress breaks on
@@ -246,8 +258,9 @@ describes the table from the component's own declaration and its kind
 builders: as columns and indexes (`TableSchema`), and as the ordered
 statements startup runs (`MigrationStep`: step 1 is `CREATE TABLE` and
 its indexes; step 2 and later come from the declaration's ordered list of
-`DeclaredStep`: on the broker's table the added columns and their index, on the
-result backend's two steps (the `progress` column and the relaxed `result`,
+`DeclaredStep`: on the broker's table two steps (the `channel` and
+`not_before` columns and their index, then the `attempts`, `lease_token` and
+`dead_at` columns), on the result backend's two steps (the `progress` column and the relaxed `result`,
 then the `updated_at` column and its index), and none on the scheduler's). One
 catalog function, `declared_step_statements`, builds each step's statements for
 both. `taskiq postgresql generate` (`cli.py`) renders the steps as a script for
@@ -362,7 +375,8 @@ fails while a step is missing because `TaskiqStepOp` is an upgrade operation.
 `contrib/django/` is a Django app (label `taskiq_postgresql`) with
 migrations and no models. Migration `0001` holds `RunTaskiqStep(1)` and each
 later one a `RunTaskiqStep(N, kind=...)` (`operations.py`): `0002` the broker's
-step 2, `0003` the result backend's step 2 and `0004` its step 3. When
+step 2, `0003` the result backend's step 2, `0004` its step 3 and `0005` the
+broker's step 3. When
 `migrate` applies one, the operation reads `TASKIQ_POSTGRESQL_TARGETS`
 (`conf.py`: `module:object` paths and dicts given to `table_schema`, all
 resolved by `collect_schemas`, which describes each table once) and
@@ -391,13 +405,14 @@ Django itself, so `generate --format django` works without the extra.
 
 | Table | Columns | Indexes |
 |---|---|---|
-| `taskiq_messages` | `id SERIAL` (PK), `task_id` (type from `field_for_task_id`), `task_name VARCHAR`, `message BYTEA`, `labels JSONB`, `created_at`; added: `channel VARCHAR`, `not_before TIMESTAMP WITH TIME ZONE` | hash on `id`; added: btree `taskiq_messages_not_before_idx` on `(channel, not_before, id)` |
+| `taskiq_messages` | `id SERIAL` (PK), `task_id` (type from `field_for_task_id`), `task_name VARCHAR`, `message BYTEA`, `labels JSONB`, `created_at`; added: `channel VARCHAR`, `not_before TIMESTAMP WITH TIME ZONE` (step 2); `attempts INT`, `lease_token UUID` (nullable), `dead_at TIMESTAMPTZ` (nullable) (step 3) | hash on `id`; added: btree `taskiq_messages_not_before_idx` on `(channel, not_before, id)` |
 | `taskiq_results` | `task_id` (PK, type from `field_for_task_id`), `result BYTEA` (nullable), `created_at`; added: `progress BYTEA` (nullable), `updated_at TIMESTAMP WITH TIME ZONE` | hash on `task_id`; added: btree `taskiq_results_updated_at_idx` on `(updated_at)` |
 | `taskiq_schedulers` | `id UUID` (PK), `task_name VARCHAR(100)`, `schedule JSONB`, `updated_at`, `created_at` | hash on `id` and on `task_name` |
 
-All columns but the broker's `channel` and the result backend's `result` and
-`progress` are `NOT NULL`; `created_at`, `updated_at` and `not_before` default
-to `NOW()`. The results table's `updated_at` is renewed by every upsert (the
+All columns but the broker's `channel`, `lease_token` and `dead_at` and the
+result backend's `result` and `progress` are `NOT NULL`; `created_at`,
+`updated_at` and `not_before` default to `NOW()`, and the broker's `attempts`
+to `0`. The results table's `updated_at` is renewed by every upsert (the
 `SET` of both lists it), so it is the time of the last write; `result_ttl` and
 `cleanup()` delete by it, and the btree index on it serves the cleanup.
 `register_cleanup` schedules `cleanup()` as a taskiq task that

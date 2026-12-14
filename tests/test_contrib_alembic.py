@@ -287,6 +287,7 @@ def test_autogenerate_proposes_every_step_on_an_empty_database(
     assert diffs == [
         ("taskiq_postgresql_step", "taskiq_messages", 1),
         ("taskiq_postgresql_step", "taskiq_messages", 2),
+        ("taskiq_postgresql_step", "taskiq_messages", 3),
         ("taskiq_postgresql_step", "taskiq_results", 1),
         ("taskiq_postgresql_step", "taskiq_results", 2),
         ("taskiq_postgresql_step", "taskiq_results", 3),

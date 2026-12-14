@@ -47,7 +47,7 @@ from tests.test_cli import (
     run_in_process,
     taskiq,
 )
-from tests.test_migration_plan import ALTER_NOTE, INDEX_NOTE
+from tests.test_migration_plan import ALTER_NOTE, INDEX_NOTE, LEASE_ALTER_NOTE
 from tests.test_migration_script import catalog
 from tests.test_migrations import BROKER_TABLE_0_4_SQL, role_with
 
@@ -68,12 +68,12 @@ def taken_by_another_table(index: str) -> str:
     return f"CREATE TABLE other (id INTEGER);\nCREATE INDEX {index} ON other (id);\n"
 
 
-# The plan for a broker table 0.4.x created: step 2 only.
+# The plan for a broker table 0.4.x created: steps 2 and 3.
 PLAN_GOLDEN = (
     "-- taskiq-postgresql {version}\n"
     "-- plan for database {database} (search_path {search_path}): valid only "
     "for this database\n"
-    "-- pending: taskiq_messages step 2\n"
+    "-- pending: taskiq_messages step 2, taskiq_messages step 3\n"
     "BEGIN;\n"
     "SET LOCAL lock_timeout = '10s';\n"
     "SELECT pg_advisory_xact_lock(hashtext('taskiq_postgresql'), "
@@ -84,6 +84,27 @@ PLAN_GOLDEN = (
     "DEFAULT NOW();\n"
     "CREATE INDEX IF NOT EXISTS taskiq_messages_not_before_idx\n"
     "  ON taskiq_messages (channel, not_before, id);\n"
+    "ALTER TABLE taskiq_messages\n"
+    "  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,\n"
+    "  ADD COLUMN IF NOT EXISTS lease_token UUID,\n"
+    "  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;\n"
+    "COMMIT;\n"
+)
+
+# The plan for a broker table of a release before step 3: step 3 only.
+PLAN_STEP_3_GOLDEN = (
+    "-- taskiq-postgresql {version}\n"
+    "-- plan for database {database} (search_path {search_path}): valid only "
+    "for this database\n"
+    "-- pending: taskiq_messages step 3\n"
+    "BEGIN;\n"
+    "SET LOCAL lock_timeout = '10s';\n"
+    "SELECT pg_advisory_xact_lock(hashtext('taskiq_postgresql'), "
+    "hashtext('taskiq_messages'));\n"
+    "ALTER TABLE taskiq_messages\n"
+    "  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,\n"
+    "  ADD COLUMN IF NOT EXISTS lease_token UUID,\n"
+    "  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;\n"
     "COMMIT;\n"
 )
 
@@ -100,6 +121,18 @@ CHECK_JSON_GOLDEN = {
                 "table": False,
                 "columns": ["channel", "not_before"],
                 "indexes": ["taskiq_messages_not_before_idx"],
+            },
+            "not_null_columns": [],
+        },
+        {
+            "table": "taskiq_messages",
+            "kind": "broker",
+            "step": 3,
+            "severity": "required",
+            "missing": {
+                "table": False,
+                "columns": ["attempts", "lease_token", "dead_at"],
+                "indexes": [],
             },
             "not_null_columns": [],
         },
@@ -171,7 +204,7 @@ def broker_options(dsn: str) -> list[str]:
 # --- plan ---------------------------------------------------------------------
 
 
-def test_plan_prints_only_step_2_for_a_0_4_broker_table(
+def test_plan_prints_steps_2_and_3_for_a_0_4_broker_table(
     scratch_dsn: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -186,8 +219,41 @@ def test_plan_prints_only_step_2_for_a_0_4_broker_table(
         database=database,
         search_path=search_path,
     )
-    # The locks the step takes go to stderr, never into the script.
-    assert err == f"{PROG}: note: {ALTER_NOTE}\n{PROG}: note: {INDEX_NOTE}\n"
+    # The locks the steps take go to stderr, never into the script.
+    assert err == (
+        f"{PROG}: note: {ALTER_NOTE}\n{PROG}: note: {INDEX_NOTE}\n"
+        f"{PROG}: note: {LEASE_ALTER_NOTE}\n"
+    )
+
+
+def test_plan_prints_only_step_3_for_a_step_2_broker_table(
+    scratch_dsn: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    execute(
+        scratch_dsn, render_sql([dataclasses.replace(BROKER, steps=BROKER.steps[:2])])
+    )
+    database, search_path = database_of(scratch_dsn)
+
+    code, out, err = run_in_process(["plan", *broker_options(scratch_dsn)], capsys)
+
+    assert code == 0, err
+    assert out == PLAN_STEP_3_GOLDEN.format(
+        version=version("taskiq-postgresql"),
+        database=database,
+        search_path=search_path,
+    )
+    # One ALTER TABLE and no index build.
+    assert err == f"{PROG}: note: {LEASE_ALTER_NOTE}\n"
+    code, out, err = run_in_process(
+        ["check", *broker_options(scratch_dsn)],
+        capsys,
+    )
+    assert (code, out) == (3, "")
+    assert err == (
+        f"{PROG}: pending: taskiq_messages step 3 (required): missing columns: "
+        "attempts, lease_token, dead_at\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -231,7 +297,7 @@ def test_plan_prints_the_steps_and_exits_with_4_when_a_person_is_needed(
     code, out, err = run_in_process(["plan", *broker_options(scratch_dsn)], capsys)
 
     assert code == 4  # noqa: PLR2004
-    assert "\n-- pending: taskiq_messages step 2\n" in out
+    assert "\n-- pending: taskiq_messages step 2, taskiq_messages step 3\n" in out
     assert "ALTER TABLE taskiq_messages\n" in out
     assert f"{PROG}: problem: index_on_other_table: " in err
 
@@ -272,7 +338,9 @@ def test_plan_takes_the_options_of_generate(
     )
 
     assert code == 0, err
-    assert out.splitlines()[2] == "-- pending: taskiq_messages step 2"
+    assert out.splitlines()[2] == (
+        "-- pending: taskiq_messages step 2, taskiq_messages step 3"
+    )
     for text in present:
         assert text in out
     for text in absent:
@@ -356,8 +424,8 @@ def test_plan_gives_its_header_to_any_format_that_takes_comments(
     )
 
     assert code == 0, err
-    # Only step 2 is pending, so each format gets the broker with one step.
-    assert out == (f"// {line}\ntaskiq_messages:1\n" if header else "taskiq_messages\n")
+    # Steps 2 and 3 are pending, so each format gets the broker with two steps.
+    assert out == (f"// {line}\ntaskiq_messages:2\n" if header else "taskiq_messages\n")
     assert f"{PROG}: note: {line}" in err
 
 
@@ -379,8 +447,8 @@ def test_the_plan_brings_a_database_to_what_a_new_install_holds(
     code, script, err = run_in_process(["plan", *target], capsys)
     assert code == 0, err
     assert (
-        "\n-- pending: cli_messages step 2, cli_results step 1, cli_results step 2, "
-        "cli_results step 3, cli_schedules step 1\n"
+        "\n-- pending: cli_messages step 2, cli_messages step 3, cli_results step 1, "
+        "cli_results step 2, cli_results step 3, cli_schedules step 1\n"
     ) in script
     asyncio.run(run_script(scratch_dsn, driver, script))
 
@@ -422,12 +490,14 @@ def test_plan_reads_one_database_and_check_reads_each(
     assert code == 0, err
     assert (
         "\n-- pending: taskiq_messages step 1, taskiq_messages step 2, "
-        "taskiq_results step 1, taskiq_results step 2, taskiq_results step 3\n"
+        "taskiq_messages step 3, taskiq_results step 1, taskiq_results step 2, "
+        "taskiq_results step 3\n"
     ) in out
 
     code, out, err = run_in_process(["check", *target], capsys)
     assert (code, out) == (3, "")
     assert f"{PROG}: pending: taskiq_messages step 1 (required): " in err
+    assert f"{PROG}: pending: taskiq_messages step 3 (required): " in err
     assert f"{PROG}: pending: taskiq_results step 1 (required): " in err
     assert f"{PROG}: pending: taskiq_results step 2 (required): " in err
     assert f"{PROG}: pending: taskiq_results step 3 (required): " in err
@@ -523,6 +593,8 @@ def test_check_json_is_the_documented_report(
     assert err == (
         f"{PROG}: pending: taskiq_messages step 2 (required): missing columns: "
         "channel, not_before; missing indexes: taskiq_messages_not_before_idx\n"
+        f"{PROG}: pending: taskiq_messages step 3 (required): missing columns: "
+        "attempts, lease_token, dead_at\n"
     )
 
 

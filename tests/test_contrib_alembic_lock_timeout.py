@@ -274,6 +274,7 @@ def test_autogenerate_writes_the_lock_timeout_env_py_configures(
         assert [operation.lock_timeout for operation in script.upgrade_ops.ops] == [
             seconds,
             seconds,
+            seconds,
         ]
 
 

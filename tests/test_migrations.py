@@ -212,7 +212,15 @@ def test_only_the_broker_and_the_results_table_add_columns_to_an_existing_table(
     result_backend = declaration_of(PostgresqlResultBackend(dsn="unused"))
     scheduler_source = declaration_of(PostgresqlSchedulerSource(dsn="unused"))
 
-    assert [column.name for column in broker.added_columns] == ["channel", "not_before"]
+    # The broker adds channel and not_before with their index (step 2), then
+    # the lease columns (step 3).
+    assert [column.name for column in broker.added_columns] == [
+        "channel",
+        "not_before",
+        "attempts",
+        "lease_token",
+        "dead_at",
+    ]
     assert [
         (index.name, [column.name for column in index.columns])
         for index in broker.added_indexes
@@ -256,6 +264,9 @@ def test_fast_path_also_checks_the_claim_columns_and_their_index() -> None:
         *names,
         "channel",
         "not_before",
+        "attempts",
+        "lease_token",
+        "dead_at",
     ]
     assert fast_path.make_query(index_columns, **added) == (
         "SELECT to_regclass($1) IS NOT NULL"
@@ -265,6 +276,12 @@ def test_fast_path_also_checks_the_claim_columns_and_their_index() -> None:
         " AND attname::text = $4 AND NOT attisdropped)"
         " AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1)"
         " AND attname::text = $5 AND NOT attisdropped)"
+        " AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1)"
+        " AND attname::text = $6 AND NOT attisdropped)"
+        " AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1)"
+        " AND attname::text = $7 AND NOT attisdropped)"
+        " AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1)"
+        " AND attname::text = $8 AND NOT attisdropped)"
     )
     assert f"CREATE INDEX IF NOT EXISTS {names[2]}\n  ON jobs " in add_claim_columns
 
@@ -283,12 +300,18 @@ def test_fast_path_without_claim_columns_checks_only_the_relations() -> None:
 
 def test_add_claim_columns_query_is_the_upgrade_sql() -> None:
     declared = declaration_of(PostgresqlBroker(dsn="unused"))
+    claim, lease = declared.steps
+    add = sql_builders.AddColumnsQuery(declared.table)
 
-    query = sql_builders.AddColumnsQuery(declared.table).make_query(
-        declared.added_columns,
-        declared.added_indexes,
+    query = add.make_query(claim.added_columns, claim.added_indexes)
+
+    # Step 3 adds the lease columns and no index.
+    assert add.make_query(lease.added_columns, lease.added_indexes) == (
+        "ALTER TABLE taskiq_messages\n"
+        "  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,\n"
+        "  ADD COLUMN IF NOT EXISTS lease_token UUID,\n"
+        "  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;"
     )
-
     assert query == (
         "ALTER TABLE taskiq_messages\n"
         "  ADD COLUMN IF NOT EXISTS channel VARCHAR,\n"

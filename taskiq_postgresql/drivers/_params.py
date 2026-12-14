@@ -5,13 +5,40 @@ from uuid import UUID
 from taskiq_postgresql.core.sql import ParamType
 from taskiq_postgresql.drivers._json import dumps
 
+ARRAY_TYPES = frozenset(
+    {ParamType.INT4_ARRAY, ParamType.UUID_ARRAY, ParamType.TEXT_ARRAY},
+)
+
+
+def array_items(value: object, type_: ParamType) -> object:
+    """
+    Return an array parameter as a list, the one shape every driver binds.
+
+    A ``list`` or a ``tuple`` becomes a new ``list`` (psycopg binds a tuple as
+    a record, not an array). A ``None`` element stays ``None``: an array may
+    hold a NULL, which matches no row. Any other value passes through, for the
+    driver to refuse.
+
+    Args:
+        value: the value to bind.
+        type_: the type of the parameter it is bound to.
+
+    Returns:
+        The elements as a list, or ``value`` as it is.
+    """
+    if type_ in ARRAY_TYPES and isinstance(value, (list, tuple)):
+        return list(value)
+    return value
+
 
 def encode_value(value: object, type_: ParamType) -> object:
     """
     Return ``value`` as asyncpg and psycopg bind a parameter of ``type_``.
 
     A ``dict`` bound as ``JSONB`` becomes JSON text and a ``UUID`` bound as
-    ``UUID`` becomes its hex text; every other value passes through.
+    ``UUID`` becomes its hex text. An array becomes a list (``array_items``),
+    and each ``UUID`` of a ``UUID_ARRAY`` its hex text, so psycopg never sees
+    a list that mixes ``UUID`` and ``str``. Every other value passes through.
 
     Args:
         value: the value to bind.
@@ -26,7 +53,11 @@ def encode_value(value: object, type_: ParamType) -> object:
     if type_ is ParamType.UUID and isinstance(value, UUID):
         return value.hex
 
-    return value
+    items = array_items(value, type_)
+    if type_ is ParamType.UUID_ARRAY and isinstance(items, list):
+        return [item.hex if isinstance(item, UUID) else item for item in items]
+
+    return items
 
 
 def decode_value(value: object, type_: ParamType) -> object:

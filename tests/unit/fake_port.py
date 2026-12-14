@@ -38,6 +38,7 @@ LEASE_TIMEOUT = 4.5
 # What format_type() reports for each type a table description names.
 _CATALOG_TYPES = {
     "serial": "integer",
+    "integer": "integer",
     "uuid": "uuid",
     "varchar": "character varying",
     "text": "text",

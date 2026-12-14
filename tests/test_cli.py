@@ -117,6 +117,10 @@ GOLDEN_BROKER = (
     "DEFAULT NOW();\n"
     "CREATE INDEX IF NOT EXISTS taskiq_messages_not_before_idx\n"
     "  ON taskiq_messages (channel, not_before, id);\n"
+    "ALTER TABLE taskiq_messages\n"
+    "  ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,\n"
+    "  ADD COLUMN IF NOT EXISTS lease_token UUID,\n"
+    "  ADD COLUMN IF NOT EXISTS dead_at TIMESTAMPTZ;\n"
     "COMMIT;\n"
 )
 

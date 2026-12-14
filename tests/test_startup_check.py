@@ -11,6 +11,7 @@ component works without it.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from functools import partial
 from typing import AsyncGenerator
@@ -137,22 +138,62 @@ async def test_a_0_4_broker_table_stops_a_broker_that_does_not_migrate(
     # Without the check, startup() passed and the first kick() failed on
     # the missing channel column.
     message = str(raised.value)
-    (pending,) = raised.value.pending
-    assert (pending.step.number, pending.missing_columns) == (
+    claim, lease = raised.value.pending
+    assert (claim.step.number, claim.missing_columns) == (
         2,
         ("channel", "not_before"),
+    )
+    assert (lease.step.number, lease.missing_columns) == (
+        3,
+        ("attempts", "lease_token", "dead_at"),
     )
     for text in (
         postgres_table,
         "step 2",
         "channel",
         "not_before",
+        "step 3",
         PLAN_COMMAND,
         ALEMBIC_COMMAND,
     ):
         assert text in message
     assert "step 1" not in message
     assert await claim_schema(admin, postgres_table) == ([], False)
+
+
+async def test_a_step_2_broker_table_stops_a_broker_that_does_not_migrate(
+    driver: str,
+    postgresql_dsn: str,
+    postgres_table: str,
+    admin: asyncpg.Connection,
+) -> None:
+    schema = table_schema("broker", table_name=postgres_table)
+    older = dataclasses.replace(schema, steps=schema.steps[:2])
+    await run_script(postgresql_dsn, driver, render_sql([older]))
+    broker = build("broker", postgresql_dsn, postgres_table, driver)
+    try:
+        with pytest.raises(exceptions.SchemaNotReadyError) as raised:
+            await broker.startup()
+    finally:
+        await close_component(broker)
+
+    # The table of a release before step 3: only the lease columns are missing.
+    (pending,) = raised.value.pending
+    assert (pending.step.number, pending.missing_columns) == (
+        3,
+        ("attempts", "lease_token", "dead_at"),
+    )
+    assert pending.severity == "required"
+    message = str(raised.value)
+    for text in (postgres_table, "step 3", "attempts", "lease_token", "dead_at"):
+        assert text in message
+    assert "step 2" not in message
+    # It only read the catalog: without run_migrations nothing runs DDL.
+    assert not await admin.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute"
+        " WHERE attrelid = to_regclass($1) AND attname = 'attempts')",
+        postgres_table,
+    )
 
 
 @pytest.mark.parametrize("kind", KINDS)

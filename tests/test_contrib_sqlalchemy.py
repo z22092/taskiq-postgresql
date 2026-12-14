@@ -94,6 +94,7 @@ CATALOG_QUERIES = {
 }
 EXPECTED_TYPES = {
     "serial": "INTEGER",
+    "integer": "INTEGER",
     "uuid": "UUID",
     "varchar": "VARCHAR(7)",
     "text": "TEXT",

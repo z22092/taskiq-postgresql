@@ -155,7 +155,16 @@ TaskIdType = Literal["VarChar", "Text", "Uuid"]
 
 TASK_ID_TYPES: Final[tuple[TaskIdType, ...]] = get_args(TaskIdType)
 
-TypeName = Literal["serial", "uuid", "varchar", "text", "bytea", "jsonb", "timestamptz"]
+TypeName = Literal[
+    "serial",
+    "integer",
+    "uuid",
+    "varchar",
+    "text",
+    "bytea",
+    "jsonb",
+    "timestamptz",
+]
 """A column type, named once whatever spelling the SQL uses."""
 
 IndexMethod = Literal["hash", "btree"]
@@ -189,6 +198,9 @@ _DISTRIBUTION: Final = "taskiq-postgresql"
 # Keyed by the upper-cased SQL spelling; PostgreSQL type names ignore case.
 _TYPE_NAMES: Final[Mapping[str, TypeName]] = {
     "SERIAL": "serial",
+    "INT": "integer",
+    "INTEGER": "integer",
+    "INT4": "integer",
     "UUID": "uuid",
     "VARCHAR": "varchar",
     "TEXT": "text",
@@ -1757,6 +1769,7 @@ def _lock_timeout_first(statements: Sequence[str], lock_timeout: int) -> list[st
 # column with a sequence default.
 _CATALOG_TYPES: Final[Mapping[TypeName, str]] = {
     "serial": "integer",
+    "integer": "integer",
     "uuid": "uuid",
     "varchar": "character varying",
     "text": "text",
@@ -2159,7 +2172,11 @@ def _schema_of_kind(
 
 
 def _broker_parts(table: Identifier, task_id_type: str) -> TableDeclaration:
-    from taskiq_postgresql.broker import Table, claim_step  # noqa: PLC0415
+    from taskiq_postgresql.broker import (  # noqa: PLC0415
+        Table,
+        claim_step,
+        lease_step,
+    )
 
     columns = Table(task_id=Column(name="task_id", type_=task_id_type))
     return TableDeclaration(
@@ -2173,7 +2190,7 @@ def _broker_parts(table: Identifier, task_id_type: str) -> TableDeclaration:
         ],
         created_at=columns.created_at,
         index_columns=[columns.primary_key],
-        steps=[claim_step(table.configured, columns)],
+        steps=[claim_step(table.configured, columns), lease_step(columns)],
     )
 
 

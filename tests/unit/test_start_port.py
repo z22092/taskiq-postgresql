@@ -143,12 +143,12 @@ async def test_when_the_table_is_missing__then_the_check_raises_schema_not_ready
 
     error = raised.value
     assert error.table == "jobs"
-    assert [item.step.number for item in error.pending] == [1, 2]
+    assert [item.step.number for item in error.pending] == [1, 2, 3]
     assert all(item.table_missing for item in error.pending)
     assert error.problems == ()
     assert str(error) == (
         "jobs is not ready and run_migrations is off: the table does not exist "
-        f"(step 1, step 2 not run). {exceptions.HOW_TO_MIGRATE}"
+        f"(step 1, step 2, step 3 not run). {exceptions.HOW_TO_MIGRATE}"
     )
     assert port.connection_.transactions == 0
     assert port.connection_.kinds == ["fetch"]
