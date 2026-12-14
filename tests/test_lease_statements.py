@@ -40,6 +40,8 @@ pytestmark = pytest.mark.anyio
 
 LEASE = 60.0
 MAX_ATTEMPTS = 3
+# The most a busy machine may take between a statement and the read after it.
+SLACK = 3.0
 
 
 @pytest.fixture
@@ -103,11 +105,23 @@ async def state(dsn: str, table: str, row_id: int) -> tuple[object, ...]:
         f" not_before = 'infinity',"
         # An infinite not_before has no number of seconds left.
         f" CASE WHEN not_before = 'infinity' THEN NULL"
-        f" ELSE round(extract(epoch FROM not_before - NOW()))::int END"
+        f" ELSE extract(epoch FROM not_before - NOW())::double precision END"
         f" FROM {table} WHERE id = $1",
         row_id,
     )
     return tuple(rows[0].values()) if rows else ()
+
+
+def seconds_left(expected: float) -> object:
+    """
+    Equal to what ``state`` reads for a lease of ``expected`` seconds.
+
+    The read comes after the statement, so only time passed in between can
+    shorten the lease: the value is at most ``expected`` and at least
+    ``expected - SLACK``. With a slack under 5 s, the 0, 5, 60 and 600 second
+    leases stay apart.
+    """
+    return pytest.approx(expected - SLACK / 2, abs=SLACK / 2)
 
 
 def tokens(rows: Sequence[Row]) -> list[str]:
@@ -137,7 +151,7 @@ async def test_a_claim_leases_up_to_its_batch_and_skips_leased_rows(
             False,
             broker.channel_name,
             False,
-            LEASE,
+            seconds_left(LEASE),
         )
 
 
@@ -178,8 +192,10 @@ async def test_a_heartbeat_extends_only_the_leases_still_held(
     )
 
     assert extended == [{"id": first["id"]}]
-    assert (await state(postgresql_dsn, broker.table_name, first["id"]))[5] == 600  # noqa: PLR2004
-    assert (await state(postgresql_dsn, broker.table_name, second["id"]))[5] == 5  # noqa: PLR2004
+    first_left = (await state(postgresql_dsn, broker.table_name, first["id"]))[5]
+    second_left = (await state(postgresql_dsn, broker.table_name, second["id"]))[5]
+    assert first_left == seconds_left(600.0)
+    assert second_left == seconds_left(5.0)
 
 
 async def test_a_release_gives_the_attempt_back_and_makes_the_row_due(
@@ -195,7 +211,7 @@ async def test_a_release_gives_the_attempt_back_and_makes_the_row_due(
     (again,) = await run(broker, claim(broker), broker.channel_name, LEASE)
 
     assert released == [{"id": row["id"]}]
-    assert after == (0, None, False, broker.channel_name, False, 0)
+    assert after == (0, None, False, broker.channel_name, False, seconds_left(0.0))
     assert (again["id"], again["attempts"]) == (row["id"], 1)
     assert again["lease_token"] != row["lease_token"]
 
