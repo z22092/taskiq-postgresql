@@ -87,6 +87,10 @@ def encode_psqlpy_value(value: object, type_: ParamType) -> object:
     if type_ is ParamType.UUID:
         return UUID(value)  # ty: ignore[invalid-argument-type]  # a str, as before
 
+    if type_ is ParamType.UUID_ARRAY and isinstance(value, (list, tuple)):
+        # psqlpy binds a str element as varchar, which a uuid[] refuses.
+        return [item if isinstance(item, UUID) else UUID(item) for item in value]
+
     return value
 
 

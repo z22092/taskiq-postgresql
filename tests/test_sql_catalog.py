@@ -28,6 +28,7 @@ from taskiq_postgresql.core.sql.catalog import (
     ExistsQuery,
     InsertOrUpdateQuery,
     InsertQuery,
+    LeaseColumns,
     MigrationLockQuery,
     RelationsExistQuery,
     SelectQuery,
@@ -150,6 +151,70 @@ def _broker_claims(broker: PostgresqlBroker) -> tuple[Any, ClaimColumns, list[Co
     return columns.primary_key, claims, [columns.message]
 
 
+def _lease_columns(broker: PostgresqlBroker) -> LeaseColumns:
+    columns = broker.columns
+    return LeaseColumns(
+        primary_key=columns.primary_key,
+        task_name=columns.task_name,
+        claim=ClaimColumns(channel=columns.channel, not_before=columns.not_before),
+        attempts=columns.attempts,
+        lease_token=columns.lease_token,
+        dead_at=columns.dead_at,
+    )
+
+
+def _leased(broker: PostgresqlBroker) -> list[Column]:
+    columns = broker.columns
+    return [
+        columns.primary_key,
+        columns.message,
+        columns.labels,
+        columns.attempts,
+        columns.lease_token,
+    ]
+
+
+def _lease_cases() -> Cases:
+    # Imported when called, so a missing builder fails its cases alone.
+    from taskiq_postgresql.core.sql import catalog  # noqa: PLC0415
+
+    return {
+        "lease_claim": lambda c: catalog.LeaseClaimQuery(c.table_name).statement(
+            _lease_columns(c),
+            _leased(c),
+            max_attempts=5,
+            batch=10,
+        ),
+        "lease_claim_by_id": lambda c: catalog.LeaseClaimByIdQuery(
+            c.table_name,
+        ).statement(_lease_columns(c), _leased(c), max_attempts=5),
+        "lease_claim_by_id_adopt": lambda c: catalog.LeaseClaimByIdQuery(
+            c.table_name,
+        ).statement(_lease_columns(c), _leased(c), max_attempts=5, adopt_legacy=True),
+        "lease_ack": lambda c: catalog.LeaseAckQuery(c.table_name).statement(
+            _lease_columns(c),
+        ),
+        "lease_heartbeat": lambda c: catalog.LeaseHeartbeatQuery(
+            c.table_name,
+        ).statement(_lease_columns(c)),
+        "lease_release": lambda c: catalog.LeaseReleaseQuery(c.table_name).statement(
+            _lease_columns(c),
+        ),
+        "dead_letter": lambda c: catalog.DeadLetterQuery(c.table_name).statement(
+            _lease_columns(c),
+            max_attempts=5,
+            batch=10,
+        ),
+        "adopt_legacy": lambda c: catalog.AdoptLegacyQuery(c.table_name).statement(
+            _lease_columns(c),
+            batch=10,
+        ),
+        "adopt_every_legacy": lambda c: catalog.AdoptLegacyQuery(
+            c.table_name,
+        ).statement(_lease_columns(c), batch=10, adopt_legacy=True),
+    }
+
+
 def _broker_cases() -> Cases:
     def inserted(broker: PostgresqlBroker) -> list[Column]:
         columns = broker.columns
@@ -180,6 +245,7 @@ def _broker_cases() -> Cases:
             *_broker_claims(c),
         ),
         "notify": lambda _c: notify_statement(),
+        **_lease_cases(),
     }
 
 
