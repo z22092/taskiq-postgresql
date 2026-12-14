@@ -1,6 +1,6 @@
 # 9. Delivery modes: at least once by default, at most once on request
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-25
 
 ## Context
