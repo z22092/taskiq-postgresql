@@ -258,8 +258,9 @@ describes the table from the component's own declaration and its kind
 builders: as columns and indexes (`TableSchema`), and as the ordered
 statements startup runs (`MigrationStep`: step 1 is `CREATE TABLE` and
 its indexes; step 2 and later come from the declaration's ordered list of
-`DeclaredStep`: on the broker's table the added columns and their index, on the
-result backend's two steps (the `progress` column and the relaxed `result`,
+`DeclaredStep`: on the broker's table two steps (the `channel` and
+`not_before` columns and their index, then the `attempts`, `lease_token` and
+`dead_at` columns), on the result backend's two steps (the `progress` column and the relaxed `result`,
 then the `updated_at` column and its index), and none on the scheduler's). One
 catalog function, `declared_step_statements`, builds each step's statements for
 both. `taskiq postgresql generate` (`cli.py`) renders the steps as a script for
@@ -404,13 +405,14 @@ Django itself, so `generate --format django` works without the extra.
 
 | Table | Columns | Indexes |
 |---|---|---|
-| `taskiq_messages` | `id SERIAL` (PK), `task_id` (type from `field_for_task_id`), `task_name VARCHAR`, `message BYTEA`, `labels JSONB`, `created_at`; added: `channel VARCHAR`, `not_before TIMESTAMP WITH TIME ZONE` | hash on `id`; added: btree `taskiq_messages_not_before_idx` on `(channel, not_before, id)` |
+| `taskiq_messages` | `id SERIAL` (PK), `task_id` (type from `field_for_task_id`), `task_name VARCHAR`, `message BYTEA`, `labels JSONB`, `created_at`; added: `channel VARCHAR`, `not_before TIMESTAMP WITH TIME ZONE` (step 2); `attempts INT`, `lease_token UUID` (nullable), `dead_at TIMESTAMPTZ` (nullable) (step 3) | hash on `id`; added: btree `taskiq_messages_not_before_idx` on `(channel, not_before, id)` |
 | `taskiq_results` | `task_id` (PK, type from `field_for_task_id`), `result BYTEA` (nullable), `created_at`; added: `progress BYTEA` (nullable), `updated_at TIMESTAMP WITH TIME ZONE` | hash on `task_id`; added: btree `taskiq_results_updated_at_idx` on `(updated_at)` |
 | `taskiq_schedulers` | `id UUID` (PK), `task_name VARCHAR(100)`, `schedule JSONB`, `updated_at`, `created_at` | hash on `id` and on `task_name` |
 
-All columns but the broker's `channel` and the result backend's `result` and
-`progress` are `NOT NULL`; `created_at`, `updated_at` and `not_before` default
-to `NOW()`. The results table's `updated_at` is renewed by every upsert (the
+All columns but the broker's `channel`, `lease_token` and `dead_at` and the
+result backend's `result` and `progress` are `NOT NULL`; `created_at`,
+`updated_at` and `not_before` default to `NOW()`, and the broker's `attempts`
+to `0`. The results table's `updated_at` is renewed by every upsert (the
 `SET` of both lists it), so it is the time of the last write; `result_ttl` and
 `cleanup()` delete by it, and the btree index on it serves the cleanup.
 `register_cleanup` schedules `cleanup()` as a taskiq task that

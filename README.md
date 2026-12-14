@@ -1052,7 +1052,8 @@ then runs in one transaction: it sets a lock timeout for that transaction,
 takes, per table, the advisory lock `run_migrations=True` takes, then creates
 each table and index with `IF NOT EXISTS`, adds the broker's `channel` and
 `not_before` columns and their index the same way, which also upgrades a
-broker table created by 0.4.x, adds the results table's `progress` column and
+broker table created by 0.4.x, adds the broker's `attempts`, `lease_token`
+and `dead_at` columns (step 3), adds the results table's `progress` column and
 lets its `result` accept `NULL`, and adds its `updated_at` column and the index
 on it. The statements are the ones in
 [Database schema](#database-schema), with your table names and
@@ -1217,7 +1218,11 @@ Step 3 (`updated_at` and its index) is checked the same way, whether or not
 `result_ttl` is set. So is step 3 of the broker table (`attempts`,
 `lease_token` and `dead_at`): a broker with `run_migrations=False` refuses to
 start on a table that lacks it, although this release does not use those
-columns yet. Run the step before you upgrade the workers.
+columns yet. Run the step before you upgrade any process that starts the
+broker: workers, the scheduler and producers. That includes a process that
+keeps `run_migrations=True` on a role that can read and write rows but cannot
+change tables ([Privileges](#privileges)): it finds the step pending and fails
+on the `ALTER TABLE`.
 
 A missing index, or an index no step can fix (an invalid one, or one whose
 name another table took), logs a warning instead: the component works, if more
@@ -1587,11 +1592,11 @@ python manage.py migrate taskiq_postgresql
 
 The app, labelled `taskiq_postgresql`, has no models, only migrations: one per
 migration step. `0001` runs step 1 of every table (the table and its indexes)
-`0002` step 2 of the broker table (its `channel` and `not_before`, which also
-completes a broker table 0.4.x created), `0003` step 2 of the results table
+`0002` step 2 of the broker table (its `channel` and `not_before`), `0003` step 2 of the results table
 (`progress`, and `result` accepting `NULL`), `0004` its step 3 (`updated_at`
 and its index) and `0005` step 3 of the broker table (`attempts`,
-`lease_token` and `dead_at`); a release that adds a step adds a migration. Each migration runs its statements one at a time, in the migration's
+`lease_token` and `dead_at`). A broker table 0.4.x created needs both `0002`
+and `0005`. A release that adds a step adds a migration. Each migration runs its statements one at a time, in the migration's
 transaction. It first keeps the transaction's own `lock_timeout`, then sets
 `SET LOCAL lock_timeout = '10s'`, so that a statement that waits longer for a
 lock fails and rolls the migration back instead of stalling the broker. It then
