@@ -9,7 +9,7 @@ the rows back on a connection of its own.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import pytest
 
@@ -29,12 +29,23 @@ from taskiq_postgresql.core.sql.catalog import (
 )
 from taskiq_postgresql.core.sql.statement import Statement
 from taskiq_postgresql.core.stores.port_calls import fetch_rows
-from tests.helpers import fetch_on_server, insert_message
+from tests.helpers import (
+    close_component,
+    fetch_on_server,
+    insert_message,
+    new_database,
+)
 
 pytestmark = pytest.mark.anyio
 
 LEASE = 60.0
 MAX_ATTEMPTS = 3
+
+
+@pytest.fixture
+def scratch_dsn(postgresql_dsn: str) -> Iterator[str]:
+    """A database of its own, for a table whose name is fixed."""
+    yield from new_database(postgresql_dsn)
 
 
 def lease_columns(broker: PostgresqlBroker) -> LeaseColumns:
@@ -355,3 +366,42 @@ async def test_the_array_binds_take_lists_or_tuples_of_str_or_uuid(
     assert empty == empty_tuples == []
     assert adopted_none == []
     assert adopted == [{"id": known}]
+
+
+async def test_a_table_named_like_the_unnest_alias_takes_heartbeats_and_releases(
+    driver: str,
+    scratch_dsn: str,
+) -> None:
+    # PostgreSQL folds the name to taskiq_held, the alias the statements use
+    # for every other table.
+    with pytest.warns(DeprecationWarning, match="upper case"):
+        broker = PostgresqlBroker(
+            dsn=scratch_dsn,
+            table_name="Taskiq_Held",
+            channel_name="held_channel",
+            driver=driver,
+            run_migrations=True,
+        )
+    try:
+        await broker.startup()
+        await put(broker)
+        (row,) = await run(broker, claim(broker), broker.channel_name, LEASE)
+        columns = lease_columns(broker)
+
+        extended = await run(
+            broker,
+            LeaseHeartbeatQuery(broker.table_name).statement(columns),
+            [row["id"]],
+            [row["lease_token"]],
+            600.0,
+        )
+        released = await run(
+            broker,
+            LeaseReleaseQuery(broker.table_name).statement(columns),
+            [row["id"]],
+            [row["lease_token"]],
+        )
+    finally:
+        await close_component(broker)
+
+    assert extended == released == [{"id": row["id"]}]

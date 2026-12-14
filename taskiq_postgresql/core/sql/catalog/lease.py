@@ -29,8 +29,10 @@ MAX_ATTEMPTS_LITERAL: Final = 2**31 - 1
 # statement's work and locks bounded.
 MAX_CLAIM_BATCH: Final = 2**31 - 1
 
-# The alias of the (id, lease token) pairs a heartbeat or a release unnests.
+# The alias of the (id, lease token) pairs a heartbeat or a release unnests,
+# and the one it takes on a table whose folded name is the alias itself.
 _HELD: Final = "taskiq_held"
+_HELD_OTHER: Final = "taskiq_held_pairs"
 
 
 class LeaseColumns(NamedTuple):
@@ -275,12 +277,15 @@ class _HeldLeasesQuery(QueryBase):
     def _held_update(self, columns: LeaseColumns, assignments: str) -> str:
         key_array, _ = _key_array(columns.primary_key)
         table = self.table_name
+        # PostgreSQL refuses a FROM alias equal to the updated table's name,
+        # which it compares folded; one table cannot have both names.
+        held = _HELD_OTHER if self.table.name == _HELD else _HELD
         return (
             f"UPDATE {table} SET {assignments} "  # noqa: S608
             f"FROM unnest($1::{key_array}, $2::uuid[]) "
-            f"AS {_HELD}(held_id, held_token) "
-            f"WHERE {table}.{columns.primary_key.name} = {_HELD}.held_id "
-            f"AND {table}.{columns.lease_token.name} = {_HELD}.held_token "
+            f"AS {held}(held_id, held_token) "
+            f"WHERE {table}.{columns.primary_key.name} = {held}.held_id "
+            f"AND {table}.{columns.lease_token.name} = {held}.held_token "
             f"AND {table}.{columns.dead_at.name} IS NULL "
             f"RETURNING {table}.{columns.primary_key.name}"
         )

@@ -233,6 +233,27 @@ def test_a_batch_by_id_refuses_a_key_with_no_integer_array(
         query.statement(columns)
 
 
+@pytest.mark.parametrize("query", [LeaseHeartbeatQuery, LeaseReleaseQuery])
+@pytest.mark.parametrize("table", ["taskiq_held", "Taskiq_Held", "TASKIQ_HELD"])
+def test_a_table_named_like_the_unnest_alias_gets_another_alias(
+    query: type[LeaseHeartbeatQuery | LeaseReleaseQuery],
+    table: str,
+) -> None:
+    text = query(table).make_query(COLUMNS)
+
+    # PostgreSQL folds the table name, so the alias must differ once folded.
+    alias = re.search(r"\) AS (\w+)\(held_id, held_token\)", text)
+    assert alias
+    assert alias.group(1).lower() != "taskiq_held"
+    assert f"WHERE {table}.id = {alias.group(1)}.held_id " in text
+
+
+def test_any_other_table_keeps_the_usual_alias() -> None:
+    text = LeaseHeartbeatQuery("taskiq_held_x").make_query(COLUMNS)
+
+    assert ") AS taskiq_held(held_id, held_token) " in text
+
+
 # --- the two literals ------------------------------------------------------
 
 
