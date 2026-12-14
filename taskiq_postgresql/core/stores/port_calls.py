@@ -520,15 +520,14 @@ async def _rebuild_bound(
         # One more turn of the loop: an answer that reached the loop in the
         # same turn as the deadline is read, not thrown away.
         await asyncio.sleep(0)
-        if task.done() or watch.worked.is_set():
-            return await asyncio.shield(task)
     except BaseException:
+        # The caller was cancelled: a query that may still run drops its pool.
         if watch.in_flight() and not task.done():
             handle.drop_pool(watch.pool)
-            _leave(task, stop=True)
-        else:
-            _leave(task, stop=not watch.worked.is_set())
+        _leave(task, stop=not watch.worked.is_set())
         raise
+    if task.done() or watch.worked.is_set():
+        return await _delivered(task)
     # No await from here to the cancel: a claim whose work ended in between
     # would see its row taken for nobody.
     handle.drop_pool(watch.pool)
@@ -536,6 +535,22 @@ async def _rebuild_bound(
     link.deadline_expiries += 1
     await handle.restore_pool()
     raise AsyncTimeoutError
+
+
+async def _delivered(task: "asyncio.Future[T]") -> T:
+    """
+    Return what ``task`` gives, or raise its own error, once its work ended.
+
+    Its error is not a deadline: it is raised as it is, never logged as a
+    query given up. A caller cancelled while the connection goes back lets
+    the task finish that on its own.
+    """
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        if not task.done():
+            _leave(task, stop=False)
+        raise
 
 
 async def _until(

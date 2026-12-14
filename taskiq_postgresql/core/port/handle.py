@@ -12,7 +12,7 @@ import asyncio
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import Any, Generic, Optional, TypeVar, cast
 
 from taskiq_postgresql.core.port.errors import connection_error
@@ -266,7 +266,31 @@ class HandleBase(ABC, Generic[P, N]):
             The adapter's ``Connection`` and the native pool.
 
         Raises:
-            DatabaseConnectionError: if the handle is not open.
+            DatabaseConnectionError: if the handle is not open, and for what
+                the adapter's ``_guard`` turns into one.
+        """
+        async with self._guard(), self._lease(timeout=timeout) as (native, pool):
+            yield self._wrap(native), pool
+
+    def _guard(self) -> AbstractAsyncContextManager[None]:
+        """
+        Return what every lend's block runs inside; nothing by default.
+
+        An adapter whose errors of the block must come out as connection
+        errors returns ``redacting(self.redacted, ...)`` here, so that
+        ``connection`` and ``pooled_connection`` raise the same types.
+        """
+        return nullcontext()
+
+    @asynccontextmanager
+    async def _lease(
+        self, *, timeout: Optional[float]
+    ) -> AsyncGenerator[tuple[N, P], None]:
+        """
+        Lend one native connection with its pool; every lend goes through here.
+
+        While the pool is unproven, a failed lend is kept in ``pool_failure``;
+        a lend from the current pool that works clears it.
         """
         if not self._opened:
             raise DatabaseConnectionError(NOT_OPEN)
@@ -278,7 +302,7 @@ class HandleBase(ABC, Generic[P, N]):
                 if pool is self._pool:
                     self._unproven = False
                     self.pool_failure = None
-                yield self._wrap(native), pool
+                yield native, pool
         except Exception as error:
             if not lent and self._unproven and pool is self._pool:
                 self._keep_failure(error)
@@ -348,10 +372,7 @@ class HandleBase(ABC, Generic[P, N]):
         Raises:
             DatabaseConnectionError: if the handle is not open.
         """
-        if not self._opened:
-            raise DatabaseConnectionError(NOT_OPEN)
-        pool = await self.native_pool()
-        async with self._borrow(pool, timeout) as native:
+        async with self._lease(timeout=timeout) as (native, _):
             yield native
 
     @asynccontextmanager
@@ -368,9 +389,10 @@ class HandleBase(ABC, Generic[P, N]):
             The adapter's ``Connection``.
 
         Raises:
-            DatabaseConnectionError: if the handle is not open.
+            DatabaseConnectionError: if the handle is not open, and for what
+                the adapter's ``_guard`` turns into one.
         """
-        async with self.borrow(timeout=timeout) as native:
+        async with self._guard(), self._lease(timeout=timeout) as (native, _):
             yield self._wrap(native)
 
     async def release(self, *, timeout: Optional[float]) -> None:

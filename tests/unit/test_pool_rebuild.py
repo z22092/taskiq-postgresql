@@ -9,12 +9,14 @@ again, builds a new one and raises ``asyncio.TimeoutError``.
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, Optional
 
 import pytest
 
+from taskiq_postgresql.core.port.errors import redacting
 from taskiq_postgresql.core.port.handle import DriverBase, HandleBase
 from taskiq_postgresql.core.port.health import notifications
 from taskiq_postgresql.core.port.hold import ListenHold
@@ -40,6 +42,7 @@ STATEMENT = RelationsExistQuery("t").statement(None)
 VALUES = ["t"]
 ANSWER: list[Row] = [{"?column?": True}]
 TWO = 2
+BAD_VALUE = "not-a-uuid"
 # The first pool, the rebuild that failed and the build of the next lend.
 BUILDS_AFTER_A_FAILED_REBUILD = 3
 
@@ -63,6 +66,8 @@ class StandPool:
         # Set once a query of this pool, or of any pool of the driver, was sent.
         self.fetching = asyncio.Event()
         self.sent = asyncio.Event() if sent is None else sent
+        # A transaction of this pool fails as it ends.
+        self.failing_end = False
         self.terminated = 0
         self.closed = 0
         self.given_back = 0
@@ -99,7 +104,13 @@ class StandConnection:
 
     @asynccontextmanager
     async def _in_transaction(self) -> AsyncIterator[Connection]:
-        yield self  # ty: ignore[invalid-yield]  # a stand-in
+        try:
+            yield self  # ty: ignore[invalid-yield]  # a stand-in
+        finally:
+            if self._pool.failing_end:
+                # The driver's own error, as a ROLLBACK on a dead socket raises.
+                msg = f"transaction end failed on {DSN}"
+                raise RuntimeError(msg)
 
     async def abort(self) -> None:
         """Wake the waiting query up with an error, if the driver can."""
@@ -143,6 +154,12 @@ class StandHandle(HandleBase[StandPool, StandConnection]):
     def _passes_through(self, error: Exception) -> bool:
         return isinstance(error, PassingError)
 
+    def _guard(self) -> AbstractAsyncContextManager[None]:
+        # Like psqlpy's: every error of a lend's block is a connection error.
+        if self.stand.guarded:
+            return redacting(self.redacted)
+        return super()._guard()
+
     def _borrow(
         self,
         pool: StandPool,
@@ -179,6 +196,7 @@ class StandDriver(DriverBase):
         self.failing_builds = 0
         self.build_error: type[Exception] = OSError
         self.failing_lends = 0
+        self.guarded = False
         self.lend_gate = asyncio.Event()
         self.lend_gate.set()
         self.give_back_gate = asyncio.Event()
@@ -187,7 +205,10 @@ class StandDriver(DriverBase):
         self.sent = asyncio.Event()
 
     def encode(self, value: object, type_: ParamType) -> object:
-        """Bind a value as it is."""
+        """Bind a value as it is, but refuse ``BAD_VALUE`` as psqlpy does."""
+        if value == BAD_VALUE:
+            msg = "not a value of that type"
+            raise ValueError(msg)
         return value
 
     def decode(self, value: object, type_: ParamType) -> object:
@@ -623,5 +644,112 @@ async def test_a_pool_that_lent_once_does_not_fail_the_health_on_a_failed_lend()
         with pytest.raises(OSError, match="no connection"):
             await fetch_first(link, STATEMENT, VALUES)
         assert (await handle_of(link)).pool_failure is None
+    finally:
+        await link.release()
+
+
+@pytest.mark.parametrize("deadline", [None, DEADLINE], ids=["no-deadline", "deadline"])
+@pytest.mark.parametrize("call", [fetch_first, claim_first], ids=["fetch", "claim"])
+async def test_a_bad_bind_is_a_connection_error_with_or_without_a_deadline(
+    call: Any,
+    deadline: Optional[float],
+) -> None:
+    """The adapter's guard of a lend's block holds on both lend paths."""
+    driver = StandDriver()
+    driver.guarded = True
+    link = link_of(driver)
+    link.query_timeout = deadline
+    try:
+        with pytest.raises(DatabaseConnectionError):
+            await call(link, STATEMENT, [BAD_VALUE])
+    finally:
+        await link.release()
+
+
+@pytest.mark.parametrize("deadline", [None, DEADLINE], ids=["no-deadline", "deadline"])
+async def test_a_failed_transaction_end_is_redacted_with_or_without_a_deadline(
+    deadline: Optional[float],
+) -> None:
+    driver = StandDriver()
+    driver.guarded = True
+    link = link_of(driver)
+    link.query_timeout = deadline
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.pools[0].answer.set()
+        driver.pools[0].failing_end = True
+        with pytest.raises(DatabaseConnectionError) as raised:
+            await claim_first(link, STATEMENT, VALUES)
+        assert DSN not in str(raised.value)
+        assert raised.value.__cause__ is None
+    finally:
+        await link.release()
+
+
+async def test_a_lend_by_connection_clears_a_stale_failure_of_an_unproven_pool() -> (
+    None
+):
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        await (await handle_of(link)).native_pool()
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+        handle = await handle_of(link)
+        driver.failing_lends = 1
+        with pytest.raises(OSError, match="no connection"):
+            await fetch_first(link, STATEMENT, VALUES)
+        assert handle.pool_failure is not None
+
+        # Another component of the driver lends with no deadline.
+        async with handle.connection(timeout=None):
+            pass
+        assert handle.pool_failure is None
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_a_failed_borrow_from_an_unproven_pool_is_kept() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        await (await handle_of(link)).native_pool()
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+        handle = await handle_of(link)
+        driver.failing_lends = 1
+        with pytest.raises(OSError, match="no connection"):
+            async with handle.borrow(timeout=None):
+                pass
+        assert isinstance(handle.pool_failure, DatabaseConnectionError)
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+@pytest.mark.parametrize("failing", ["lend", "work"])
+async def test_an_error_before_the_deadline_is_not_logged_as_given_up(
+    failing: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    link.query_timeout = 60.0
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.pools[0].answer.set()
+        if failing == "lend":
+            driver.failing_lends = 1
+            values: list[object] = list(VALUES)
+        else:
+            values = [BAD_VALUE]
+        with (
+            caplog.at_level(logging.DEBUG, logger=port_calls.__name__),
+            pytest.raises((OSError, ValueError)),
+        ):
+            await fetch_first(link, STATEMENT, values)
+        assert "given up" not in caplog.text
+        assert port_calls._abandoned == set()
     finally:
         await link.release()

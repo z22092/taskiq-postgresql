@@ -828,11 +828,13 @@ async def _lend(name: str, dsn: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     handle = _opened(name).acquire(lambda: dsn)
     await handle.open()
 
+    # Every lend goes through ``_lease``, which yields the connection and the
+    # pool that lent it.
     @contextlib.asynccontextmanager
-    async def borrow(*, timeout: Optional[float]) -> Any:
-        yield object()
+    async def lease(*, timeout: Optional[float]) -> Any:
+        yield object(), object()
 
-    monkeypatch.setattr(handle, "borrow", borrow)
+    monkeypatch.setattr(handle, "_lease", lease)
     monkeypatch.setattr(handle, "_wrap", lambda native: native)
     return handle
 

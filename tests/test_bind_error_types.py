@@ -12,12 +12,13 @@ so it comes out as a ``DatabaseConnectionError``, and ``get_result`` and
 ``get_progress`` do before it, so it stays a ``ValueError``.
 """
 
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 
 import pytest
 from asyncpg.exceptions import DataError
 from taskiq import TaskiqResult
 
+from taskiq_postgresql.core.stores.port_calls import fetch_first
 from taskiq_postgresql.exceptions import DatabaseConnectionError
 from taskiq_postgresql.result_backend import PostgresqlResultBackend
 
@@ -47,6 +48,21 @@ EXPECTED: dict[str, dict[str, type[BaseException]]] = {
         "get_progress": ValueError,
     },
 }
+
+
+@pytest.mark.parametrize("deadline", [None, 5.0], ids=["no-deadline", "deadline"])
+async def test_a_bad_bind_through_fetch_first__raises_the_same_type_with_a_deadline(
+    result_backend: PostgresqlResultBackend[Any],
+    driver: str,
+    deadline: Optional[float],
+) -> None:
+    """A deadline takes another lend path on psqlpy; the type must not change."""
+    store = result_backend._store
+    store.link.query_timeout = deadline
+    with pytest.raises(Exception) as raised:
+        await fetch_first(store.link, store._statements.exists, [BAD_ID])
+
+    assert type(raised.value) is EXPECTED[driver]["is_result_ready"]
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)

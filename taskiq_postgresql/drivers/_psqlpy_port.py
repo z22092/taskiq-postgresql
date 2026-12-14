@@ -17,8 +17,8 @@ import logging
 from asyncio import Queue as AsyncQueue
 from asyncio import Task, create_task, gather, wait_for
 from asyncio import TimeoutError as AsyncTimeoutError
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager, suppress
 from types import TracebackType
 from typing import Any, Final, Optional, Union, cast
 from uuid import UUID
@@ -225,33 +225,18 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
     def _wrap(self, native: PsqlpyConnection) -> Connection:
         return PsqlpyPortConnection(native, self)
 
-    @asynccontextmanager
-    async def connection(
-        self, *, timeout: Optional[float]
-    ) -> AsyncGenerator[Connection, None]:
+    def _guard(self) -> AbstractAsyncContextManager[None]:
         """
-        Lend one connection; every error of the block is a connection error.
+        Make every error of a lend's block a connection error.
 
-        So that a store on the port raises one error type whatever the driver:
-        what the block holds besides the adapter's calls (shaping a bind,
-        reading a row) is converted too. An error that is already a connection
-        error passes through as it is.
-
-        Args:
-            timeout: seconds to wait for one, or ``None`` for no deadline.
-
-        Yields:
-            The adapter's ``Connection``.
-
-        Raises:
-            DatabaseConnectionError: for an error of the block, with the
-                connection string and its password left out of the text.
+        So that a store on the port raises one error type whatever the driver,
+        and whichever way the connection was lent: what the block holds
+        besides the adapter's calls (shaping a bind, reading a row, a
+        ROLLBACK, the giving back) is converted too, with the connection
+        string and its password left out of the text. An error that is
+        already a connection error passes through as it is.
         """
-        async with (
-            redacting(self.redacted),
-            super().connection(timeout=timeout) as connection,
-        ):
-            yield connection
+        return redacting(self.redacted)
 
     async def _close_pool(
         self,
