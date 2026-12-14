@@ -38,6 +38,9 @@ SLACK = 2.0
 STATEMENT = RelationsExistQuery("t").statement(None)
 VALUES = ["t"]
 ANSWER: list[Row] = [{"?column?": True}]
+TWO = 2
+# The first pool, the rebuild that failed and the build of the next lend.
+BUILDS_AFTER_A_FAILED_REBUILD = 3
 
 
 class StandPool:
@@ -135,6 +138,7 @@ class StandHandle(HandleBase[StandPool, StandConnection]):
         self.stand.events.append(f"pool {pool.number} closed")
 
     def listener(self, channel: Identifier) -> Listener:
+        """Build a listener that is always idle."""
         return StandListener()  # ty: ignore[invalid-return-type]  # a stand-in
 
 
@@ -154,9 +158,11 @@ class StandDriver(DriverBase):
         self.lend_gate.set()
 
     def encode(self, value: object, type_: ParamType) -> object:
+        """Bind a value as it is."""
         return value
 
     def decode(self, value: object, type_: ParamType) -> object:
+        """Read a column as it is."""
         return value
 
     def _new_handle(self, dsn_source: Any) -> StandHandle:
@@ -251,9 +257,10 @@ async def test_two_queries_past_their_deadline_together_rebuild_once() -> None:
             return_exceptions=True,
         )
 
-        assert [type(result) for result in results] == [asyncio.TimeoutError] * 2
-        assert link.deadline_expiries == 2
-        assert len(driver.pools) == 2
+        assert [type(result) for result in results] == [asyncio.TimeoutError] * TWO
+        assert link.deadline_expiries == TWO
+        # The first pool and one rebuild, not two.
+        assert len(driver.pools) == TWO
         assert driver.pools[0].terminated == 1
         assert (await handle_of(link)).generation == 1
     finally:
@@ -274,13 +281,12 @@ async def test_a_rebuild_that_fails_is_kept_and_the_next_lend_builds_again() -> 
         assert isinstance(handle.pool_failure, DatabaseConnectionError)
         assert handle.current_pool() is None
 
-        driver.lend_gate.set()
         pending = asyncio.ensure_future(fetch_first(link, STATEMENT, VALUES))
         await asyncio.sleep(0.05)
         driver.pools[-1].answer.set()
         assert await pending == ANSWER[0]
         assert handle.pool_failure is None
-        assert driver.builds == 3
+        assert driver.builds == BUILDS_AFTER_A_FAILED_REBUILD
     finally:
         driver.pools[0].answer.set()
         await link.release()

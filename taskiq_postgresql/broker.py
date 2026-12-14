@@ -561,8 +561,8 @@ class PostgresqlBroker(AsyncBroker):
         the sweep keeps delivering and the connection is reopened, waiting
         longer after each failed attempt. A bundled driver also checks a
         connection that stays silent for ``health_check_interval`` seconds. A
-        claim that fails, or gets no answer within ``query_timeout`` (asyncpg
-        and psycopg only), is logged and tried again at the next sweep.
+        claim that fails, or gets no answer within ``query_timeout``, is
+        logged and tried again at the next sweep.
         listen() ends once shutdown() starts.
 
         Yields:
@@ -732,16 +732,16 @@ class PostgresqlBroker(AsyncBroker):
             The message, or None if no row matched or the claim failed.
         """
         try:
-            # Not cancelled from here: asyncpg and psycopg bound the claim's
-            # transaction by query_timeout themselves, aborting the connection
-            # so the server rolls a DELETE that did not commit back, and
-            # cancelling it would leave psycopg waiting on a silent socket, see
-            # core/port/deadlines.py. psqlpy's claims are not bounded at all,
-            # see the README.
+            # Not cancelled from here: the store bounds the claim's
+            # transaction by query_timeout itself. asyncpg and psycopg abort
+            # the connection, and for psqlpy the core closes the pool that
+            # lent it, so the server rolls a DELETE that did not commit back.
+            # Cancelling it would leave psycopg waiting on a silent socket, see
+            # core/port/deadlines.py.
             row = await claiming
         except AsyncTimeoutError:
             # A connection that went silent: a traceback would only show the
-            # wait. asyncpg and psycopg give that connection up.
+            # wait. The connection is given up.
             logger.error(
                 "Claiming %s on channel %s got no answer within %s s",
                 what,

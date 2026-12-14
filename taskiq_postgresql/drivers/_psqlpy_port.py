@@ -7,8 +7,9 @@ listener it builds speak to the server only through the core's ``Statement``
 and ``Script`` objects, with values the core encoded by type.
 
 psqlpy cannot drop one connection of its pool, so the adapter declares no
-``abort``: a deadline on a query is the caller's to enforce some other way, and
-a listener that stops answering is given up by closing the pool it owns.
+``abort``: when a query outlives its deadline, the core closes the whole pool
+(``_terminate_pool``) and builds a new one, and a listener that stops
+answering is given up by closing the pool it owns.
 """
 
 import json
@@ -257,7 +258,13 @@ class PsqlpyHandle(HandleBase[ConnectionPool, PsqlpyConnection]):
         pool: ConnectionPool,
         timeout: Optional[float],
     ) -> None:
-        # No ``_terminate_pool``: psqlpy closes at once, with no round trip.
+        pool.close()
+
+    def _terminate_pool(self, pool: ConnectionPool) -> None:
+        # psqlpy closes at once, with no round trip: its idle connections go,
+        # a lend waiting on the pool fails, and a connection lent from it is
+        # dropped when it comes back. The core closes a pool this way to
+        # rebuild it after a query deadline, see ``HandleBase.drop_pool``.
         pool.close()
 
     def listener(self, channel: Identifier) -> Listener:

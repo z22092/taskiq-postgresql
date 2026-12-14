@@ -44,11 +44,16 @@ async def check_listen(
         raise DatabaseConnectionError(msg) from error
 
 
+def _no_failure() -> Optional[Exception]:
+    return None
+
+
 async def notifications(
     listener: Listener,
     *,
     interval: float,
     timeout: Optional[float],
+    failure: Callable[[], Optional[Exception]] = _no_failure,
 ) -> AsyncIterator[str]:
     """
     Yield the payloads of ``listener``, probing it whenever it falls idle.
@@ -57,12 +62,15 @@ async def notifications(
         listener: a started listener.
         interval: seconds without a payload before the connection is probed.
         timeout: seconds the probe and the closing of a failed connection get.
+        failure: returns the error of the last rebuild of the driver's pool,
+            while no pool was built after it; a check that finds one fails.
 
     Yields:
         Each payload, as the driver received it.
 
     Raises:
-        DatabaseConnectionError: if a probe failed or got no answer in time.
+        DatabaseConnectionError: if a probe failed or got no answer in time,
+            or the pool was not rebuilt after a query deadline.
     """
     async for payload in listener.receive(idle=interval):
         if payload is not None:
@@ -72,3 +80,11 @@ async def notifications(
             listener.ping(timeout=timeout),
             partial(listener.stop, timeout=timeout),
         )
+        rebuild = failure()
+        if rebuild is not None:
+            # The error is the driver's text, redacted: escaped and cut.
+            msg = (
+                "the pool was not rebuilt after a query deadline: "
+                f"{type(rebuild).__name__}: {excerpt(str(rebuild))}"
+            )
+            raise DatabaseConnectionError(msg)

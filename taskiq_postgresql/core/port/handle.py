@@ -9,6 +9,7 @@ its driver's own types; nothing here imports a driver.
 """
 
 import asyncio
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -30,6 +31,8 @@ P = TypeVar("P")
 
 N = TypeVar("N")
 """The adapter's native connection."""
+
+logger = logging.getLogger(__name__)
 
 NOT_OPEN = "The pool is not open: enter `async with driver` first."
 
@@ -64,6 +67,15 @@ class HandleBase(ABC, Generic[P, N]):
     Free until ``open()``, then open until the last holder releases it or
     ``_forget()`` is called. The connection string lives only in ``_dsn``,
     is never shown by ``repr`` and is dropped when the handle goes free.
+
+    The pool can be rebuilt while the handle is open: the core does it for a
+    driver that cannot abort one connection, when a query outlives its
+    deadline (``drop_pool``, then ``restore_pool``). Such an adapter must
+    close a pool at once in ``_terminate_pool``.
+
+    Attributes:
+        pool_failure: The error of the last rebuild, while no pool was built
+            after it; ``None`` otherwise.
     """
 
     def __init__(self, driver: "DriverBase", dsn_source: Dsn) -> None:
@@ -82,6 +94,8 @@ class HandleBase(ABC, Generic[P, N]):
         self._holders = 0
         self._kept: Optional[float] = None
         self._creation = LoopLock()
+        self._generation = 0
+        self.pool_failure: Optional[Exception] = None
 
     def __repr__(self) -> str:
         """Show the class and the state, never the string or its source."""
@@ -168,6 +182,63 @@ class HandleBase(ABC, Generic[P, N]):
         """Return the native pool, or ``None`` before it was created."""
         return self._pool
 
+    @property
+    def generation(self) -> int:
+        """How many times the pool was dropped to be rebuilt."""
+        return self._generation
+
+    def drop_pool(self, generation: int) -> bool:
+        """
+        Take the pool out and close it at once, if it is still of ``generation``.
+
+        Synchronous, so that nothing runs between the decision and the close:
+        a connection given back after it goes to a closed pool, which drops
+        it, and no lend that waited on that pool can get it. Connections lent
+        from it keep working until they are given back.
+
+        Args:
+            generation: The ``generation`` the caller read before its lend. A
+                later one means another call rebuilt the pool already.
+
+        Returns:
+            ``True`` if the pool was dropped, ``False`` if it was not the
+            caller's to drop.
+        """
+        if generation != self._generation:
+            return False
+        pool, self._pool = self._pool, None
+        self._generation += 1
+        if pool is not None:
+            try:
+                self._terminate_pool(pool)
+            except Exception as error:
+                # The pool is out already: nothing lends from it any more.
+                logger.warning(
+                    "Closing a pool given up after a query deadline failed: %s",
+                    type(error).__name__,
+                )
+        return True
+
+    async def restore_pool(self) -> None:
+        """
+        Build the pool again after ``drop_pool``; keep a failure, never raise it.
+
+        A failure is kept in ``pool_failure`` and logged; the next lend tries
+        to build the pool again, and clears it when that works.
+        """
+        if not self._opened:
+            return
+        try:
+            await self.native_pool()
+        except Exception as error:
+            self.pool_failure = error
+            # The error is redacted already, and a traceback would only show
+            # the build.
+            logger.error(
+                "Rebuilding the pool after a query deadline failed: %s",
+                error,
+            )
+
     async def native_pool(self) -> P:
         """
         Return the native pool, creating it on the first call.
@@ -184,6 +255,7 @@ class HandleBase(ABC, Generic[P, N]):
         async with self._creation.get():
             if self._pool is None:
                 self._pool = await self._build()
+                self.pool_failure = None
             return self._pool
 
     async def _build(self) -> P:
@@ -308,6 +380,7 @@ class HandleBase(ABC, Generic[P, N]):
         self._opened = False
         self._dsn = None
         self._kept = None
+        self.pool_failure = None
         self._driver._drop(self)  # noqa: SLF001  # the driver and its handle are one unit
 
 
