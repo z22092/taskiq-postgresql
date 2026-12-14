@@ -1,0 +1,410 @@
+"""
+A query deadline on a driver that cannot abort: the core rebuilds the pool.
+
+No database: a ``HandleBase`` stand-in lends connections whose queries wait
+until the test lets them answer. A driver that cannot abort one connection
+gets ``query_timeout`` anyway when its handle is a ``HandleBase``: the core
+stops waiting, closes the pool at once so the stuck connection is never lent
+again, builds a new one and raises ``asyncio.TimeoutError``.
+"""
+
+import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import Any, Optional
+
+import pytest
+
+from taskiq_postgresql.core.port.handle import DriverBase, HandleBase
+from taskiq_postgresql.core.port.health import notifications
+from taskiq_postgresql.core.port.hold import ListenHold
+from taskiq_postgresql.core.port.protocol import (
+    Capabilities,
+    Connection,
+    Listener,
+    Row,
+)
+from taskiq_postgresql.core.sql import Identifier, ParamType, Script, Statement
+from taskiq_postgresql.core.sql.catalog import RelationsExistQuery
+from taskiq_postgresql.core.stores.port_calls import PortLink, claim_first, fetch_first
+from taskiq_postgresql.exceptions import DatabaseConnectionError
+
+pytestmark = pytest.mark.anyio
+
+DSN = "postgresql://user@localhost/db"
+DEADLINE = 0.2
+# What a loaded machine adds on top of the deadline.
+SLACK = 2.0
+STATEMENT = RelationsExistQuery("t").statement(None)
+VALUES = ["t"]
+ANSWER: list[Row] = [{"?column?": True}]
+
+
+class StandPool:
+    """A pool whose queries wait for ``answer``; it records how it ended."""
+
+    def __init__(self, events: list[str], number: int) -> None:
+        self.events = events
+        self.number = number
+        self.answer = asyncio.Event()
+        self.terminated = 0
+        self.closed = 0
+        self.given_back = 0
+
+
+class StandConnection:
+    """A lent connection; a query waits until its pool may answer."""
+
+    def __init__(self, pool: StandPool, *, abort: bool) -> None:
+        self._pool = pool
+        self._abort = abort
+        self.aborted = False
+
+    async def fetch(self, statement: Statement, params: Sequence[object]) -> list[Row]:
+        """Wait until the pool answers, or the connection is aborted."""
+        await self._pool.answer.wait()
+        if self.aborted:
+            msg = "aborted"
+            raise ConnectionError(msg)
+        return list(ANSWER)
+
+    async def execute(self, statement: Statement, params: Sequence[object]) -> None:
+        """Not used here."""
+        await self.fetch(statement, params)
+
+    async def run_script(self, script: Script) -> None:
+        """Not used here."""
+
+    def transaction(self) -> AbstractAsyncContextManager[Connection]:
+        """A transaction that only wraps this connection."""
+        return self._in_transaction()
+
+    @asynccontextmanager
+    async def _in_transaction(self) -> AsyncIterator[Connection]:
+        yield self  # ty: ignore[invalid-yield]  # a stand-in
+
+    async def abort(self) -> None:
+        """Wake the waiting query up with an error, if the driver can."""
+        if not self._abort:
+            raise NotImplementedError
+        self.aborted = True
+        self._pool.answer.set()
+
+
+class StandHandle(HandleBase[StandPool, StandConnection]):
+    """A handle whose pools the owning ``StandDriver`` scripts."""
+
+    def __init__(self, driver: "StandDriver", source: Any) -> None:
+        super().__init__(driver, source)
+        self.stand = driver
+
+    async def _create_pool(self) -> StandPool:
+        self.stand.builds += 1
+        if self.stand.failing_builds:
+            self.stand.failing_builds -= 1
+            msg = "no pool"
+            raise OSError(msg)
+        pool = StandPool(self.stand.events, len(self.stand.pools))
+        self.stand.pools.append(pool)
+        return pool
+
+    @asynccontextmanager
+    async def _lend(self, pool: StandPool) -> AsyncIterator[StandConnection]:
+        await self.stand.lend_gate.wait()
+        try:
+            yield StandConnection(pool, abort=self.stand.capabilities.abort)
+        finally:
+            pool.given_back += 1
+            self.stand.events.append(f"given back to pool {pool.number}")
+
+    def _borrow(
+        self,
+        pool: StandPool,
+        timeout: Optional[float],
+    ) -> AbstractAsyncContextManager[StandConnection]:
+        return self._lend(pool)
+
+    def _wrap(self, native: StandConnection) -> Connection:
+        return native  # ty: ignore[invalid-return-type]  # a stand-in
+
+    async def _close_pool(self, pool: StandPool, timeout: Optional[float]) -> None:
+        pool.closed += 1
+
+    def _terminate_pool(self, pool: StandPool) -> None:
+        pool.terminated += 1
+        self.stand.events.append(f"pool {pool.number} closed")
+
+    def listener(self, channel: Identifier) -> Listener:
+        return StandListener()  # ty: ignore[invalid-return-type]  # a stand-in
+
+
+class StandDriver(DriverBase):
+    """A driver of ``StandHandle``; it cannot abort unless told."""
+
+    name = "stand"
+
+    def __init__(self, *, abort: bool = False) -> None:
+        super().__init__()
+        self.capabilities = Capabilities(abort=abort)
+        self.events: list[str] = []
+        self.pools: list[StandPool] = []
+        self.builds = 0
+        self.failing_builds = 0
+        self.lend_gate = asyncio.Event()
+        self.lend_gate.set()
+
+    def encode(self, value: object, type_: ParamType) -> object:
+        return value
+
+    def decode(self, value: object, type_: ParamType) -> object:
+        return value
+
+    def _new_handle(self, dsn_source: Any) -> StandHandle:
+        return StandHandle(self, dsn_source)
+
+
+class StandListener:
+    """A listener that is always idle and always answers its probe."""
+
+    async def start(self) -> None:
+        """Nothing to start."""
+
+    async def stop(self, *, timeout: Optional[float]) -> None:
+        """Nothing to stop."""
+
+    async def ping(self, *, timeout: Optional[float]) -> None:
+        """Answer at once."""
+
+    async def receive(self, *, idle: float) -> AsyncGenerator[Optional[str], None]:
+        """Report idle, again and again."""
+        while True:
+            await asyncio.sleep(0)
+            yield None
+
+
+def link_of(driver: DriverBase) -> PortLink:
+    """A link with a deadline, bound to the stand-in."""
+    link = PortLink(lambda: driver, DSN)
+    link.query_timeout = DEADLINE
+    return link
+
+
+async def handle_of(link: PortLink) -> StandHandle:
+    handle, _ = await link.port_handle()
+    assert isinstance(handle, StandHandle)
+    return handle
+
+
+@pytest.mark.parametrize("call", [fetch_first, claim_first], ids=["fetch", "claim"])
+async def test_a_query_past_its_deadline_raises_and_the_pool_is_rebuilt(
+    call: Any,
+) -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    loop = asyncio.get_running_loop()
+    try:
+        started = loop.time()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(call(link, STATEMENT, VALUES), DEADLINE + SLACK)
+        elapsed = loop.time() - started
+
+        handle = await handle_of(link)
+        assert DEADLINE <= elapsed < DEADLINE + SLACK
+        assert link.deadline_expiries == 1
+        stuck, fresh = driver.pools
+        assert stuck.terminated == 1
+        assert handle.current_pool() is fresh
+        assert handle.generation == 1
+        assert handle.pool_failure is None
+
+        fresh.answer.set()
+        assert await call(link, STATEMENT, VALUES) == ANSWER[0]
+        assert fresh.terminated == 0
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_the_stuck_connection_comes_back_only_to_a_closed_pool() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+        # The given-up query is left to end on its own; once it does, its
+        # connection goes back to a pool that was closed before that.
+        driver.pools[0].answer.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert driver.events == ["pool 0 closed", "given back to pool 0"]
+    finally:
+        await link.release()
+
+
+async def test_two_queries_past_their_deadline_together_rebuild_once() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        results = await asyncio.gather(
+            fetch_first(link, STATEMENT, VALUES),
+            claim_first(link, STATEMENT, VALUES),
+            return_exceptions=True,
+        )
+
+        assert [type(result) for result in results] == [asyncio.TimeoutError] * 2
+        assert link.deadline_expiries == 2
+        assert len(driver.pools) == 2
+        assert driver.pools[0].terminated == 1
+        assert (await handle_of(link)).generation == 1
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_a_rebuild_that_fails_is_kept_and_the_next_lend_builds_again() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.failing_builds = 1
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+
+        handle = await handle_of(link)
+        assert isinstance(handle.pool_failure, DatabaseConnectionError)
+        assert handle.current_pool() is None
+
+        driver.lend_gate.set()
+        pending = asyncio.ensure_future(fetch_first(link, STATEMENT, VALUES))
+        await asyncio.sleep(0.05)
+        driver.pools[-1].answer.set()
+        assert await pending == ANSWER[0]
+        assert handle.pool_failure is None
+        assert driver.builds == 3
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_the_wait_for_a_connection_is_not_part_of_the_deadline() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    driver.lend_gate.clear()
+    try:
+        pending = asyncio.ensure_future(fetch_first(link, STATEMENT, VALUES))
+        await asyncio.sleep(3 * DEADLINE)
+        assert not pending.done()
+        driver.lend_gate.set()
+        await asyncio.sleep(0.05)
+        driver.pools[0].answer.set()
+
+        assert await pending == ANSWER[0]
+        assert link.deadline_expiries == 0
+        assert driver.pools[0].terminated == 0
+    finally:
+        driver.pools[0].answer.set()
+        await link.release()
+
+
+async def test_a_driver_that_can_abort_counts_its_expiry_and_keeps_its_pool() -> None:
+    driver = StandDriver(abort=True)
+    link = link_of(driver)
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+
+        assert link.deadline_expiries == 1
+        assert len(driver.pools) == 1
+        assert driver.pools[0].terminated == 0
+        assert (await handle_of(link)).generation == 0
+    finally:
+        await link.release()
+
+
+async def test_a_handle_that_cannot_rebuild_keeps_no_deadline() -> None:
+    """A third-party handle, not a ``HandleBase``, that cannot abort: no deadline."""
+    pool = StandPool([], 0)
+
+    class OwnHandle:
+        async def open(self) -> None:
+            """Nothing to open."""
+
+        @asynccontextmanager
+        async def connection(
+            self,
+            *,
+            timeout: Optional[float],
+        ) -> AsyncIterator[StandConnection]:
+            yield StandConnection(pool, abort=False)
+
+        async def release(self, *, timeout: Optional[float]) -> None:
+            """Nothing to close."""
+
+    class OwnDriver:
+        name = "own"
+        capabilities = Capabilities(abort=False)
+
+        def encode(self, value: object, type_: ParamType) -> object:
+            return value
+
+        def decode(self, value: object, type_: ParamType) -> object:
+            return value
+
+        def acquire(self, dsn_source: Any) -> OwnHandle:
+            return OwnHandle()
+
+    driver = OwnDriver()
+    link = PortLink(lambda: driver, DSN)  # ty: ignore[invalid-argument-type]
+    link.query_timeout = DEADLINE
+    pending = asyncio.ensure_future(fetch_first(link, STATEMENT, VALUES))
+    await asyncio.sleep(3 * DEADLINE)
+    assert not pending.done()
+    pool.answer.set()
+
+    assert await pending == ANSWER[0]
+    assert link.deadline_expiries == 0
+
+
+async def test_a_failed_rebuild_fails_the_health_check() -> None:
+    driver = StandDriver()
+    link = link_of(driver)
+    listening = ListenHold(driver, DSN)
+    try:
+        await (await handle_of(link)).native_pool()
+        driver.failing_builds = 1
+        with pytest.raises(asyncio.TimeoutError):
+            await fetch_first(link, STATEMENT, VALUES)
+        await listening.start(Identifier.parse("chan", what="channel"), DEADLINE)
+
+        with pytest.raises(DatabaseConnectionError, match="pool"):
+            async for _ in listening.payloads(interval=DEADLINE, timeout=DEADLINE):
+                pass
+    finally:
+        driver.pools[0].answer.set()
+        await listening.stop(DEADLINE)
+        await link.release()
+
+
+async def test_a_health_check_with_no_failure_goes_on() -> None:
+    listener = StandListener()
+    checks = 0
+
+    def failure() -> Optional[Exception]:
+        nonlocal checks
+        checks += 1
+        return None
+
+    async def read() -> None:
+        async for _ in notifications(
+            listener,  # ty: ignore[invalid-argument-type]  # a stand-in
+            interval=DEADLINE,
+            timeout=DEADLINE,
+            failure=failure,
+        ):
+            pass
+
+    reading = asyncio.ensure_future(read())
+    await asyncio.sleep(0.05)
+    reading.cancel()
+    await asyncio.gather(reading, return_exceptions=True)
+    assert checks > 1
